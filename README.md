@@ -28,6 +28,16 @@ Construct a model with `HierarchicalModel([4, 2, 1], dim=128, head_dim=32)` from
 
 Each gate uses its own `MeanPool` from `model/pooling.py`. To try another method, pass `pooling_factory=MyPool` to the model constructor. The factory receives the state width. Its module takes native states and interval offsets and returns one vector per completed interval. The hierarchy applies RMSNorm to the result.
 
+### One training update
+
+1. Draw a batch of byte windows. Run the fine GDN backbone once per window on the observed byte embeddings. Its causal output after byte $t$ is $h_t^0$, including the backbone’s final RMSNorm. All sampled routes for that window share these fine states.
+2. At each scale below the top, sample a Bernoulli boundary after each arriving native token, with probability $\sigma(w^\top h_i+b)$. Sample independently for each route, conditional on its states. A boundary closes the interval through the current token. Mean-pool **all** native states since the previous boundary and RMS-normalize the resulting vector. An unfinished suffix emits nothing.
+3. Feed the actual emitted vectors to the next causal GDN stack in order. Each coarse scale has a learned initial forecast for its first input. After observing each emitted vector, a linear layer on the new coarse state forecasts the next one. Repeat the emission procedure if another scale follows. An upper decision is eligible only where its input scale received a token.
+4. After byte $t$, concatenate the normalized fine state and the separately RMS-normalized latest forecast from each coarse scale. A bias-free linear projection gives 256 logits for byte $t+1$. Before the first byte, the fine contribution is zero and each coarse scale supplies its learned initial forecast.
+5. Compute byte cross-entropy averaged over windows, routes, and bytes. At each coarse scale, compare the forecast made **before** each arrival with the detached actual emitted vector using mean absolute error. Average over dimensions and arrivals per route (zero for an empty route), average over windows and routes, then sum over coarse scales.
+6. For each eligible gate decision at raw byte $t$ on route $g$, sum that route’s byte cross-entropies strictly after $t$ and divide by the window length. Subtract the mean corresponding suffix cost of the other routes on the same window. Detach this difference and multiply by the log probability of the sampled action (emit or continue). Sum over decisions and gates, averaging over windows and routes. This is the routing surrogate minimized by the optimizer.
+7. Backpropagate the weighted sum of byte, coarse, and routing losses; take one AdamW step per model on the shared batch. With one scale, use one trajectory and compute only the weighted byte loss. A short final window is scored at its actual length and weighted as one window in its batch.
+
 ### Running experiments
 
 Specify each model with a separate list. For example, to compare a seven-block vanilla model with the three-scale model on the same batches:
