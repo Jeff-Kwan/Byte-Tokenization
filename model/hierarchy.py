@@ -144,7 +144,8 @@ class HierarchicalModel(nn.Module):
         native_valid = torch.arange(n, device=hidden.device) < counts[..., None]
         return policy, (sequence, pooled, counts), endpoints, native_valid
 
-    def forward(self, tokens, group_size=8, *, actions=None, ablate_coarse=False, byte_backbone=None):
+    def forward(self, tokens, group_size=8, *, actions=None, ablate_coarse=False, byte_backbone=None,
+                coarse_backbone=None):
         """Return next-byte logits and input-aligned costs; gate masks use raw byte positions."""
         if tokens.ndim != 2 or not all(tokens.shape):
             raise ValueError("expected nonempty [batch, bytes] tokens")
@@ -178,7 +179,8 @@ class HierarchicalModel(nn.Module):
             if intervals is not None:
                 sequence, pooled, counts = intervals
                 n = pooled.size(2)
-                native = self.scales[level + 1](inputs_embeds=sequence).last_hidden_state
+                native = (self.scales[level + 1](inputs_embeds=sequence).last_hidden_state
+                          if coarse_backbone is None else coarse_backbone(level + 1, sequence))
                 hidden = native[:, :n].reshape(batch, routes, n, dim)
                 forecasts = self.forecasts[level](hidden)
                 prediction = forecasts[:, :, :-1]

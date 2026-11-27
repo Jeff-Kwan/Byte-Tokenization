@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from experiments.backbone_graph import capture_byte_backbone
+from experiments.backbone_graph import CoarseBackboneGraphs, capture_byte_backbone
 from model.gdn import make_tap_model
 from model.hierarchy import HierarchicalModel
 from model.pooling import POOLING_METHODS
@@ -261,6 +261,14 @@ def train(config, out, device):
     use_graph = getattr(config, "cuda_graph_backbone", False)
     if use_graph and config.residual_taps is not None:
         raise ValueError("--cuda-graph-backbone requires the standard byte backbone; --residual-taps uses a different forward pass")
+    coarse_cache = getattr(config, "coarse_graph_cache", None)
+    if coarse_cache is None:
+        coarse_cache = 2 if use_graph else 0
+    config.coarse_graph_cache = coarse_cache
+    if coarse_cache < 0:
+        raise ValueError("--coarse-graph-cache must be nonnegative")
+    if coarse_cache and config.residual_taps is not None:
+        raise ValueError("--coarse-graph-cache applies to the standard hierarchy")
     train_bytes = open_bytes(config.data, "train")
     if config.epochs is not None:
         if config.epochs < 1:
@@ -288,8 +296,11 @@ def train(config, out, device):
     batch_shape = (config.batch_size, config.length)
     for name, model in instances.items():
         model.train()
+        graphs[name] = {}
         if use_graph:
-            graphs[name] = capture_byte_backbone(model, config.batch_size, config.length, device)
+            graphs[name]["byte_backbone"] = capture_byte_backbone(model, config.batch_size, config.length, device)
+        if coarse_cache and len(model.scales) > 1:
+            graphs[name]["coarse_backbone"] = CoarseBackboneGraphs(model, max_shapes=coarse_cache)
     with (out / "training.jsonl").open("w") as log:
         for step, batch in enumerate(training_batches(config, train_bytes, rng), 1):
             lr = cosine_lr(step, config.steps, config.lr) if config.cosine else config.lr
@@ -307,10 +318,8 @@ def train(config, out, device):
                 tokens = windows(train_bytes, starts, length, device)
                 for name, model in instances.items():
                     with autocast(device):
-                        if use_graph and tokens.shape == batch_shape:
-                            result = score(model, tokens, config, byte_backbone=graphs[name])
-                        else:
-                            result = score(model, tokens, config)
+                        kwargs = graphs[name] if tokens.shape == batch_shape else {}
+                        result = score(model, tokens, config, **kwargs)
                     (result["loss"] * (len(starts) / len(batch))).backward()
                     if logging:
                         metrics[name].add(result, tokens)
@@ -329,6 +338,9 @@ def train(config, out, device):
                 save_json(out / f"evaluation-epoch-{step // per_epoch}.json", report)
                 for model in instances.values():
                     model.train()
+    for runtime in graphs.values():
+        if "coarse_backbone" in runtime:
+            runtime["coarse_backbone"].clear()
     torch.save({n: m.state_dict() for n, m in instances.items()}, out / "weights.pt")
     return evaluate_models(config, instances, reference, device)
 
@@ -344,6 +356,8 @@ def main():
         command.add_argument("--device", default="auto", choices=["auto", "cuda"])
     training.add_argument("--cuda-graph-backbone", action=argparse.BooleanOptionalAction, default=None,
                           help="replay the training byte backbone on full-sized batches using a CUDA graph")
+    training.add_argument("--coarse-graph-cache", type=int,
+                          help="maximum replay shapes per coarse scale (default 2 with byte replay, 0 disables)")
     training.add_argument("--readout-pooling", choices=["concat", "channel-attention"], default="concat")
     training.add_argument("--pooling", choices=POOLING_METHODS, default="mean")
     training.add_argument("--layers-per-scale", type=int, nargs="+", action="append",

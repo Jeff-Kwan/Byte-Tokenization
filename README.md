@@ -58,7 +58,9 @@ Use `--lambda-byte`, `--lambda-coarse`, and `--lambda-route` to weight the byte 
 
 `python -m experiments.profile_hierarchy --layers-per-scale 4 2 1` measures the forward and backward passes. `python -m experiments.profile_stacked --layers-per-scale 4 2 1` measures an optimizer step at batch size eight.
 
-Training defaults to `--compile --cuda-graph-backbone` for the standard models. Use `--no-compile` and `--no-cuda-graph-backbone` to disable them independently. The first option compiles the byte projection and byte cross-entropy. Gate sampling, variable-length pooling and the upstream GDN kernels execute outside this region. The second option replays the fixed-size byte backbone’s forward and backward passes on full training batches. Validation and partial batches use the ordinary backbone. Both options use the standard readout.
+Standard training compiles the byte projection and cross-entropy and uses CUDA graph replay for the GDN forward and backward passes on full batches. The byte backbone has a fixed shape. Each coarse scale captures a padded sequence length the second time it appears within 32 calls. The default cache holds two lengths per scale, with a separate GPU memory pool for each. After the cache fills, a recurring length can replace one unused for the past 32 calls. Other lengths run eagerly. Gate sampling and pooling run on every batch. Partial batches and validation use the ordinary backbones.
+
+Use `--coarse-graph-cache 1` to limit VRAM or `--coarse-graph-cache 0` to keep just byte-backbone replay. `--no-cuda-graph-backbone` disables replay at all scales by default. `--no-compile` independently disables readout compilation.
 
 To compare compiler settings with the step profiler, pass `--compile objective` or `--compile full`. The latter wraps the entire model. `--no-fullgraph` permits graph breaks (the default). `--dynamic` forces dynamic shapes. For the whole-model comparison, `--eager-emission` explicitly excludes the gate, interval pooling, and packing from compilation.
 
