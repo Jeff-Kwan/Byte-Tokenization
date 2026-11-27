@@ -126,3 +126,60 @@ def test_single_scale_matches_upstream_next_byte_logits():
     assert result["actions"] == ()
     torch.testing.assert_close(result["loss"], result["byte_loss"])
     torch.testing.assert_close(result["logits"].float(), expected[:, None].float(), rtol=0, atol=0)
+
+
+def test_token_count_cost_is_centered_per_window_before_discounting():
+    costs = torch.zeros(2, 2, 4)
+    actions = torch.tensor([[[1, 1, 1, 1], [0, 1, 0, 1]],
+                            [[1, 0, 0, 0], [0, 0, 0, 1]]], dtype=torch.bool)
+    logits = torch.zeros_like(costs, requires_grad=True)
+    loss = routing_loss(costs, logits, actions, routing_decay=0.5, token_count_normalizer=0.5)
+    grad, = torch.autograd.grad(loss, logits)
+    # Counts on window 0 yield costs 2 and 1; window 1 has equal counts.
+    suffix = torch.tensor([1.75, 1.5, 1., 0.]) / 4
+    expected = torch.zeros_like(costs)
+    expected[0] = torch.tensor([[1.], [-1.]]) * suffix * (actions[0].float() - .5) / 4
+    torch.testing.assert_close(grad, expected)
+
+
+def test_separate_count_advantage_credits_final_decision():
+    costs = torch.zeros(1, 2, 4)
+    actions = torch.tensor([[[1, 1, 0, 1], [1, 0, 0, 0]]], dtype=torch.bool)
+    logits = torch.zeros_like(costs, requires_grad=True)
+    loss = routing_loss(costs, logits, actions, routing_decay=.95, count_advantage_scale=.01 / .5)
+    grad, = torch.autograd.grad(loss, logits)
+    relative_cost = torch.tensor([[[1.], [-1.]]])
+    torch.testing.assert_close(grad, .01 * relative_cost * (actions.float() - .5) / 2)
+
+
+@pytest.mark.parametrize("normalizer", [None, 0.5])
+def test_shared_prediction_advantage_matches_independent_gate_gradients(normalizer):
+    from unittest.mock import patch
+    from model import routed
+
+    torch.manual_seed(41)
+    costs = torch.randn(2, 3, 7, requires_grad=True)
+    logits = [torch.randn_like(costs, requires_grad=True) for _ in range(2)]
+    first = torch.rand_like(costs) < .5
+    second = (torch.rand_like(costs) < .5) & first
+    policies = [(logits[0], first, torch.ones_like(first)), (logits[1], second, first)]
+    expected = sum(routing_loss(costs, *policy, routing_decay=.999,
+                                token_count_normalizer=normalizer, count_advantage_scale=.04)
+                   for policy in policies)
+    expected_grads = torch.autograd.grad(expected, (costs, *logits), allow_unused=True)
+
+    model = routed.RoutedByteModel()
+    model.lambda_byte = model.lambda_route = 1.
+    model.lambda_emit = 0.
+    model.routing_decay = .999
+    model.token_count_normalizer = normalizer
+    model.count_advantage_scale = .04
+    with patch.object(model, "_byte_objective", return_value=(None, costs)), \
+            patch.object(routed, "_prediction_advantage", wraps=routed._prediction_advantage) as compute:
+        actual = model._result([], torch.zeros(2, 7, dtype=torch.long), policies)["route_loss"]
+        assert compute.call_count == (1 if normalizer is None else 2)
+    actual_grads = torch.autograd.grad(actual, (costs, *logits), allow_unused=True)
+    torch.testing.assert_close(actual, expected)
+    assert actual_grads[0] is expected_grads[0] is None
+    for actual_grad, expected_grad in zip(actual_grads[1:], expected_grads[1:]):
+        torch.testing.assert_close(actual_grad, expected_grad)

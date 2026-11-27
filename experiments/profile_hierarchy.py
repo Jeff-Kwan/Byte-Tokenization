@@ -23,6 +23,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--layers-per-scale", type=int, nargs="+", default=[1, 2])
+    parser.add_argument("--emission-gate", choices=["linear", "mlp"], default="linear")
     parser.add_argument("--pooling", choices=POOLING_METHODS, default="mean")
     args = parser.parse_args()
     device = torch.device("cuda")
@@ -31,7 +32,8 @@ def main():
         parser.error("length must fit the training stream and repeats must be positive")
     starts = offsets(data, args.length, args.repeats + 1, np.random.default_rng(args.seed))
     torch.manual_seed(args.seed)
-    model = HierarchicalModel(args.layers_per_scale, dim=64, head_dim=32, pooling_factory=POOLING_METHODS[args.pooling]).to(device).train()
+    model = HierarchicalModel(args.layers_per_scale, dim=64, head_dim=32,
+                              emission_gate=args.emission_gate, pooling_factory=POOLING_METHODS[args.pooling]).to(device).train()
     records = []
     # The first full-length iteration warms both passes. Every call samples
     # fresh on-policy trajectories and uses a seeded WikiText window.

@@ -26,6 +26,8 @@ The model uses a 256-entry byte vocabulary. Each output predicts the next byte. 
 
 Construct a model with `HierarchicalModel([4, 2, 1], dim=128, head_dim=32)` from `model.hierarchy`. This gives four byte-level blocks, two blocks on emitted byte summaries, and one block on summaries emitted by the middle scale. The learned gates start with emission probability 0.2 per eligible input. [Method and objective](docs/METHOD.md)
 
+Select `--emission-gate mlp` for RMSNorm, a width-preserving linear layer, SiLU, and a scalar projection followed by sigmoid. The default gate uses a single linear projection followed by sigmoid.
+
 Each gate defaults to mean pooling. Select `--pooling channel-attention` for a separate pair of bias-free attention and value projections per gate. Each output channel weights the tokens in its interval using its own softmax. To try another method, pass `pooling_factory=MyPool` to the model constructor. The factory receives the state width. Its module takes native states and interval offsets and returns one vector per completed interval. The hierarchy applies RMSNorm to the result.
 
 ### One training update
@@ -35,7 +37,7 @@ Each gate defaults to mean pooling. Select `--pooling channel-attention` for a s
 3. Feed the actual emitted vectors to the next causal GDN stack in order. After observing each emitted vector, a linear layer on the new coarse state forecasts the next one. Repeat the emission procedure if another scale follows. An upper decision is eligible only where its input scale received a token.
 4. After byte $t$, concatenate the normalized fine state and the separately RMS-normalized latest forecast from each coarse scale. A bias-free linear projection gives 256 logits for byte $t+1$. A coarse scale contributes zeros until its first emission. All features are zero before the first byte.
 5. Compute byte cross-entropy averaged over windows, routes, and bytes. At each coarse scale, compare the forecast made **at the preceding arrival** with the detached actual emitted vector using mean absolute error by default. Select `--coarse-objective cosine` to use one minus cosine similarity across channels for each pair. Average over dimensions and adjacent token pairs per route (zero for fewer than two emissions), average over windows and routes, then sum over coarse scales.
-6. For each eligible gate decision at raw byte $t$ on route $g$, sum that route’s future byte cross-entropies with weights $1,\gamma,\gamma^2,\ldots$ starting at byte $t+1$ and divide by the window length. Subtract the mean corresponding suffix cost of the other routes on the same window. Detach this difference and multiply by the log probability of the sampled action (emit or continue). Sum over decisions and gates, averaging over windows and routes. This is the routing surrogate minimized by the optimizer.
+6. For each eligible gate decision at raw byte $t$ on route $g$, sum that route’s future byte cross-entropies with weights $1,\gamma,\gamma^2,\ldots$ starting at byte $t+1$ and divide by the window length. Subtract the mean corresponding suffix cost of the other routes on the same window. Add the separate token-count advantage, the route’s emitted count minus its peer mean for this gate, divided by window length times initial emission probability and weighted by 0.01. This term also applies to the final decision. Detach the combined advantage and multiply by the log probability of the sampled action (emit or continue). Sum over decisions and gates, averaging over windows and routes. This is the routing surrogate minimized by the optimizer.
 7. Backpropagate the weighted sum of byte, coarse, and routing losses; take one AdamW step per model on the shared batch. With one scale, use one trajectory and compute only the weighted byte loss. A short final window is scored at its actual length and weighted as one window in its batch.
 
 Use `--readout-pooling channel-attention` to pool normalized readout features across scales at each byte before projecting to logits. The default is concatenation.
@@ -52,7 +54,7 @@ python -m experiments.experiment evaluate --output runs/seven-block-comparison
 
 Set $\gamma$ with `--routing-decay` (range 0 to 1, default 1.0). It applies on the raw byte clock at every gate.
 
-Use `--lambda-byte`, `--lambda-coarse`, and `--lambda-route` to weight the byte NTP, coarse forecast, and routing objectives respectively. Each defaults to 1. Perplexity uses the unweighted byte NTP loss. With one scale, byte NTP is the only loss computed.
+Use `--lambda-byte`, `--lambda-coarse`, and `--lambda-route` to weight the byte NTP, coarse forecast, and routing objectives respectively. The respective defaults are 1, 0, and 1. The unweighted coarse forecast error is still reported. Perplexity uses the unweighted byte NTP loss. With one scale, byte NTP is the only loss computed.
 
 ### Profiling
 
@@ -60,7 +62,7 @@ Use `--lambda-byte`, `--lambda-coarse`, and `--lambda-route` to weight the byte 
 
 `python -m experiments.profile_hierarchy --layers-per-scale 4 2 1` measures the forward and backward passes. `python -m experiments.profile_stacked --layers-per-scale 4 2 1` measures an optimizer step at batch size eight.
 
-Standard training compiles the byte projection and cross-entropy and uses CUDA graph replay for the GDN forward and backward passes on full batches. The byte backbone has a fixed shape. Each coarse scale captures a padded sequence length the second time it appears within 32 calls. The default cache holds two lengths per scale, with a separate GPU memory pool for each. After the cache fills, a recurring length can replace one unused for the past 32 calls. Other lengths run eagerly. Gate sampling and pooling run on every batch. Partial batches and validation use the ordinary backbones.
+For the GDN hierarchy, standard training compiles the byte projection and cross-entropy and uses CUDA graph replay for the GDN forward and backward passes on full batches. The byte backbone has a fixed shape. Each coarse scale captures a padded sequence length the second time it appears within 32 calls. The default cache holds two lengths per scale, with a separate GPU memory pool for each. After the cache fills, a recurring length can replace one unused for the past 32 calls. Other lengths run eagerly. Gate sampling and pooling run on every batch. Partial batches and validation use the ordinary backbones.
 
 Use `--coarse-graph-cache 1` to limit VRAM or `--coarse-graph-cache 0` to keep just byte-backbone replay. `--no-cuda-graph-backbone` disables replay at all scales by default. `--no-compile` independently disables readout compilation.
 
@@ -75,3 +77,21 @@ The full run evaluates every validation byte after each epoch, including the sho
 ### Byte-resolution skip readouts
 
 `experiments/train-residual-controls.sh` runs the two requested skip readouts on the six-layer upstream byte backbone, tapping layers 2/4/6 and 3/6 respectively. Each tap receives a separate RMSNorm, using the backbone’s final RMSNorm for layer 6. A linear head projects the concatenated taps to byte logits. The vanilla model is already included in the full comparison.
+
+### Causal convolutional models
+
+Use `--architecture conv --width 64 --kernel-size 5 --layers-per-scale 6 --layers-per-scale 2 2 2` with the training command to compare the six-block byte baseline and six-block U-Net. For convolutions the list specifies stage depths in execution order. Each entry before the middle ends in emission and pooling. The middle is the bottleneck, and each subsequent stage starts with causal upsampling and skip fusion. For example, `1 2 3 2 1` has two gates. Convolutional hierarchies default to the MLP gate and channel-wise attention pooling, both selectable with the existing flags.
+
+Run `experiments/train-conv-wikitext.sh` to train both convolutional models on identical shuffled WikiText-103 windows for one epoch and evaluate the entire validation split. This preset uses 2,048-byte windows, batch size 32, and eight U-Net trajectories per window. The baseline compiles as one graph on full training batches. The U-Net uses stage replay and a compiled readout. The script accepts an optional output directory.
+
+Learned hierarchies default to the separate token-cost advantage with `--lambda-count-advantage 0.01`. Set the weight to zero for prediction-only routing. Selecting the older broadcast penalty (`--token-count-penalty`) or a positive direct probability penalty (`--lambda-emit`) disables the default count advantage unless its weight is also explicit.
+
+The hybrid model uses `--architecture hybrid`. Its default layouts are `4` and `0 4` GDN blocks per scale, both between two kernel-5 causal conv blocks at width 64 with two GDN heads. Each scale contributes once to the normalized concat merge. Gate defaults are projected residual attention pooling, initial probability 0.25, prediction discount 0.999, and token-cost advantage weight 0.01. Pass `--layers-per-scale` to select individual layouts. Hybrid training defaults to `--coarse-graph-cache 0`: coarse GDN runs eagerly, while byte-resolution GDN and convolution stages retain replay. Readout compilation is independent.
+
+Run `experiments/train-hybrid-pg19.sh` to train and validate the baseline and two-scale hybrid sequentially, with a separate process and output subdirectory for each. Each model uses seed 1234 for initialization and the independent NumPy data sampler, so its shuffled batches match the other models exactly. Trajectory sampling uses the trainer’s reproducible seed 1236, and validation uses seed 1237. Each model trains for one epoch and then runs full validation. The preset uses `--drop-book-tails` to shuffle complete 32,768-byte windows within individual books. It drops the final incomplete batch, giving 41,909 updates of exactly eight windows, with eight trajectories per routed window in one forward/backward pass. This omits 4.0563% of training bytes in short book tails plus six full windows from the last batch. Full validation includes every byte, with book tails evaluated at their actual length. The hybrid compiles byte projection and cross-entropy, replays byte-resolution convolution/GDN stages, and runs coarse GDN eagerly. Coarse stages still pad their computation to multiples of 256 and discard padding before pooling and readout. CUDA capture memory errors propagate to the caller.
+
+`--routing-diagnostics` enables the initial validation pass and additional routing-control evaluations. Ordinary validation scores the learned model once per window.
+
+Training writes all models’ weights to one rolling `weights.pt` after the first update, every 250 updates, and at the final update. Set `--checkpoint-every N` to change the interval. The trainer atomically replaces the file and logs the saved step. The evaluation command can load it while training is running or after an interruption.
+
+`experiments/train-hybrid-pg19-20k.sh` runs [2] followed by [0,2] for 20,000 optimizer steps each using the same full within-book windows, seed, batch size, and trajectory count as the full-epoch preset.

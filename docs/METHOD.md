@@ -1,6 +1,6 @@
 # Learning hierarchical token boundaries from byte prediction
 
-The model learns **when to summarize** a stream of bytes. A fine causal model sees every byte. A coarser model sees a continuous summary only when the finer scale closes an interval. The hypothesis is that useful boundaries make subsequent bytes easier to predict. Each coarse scale learns to forecast the next summary. Each boundary policy learns from the effect of its sampled decisions on future byte prediction. A low summary-prediction error alone is insufficient evidence for useful segmentation, because the model also constructs the targets.
+The model learns **when to summarize** a stream of bytes. A fine causal model sees every byte. A coarser model sees a continuous summary only when the finer scale closes an interval. The hypothesis is that useful boundaries make subsequent bytes easier to predict. Each coarse scale produces a forecast used to predict subsequent bytes. An optional auxiliary objective trains that forecast against the next emitted summary. Each boundary policy learns from the effect of its sampled decisions on future byte prediction. A low summary-prediction error alone is insufficient evidence for useful segmentation, because the model also constructs the targets.
 
 ## From bytes to nested intervals
 
@@ -9,6 +9,8 @@ A depth list $(n_0,\ldots,n_{L-1})$ specifies $n_\ell$ blocks at scale $\ell$, w
 $$
 b^\ell_i\sim\operatorname{Bernoulli}\!\left(\sigma(w_\ell^\top h^\ell_i+c_\ell)\right).
 $$
+
+The default gate uses the linear logit above. The MLP variant uses its own learned RMSNorm and replaces that logit with $v^\top\operatorname{SiLU}(W\operatorname{RMSNorm}(h_i^\ell)+d)+c$, where $W$ maps the embedding dimension to itself. Both gates initialize the scalar output weights to zero and the bias to $\log(p_0/(1-p_0))$, where $p_0$ is the chosen initial emission probability (default 0.2).
 
 Let $a$ and $b$ be consecutive emission positions on this scale, taking $a=0$ at the start. The token delivered to the next scale is
 
@@ -24,7 +26,7 @@ $$
 \frac{\exp((XW_a)_{ic})}{\sum_r\exp((XW_a)_{rc})}(XW_v)_{ic}.
 $$
 
-A trailing open interval produces no token. Each stack carries its own memory across its emissions.
+Residual attention pooling adds the unprojected interval mean to the channel-wise attention summary before the single pooled RMSNorm. For a singleton interval the residual is the input state itself. In the projected-residual variant, first form $Y=XW_v$. The emitted token is $N^{\rm pool}(\operatorname{mean}_i Y_i + \eta\sum_i \operatorname{softmax}_i(YW_a)_i\odot Y_i)$. Each pooling module learns one unconstrained scalar $\eta$, initialized to one. A trailing open interval produces no token. Each stack carries its own memory across its emissions.
 
 In the two-scale model, a gate can act after every byte. In the three-scale model, the middle gate can act only after a middle token arrives. Its intervals therefore group whole middle tokens; each such token has equal weight in the upper mean regardless of its byte length. Coarse predictions never enter the finer stacks or gates. Under teacher forcing, each stack consumes the actual tokens constructed below it. Thus all trajectories on a given window share the same byte states and byte-gate probabilities. Each trajectory samples its own boundaries, which determine its coarse inputs and forecasts.
 
@@ -44,7 +46,7 @@ $$
 
 The brackets concatenate one normalized feature per scale in the default readout. In the attention-readout variant, stack these same features into $S_t$ and replace the concatenation with $\sum_s \mathrm{softmax}_s(S_t W_a)_s \odot (S_t W_v)_s$. The readout learns its own projections; the softmax runs over scales at the same byte. A scale awaiting its first emission supplies a zero vector. The fine state $h^0_t$ already includes the backbone’s final RMSNorm. Each coarse forecast has its own readout RMSNorm after its forecast projection. With a single scale, concatenation is the identity and the logits reduce to $W_{\rm out} h^0_t$, the vanilla Gated DeltaNet byte head. For the first byte, all features are zero. If a byte closes intervals at multiple scales, all resulting forecasts first affect the **following** byte.
 
-## Why a boundary receives credit only for future bytes
+## Routing credit for byte prediction and token count
 
 For a fixed window $X=x_{1:T}$, let $B$ denote the joint trajectory of all gates. Write $e_t=-\log q(x_t\mid x_{<t},B_{<t})$ and $C(B)=T^{-1}\sum_t e_t$. The objective grounding segmentation is $J=\mathbb E_{B\sim\pi_\theta(\cdot\mid X)}[C(B)]$. Differentiating the expectation gives
 
@@ -64,9 +66,15 @@ D_i(t)=\frac1T\sum_{u=t+1}^{T}\gamma^{u-t-1}e_{i,u},\qquad
 A_i(t)=D_i(t)-\frac1{G-1}\sum_{m\ne i}D_m(t).
 $$
 
-At $\gamma=1$ this is the score-function term derived for mean byte cost. Choosing $\gamma<1$ discounts delayed routing credit while the byte prediction loss continues to weight every byte equally. If the routes incur identical future costs, their advantages vanish. Agreement on the current gate action alone does not imply equal future costs.
+At $\gamma=1$ this is the score-function term derived for mean byte cost. Choosing $\gamma<1$ discounts delayed routing credit while the byte prediction loss continues to weight every byte equally. If the routes incur identical future costs, their prediction advantages vanish. Agreement on the current gate action alone does not imply equal future costs.
 
 Conditional on the byte window, the peer baseline is independent of trajectory $i$'s sampled action, so subtracting it preserves the expected routing gradient. For an upper gate, use the raw endpoint of the arriving lower-scale token. Peers contribute their future byte costs even if their upper gates had no decision at that position.
+
+The canonical routing advantage adds an undiscounted token cost. For each gate $s$, normalize its completed emission count as $Q_{i,s}=N_{i,s}/(T p_0)$, where $p_0$ is its initial emission probability. At each eligible decision for that gate, including the final one, use
+$$
+A_{i,s}^{\rm route}(t)=A_i(t)+\lambda_{\rm count}\left(Q_{i,s}-\frac{1}{G-1}\sum_{m\ne i}Q_{m,s}\right).
+$$
+The count term charges for producing coarse tokens. Its weight is constant across the window. Both advantages are unwhitened.
 
 ## Combined learning rule
 
@@ -84,10 +92,27 @@ For one window, minimize the surrogate
 $$
 \mathcal L=\frac1G\sum_{i=1}^{G}\left[
  \lambda_{\rm byte}C(B_i)+\lambda_{\rm coarse}\sum_{\ell=1}^{L-1}L_{i,\ell}
- +\lambda_{\rm route}\sum_{a\in B_i}\operatorname{sg}(A_i(t_a))\log\pi_\theta(b_a\mid S_a)
+ +\lambda_{\rm route}\sum_{a\in B_i}\operatorname{sg}(A_{i,s(a)}^{\rm route}(t_a))\log\pi_\theta(b_a\mid S_a)
 \right].
 $$
 
-The three coefficients weight byte prediction, coarse forecasts, and routing credit independently. With one scale, there are no coarse targets or gate decisions; the objective reduces to $\lambda_{\rm byte} C$.
+By default, the objective combines byte prediction and routing credit with unit weights. The auxiliary coarse forecast weight is zero. The forecast projection still receives gradients through the byte readout. With one scale, there are no coarse targets or gate decisions; the objective reduces to $\lambda_{\rm byte} C$.
 
-The positive sign follows from minimizing cost: a sampled action with lower future cost than its peers receives a negative advantage, so gradient descent increases its log probability. The routing term credits byte prediction alone; the coarse losses shape continuous representations along sampled paths. [Model implementation](../model/hierarchy.py)
+The positive sign follows from minimizing cost: a sampled action with lower future cost than its peers receives a negative advantage, so gradient descent increases its log probability. The coarse forecast losses shape continuous representations along sampled paths. [Model implementation](../model/hierarchy.py)
+
+## Causal convolutional U-Net
+
+The convolutional baseline embeds each byte, applies a stack of causal residual blocks, then RMS-normalizes and projects to byte logits. Each residual branch applies RMSNorm, a pointwise channel projection, a depthwise causal convolution with one temporal filter per channel, SiLU, and a final pointwise channel projection. The block adds this result to its input.
+
+The U-Net uses the same blocks. At each encoder stage it saves the local states as a skip and passes normalized summaries of completed intervals to the next stage. The decoder traverses these levels in reverse. At native position $t$, let $k(t)$ count intervals closed through that position. The decoder input is a learned linear projection of the concatenation of two separately RMS-normalized vectors: the encoder skip at $t$ and the deeper output at $k(t)$. The deeper contribution is zero until the first closure. The decoder blocks process the fused sequence causally before the next upsampling stage or byte head. Training uses byte prediction and the same combined routing advantage. There is no auxiliary coarse forecast head.
+
+The fixed-stride convolutional ablation closes intervals at zero-based native positions $0,s,2s,\ldots$ in every window. A stride of two therefore gives a singleton first interval followed by pairs. These deterministic paths train on byte prediction alone and require one trajectory per window.
+
+
+### Alternative emission objectives
+
+The broadcast penalty adds $N_i/(T p_0)$ to every byte cost before constructing the discounted suffix. Its influence depends on the discount and the remaining window length. The direct expected-emission objective adds a weighted mean of the Bernoulli probabilities over eligible decisions and differentiates it through the gate and encoder.
+
+## Hybrid convolutional GDN
+
+A causal convolutional residual block embeds local byte context before the GDN stages. The layout gives the number of full upstream GDN blocks per actual scale. A zero first entry places the first gate directly after the byte conv. Between stages, a gate closes intervals and the projected residual attention pool writes their normalized summaries. Each scale supplies its own RMS-normalized final state to the merge. At each byte, a coarse scale supplies its latest completed state or zero before its first arrival. Concatenate these aligned states, project to embedding width, apply one byte-resolution causal conv block, RMS-normalize, and project to next-byte logits.

@@ -31,6 +31,7 @@ def main():
                         help="maximum replay shapes per coarse scale (default 2 with byte replay, 0 disables)")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--emission-gate", choices=["linear", "mlp"], default="linear")
     parser.add_argument("--pooling", choices=POOLING_METHODS, default="mean")
     args = parser.parse_args()
     if args.warmup < 1 or args.repeats < 1:
@@ -41,7 +42,8 @@ def main():
         parser.error("coarse graph replay requires a nonnegative cache size and eager or objective-only compilation")
     device = torch.device("cuda")
     torch.manual_seed(1234)
-    model = HierarchicalModel(args.layers_per_scale, dim=args.width, head_dim=args.head_dim, pooling_factory=POOLING_METHODS[args.pooling]).to(device)
+    model = HierarchicalModel(args.layers_per_scale, dim=args.width, head_dim=args.head_dim,
+                              emission_gate=args.emission_gate, pooling_factory=POOLING_METHODS[args.pooling]).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
     if args.eager_emission:
         if args.compile != "full":

@@ -6,57 +6,32 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from model.emission import make_emission_gate
 from model.gdn import make_scale
 from model.pooling import ChannelWiseAttentionPool, MeanPool
+from model.routed import count_advantage_weight, RoutedByteModel, interval_offsets, routing_loss
 
 
-def routing_loss(byte_costs, logits, actions, eligible=None, *, routing_decay=1.0):
-    """Time-aligned leave-one-out REINFORCE for [sequence, trajectory, time]."""
-    group_size, length = byte_costs.shape[1:]
-    if group_size < 2:
-        raise ValueError("group REINFORCE requires at least two trajectories")
-    # Center byte costs before the suffix sum to avoid subtracting large,
-    # nearly equal returns. Both the baseline and the return are linear.
-    costs = byte_costs.detach()
-    relative = (costs - costs.mean(1, keepdim=True)) * (group_size / (group_size - 1))
-    future = relative[..., 1:]
-    if routing_decay == 1.0:
-        future = future.flip((-1,)).cumsum(-1).flip((-1,))
-    elif routing_decay:
-        # Combine adjacent discounted spans in logarithmically many parallel steps.
-        span = 1
-        while span < future.size(-1):
-            tail = future[..., :-span] + routing_decay**span * future[..., span:]
-            future = torch.cat((tail, future[..., -span:]), dim=-1)
-            span *= 2
-    future = future / length
-    log_pi = F.logsigmoid(torch.where(actions[..., :-1], logits[..., :-1], -logits[..., :-1]))
-    if eligible is not None:
-        log_pi = log_pi * eligible[..., :-1]
-    return (future * log_pi).sum(-1).mean()
-
-
-def interval_offsets(emit, count):
-    """Return the start offset and each completed interval's exclusive end."""
-    batch, routes, length = emit.shape
-    completed = emit.cumsum(-1)
-    ends = completed.new_zeros(batch, routes, count + 1)
-    positions = torch.arange(1, length + 1, device=emit.device)
-    ends.scatter_(2, torch.where(emit, completed, 0), torch.where(emit, positions, 0))
-    return ends.cummax(dim=2).values
-
-
-class HierarchicalModel(nn.Module):
+class HierarchicalModel(RoutedByteModel):
     """One upstream GDN backbone per scale, with a gate between adjacent scales."""
 
     def __init__(self, layers_per_scale, dim=128, head_dim=32, *,
-                 lambda_byte=1.0, lambda_coarse=1.0, lambda_route=1.0, routing_decay=1.0, pooling_factory=MeanPool,
-                 readout_pooling="concat", coarse_objective="l1"):
+                 lambda_byte=1.0, lambda_coarse=0.0, lambda_route=1.0, routing_decay=1.0, pooling_factory=MeanPool,
+                 readout_pooling="concat", coarse_objective="l1", emission_gate="linear", lambda_emit=0., token_count_penalty=False, init_emit_prob=0.2, lambda_count_advantage=None):
         super().__init__()
         if any(not math.isfinite(w) or w < 0 for w in (lambda_byte, lambda_coarse, lambda_route)):
             raise ValueError("loss weights must be finite and nonnegative")
         if not 0 <= routing_decay <= 1:
             raise ValueError("routing_decay must be between zero and one")
+        if not math.isfinite(lambda_emit) or lambda_emit < 0:
+            raise ValueError("lambda_emit must be finite and nonnegative")
+        lambda_count_advantage = count_advantage_weight(lambda_count_advantage, lambda_emit, token_count_penalty)
+        if not math.isfinite(lambda_count_advantage) or lambda_count_advantage < 0:
+            raise ValueError("lambda_count_advantage must be finite and nonnegative")
+        self.count_advantage_scale = lambda_count_advantage / init_emit_prob if lambda_count_advantage else 0.
+        self.lambda_emit = lambda_emit
+        self.token_count_normalizer = init_emit_prob if token_count_penalty else None
+        self.pad_coarse = True
         self.routing_decay = routing_decay
         if coarse_objective not in ("l1", "cosine"):
             raise ValueError("unknown coarse objective")
@@ -70,10 +45,7 @@ class HierarchicalModel(nn.Module):
         self.scales = nn.ModuleList(make_scale(dim, head_dim, depth, continuous=i > 0)
                                     for i, depth in enumerate(self.layers_per_scale))
         transitions = range(len(self.scales) - 1)
-        self.gates = nn.ModuleList(nn.Linear(dim, 1) for _ in transitions)
-        for gate in self.gates:
-            nn.init.zeros_(gate.weight)
-            nn.init.constant_(gate.bias, math.log(0.2 / 0.8))
+        self.gates = nn.ModuleList(make_emission_gate(dim, emission_gate, init_emit_prob) for _ in transitions)
         self.pooling = nn.ModuleList(pooling_factory(dim) for _ in transitions)
         self.pool_norms = nn.ModuleList(nn.RMSNorm(dim, eps=1e-5) for _ in transitions)
         self.forecasts = nn.ModuleList(nn.Linear(dim, dim) for _ in transitions)
@@ -86,63 +58,6 @@ class HierarchicalModel(nn.Module):
         width = dim if self.scale_pool is not None else len(self.scales) * dim
         self.readout = nn.Linear(width, 256, bias=False)
         nn.init.normal_(self.readout.weight, std=self.scales[0].config.initializer_range)
-
-    def compile_byte_objective(self, *, fullgraph=False, dynamic=None):
-        """Compile the dense byte projection and cross-entropy at fixed byte resolution."""
-        self._byte_objective = torch.compile(self._byte_objective, fullgraph=fullgraph, dynamic=dynamic)
-
-    def _byte_objective(self, features, tokens):
-        """Compute native next-byte logits and costs indexed by the bytes they score."""
-        combined = (torch.cat(features, dim=-1) if self.scale_pool is None
-                    else self.scale_pool(torch.stack(features, dim=-2)))
-        scores = self.readout(combined)
-        # Shift targets on the narrow byte axis, keeping the full logits contiguous.
-        targets = F.pad(tokens[:, 1:], (0, 1), value=-100)[:, None].expand(scores.shape[:-1])
-        next_costs = F.cross_entropy(scores.flatten(0, 2).float(), targets.reshape(-1),
-                                     reduction="none").reshape_as(targets)
-        # Before the first byte all features are zero and the head is bias-free.
-        costs = F.pad(next_costs[..., :-1], (1, 0), value=math.log(256))
-        return scores, costs
-
-    def disable_emission_compilation(self):
-        """Keep sampling, packing and the data-dependent token count in eager execution."""
-        self._emit_intervals = torch.compiler.disable(self._emit_intervals)
-
-    def _emit_intervals(self, level, hidden, known, available, endpoints, native_valid):
-        """Sample one gate, align its policy to raw bytes, and pack its completed intervals."""
-        if known is not None and (known.shape != available.shape or known.dtype != torch.bool):
-            raise ValueError("boundary masks must be boolean [batch, group, bytes]")
-        logits = self.gates[level](hidden).squeeze(-1).float().expand_as(native_valid)
-        if known is None:
-            emit = torch.rand_like(logits) < logits.detach().sigmoid()
-        else:
-            emit = known.gather(2, endpoints)
-        emit = emit & native_valid
-        if level == 0:
-            raw_logits, raw_emit = logits, emit
-        elif logits.size(2):
-            index = (available.cumsum(-1) - 1).clamp_min(0)
-            raw_logits = logits.gather(2, index)
-            raw_emit = emit.gather(2, index) & available
-        else:
-            raw_logits = logits.new_zeros(available.shape)
-            raw_emit = torch.zeros_like(available)
-        policy = (raw_logits, raw_emit, available)
-
-        counts = emit.sum(-1)
-        n = int(counts.max())
-        if not n:
-            return policy, None, endpoints[:, :, :0], available[:, :, :0]
-
-        offsets = interval_offsets(emit, n)
-        pooled = self.pool_norms[level](self.pooling[level](hidden, offsets))
-        sequence = pooled.flatten(0, 1)
-        if sequence.is_cuda:
-            # Right padding reuses kernel shapes across sampled route lengths.
-            sequence = F.pad(sequence, (0, 0, 0, (-n) % 256))
-        endpoints = endpoints.gather(2, (offsets[..., 1:] - 1).clamp_min(0))
-        native_valid = torch.arange(n, device=hidden.device) < counts[..., None]
-        return policy, (sequence, pooled, counts), endpoints, native_valid
 
     def forward(self, tokens, group_size=8, *, actions=None, ablate_coarse=False, byte_backbone=None,
                 coarse_backbone=None):
@@ -198,15 +113,4 @@ class HierarchicalModel(nn.Module):
             aligned = normalized.gather(2, latest[..., None].expand(-1, -1, -1, dim))
             features.append(torch.zeros_like(aligned) if ablate_coarse else aligned)
 
-        scores, costs = self._byte_objective(features, tokens)
-        byte = costs.mean()
-        total = self.lambda_byte * byte
-        route = byte.new_zeros(())
-        if policies:
-            route = sum(routing_loss(costs, *policy, routing_decay=self.routing_decay) for policy in policies)
-            total = total + self.lambda_coarse * coarse_loss + self.lambda_route * route
-        return dict(loss=total, byte_loss=byte, coarse_loss=coarse_loss,
-                    route_loss=route, byte_costs=costs, logits=scores,
-                    actions=tuple(action for _, action, _ in policies),
-                    probabilities=tuple(logit.detach().sigmoid() * mask for logit, _, mask in policies),
-                    eligible=tuple(mask for _, _, mask in policies))
+        return self._result(features, tokens, policies, coarse_loss)

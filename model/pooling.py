@@ -17,7 +17,9 @@ class MeanPool(nn.Module):
         Offsets start at zero. Repeated final offsets denote empty padding.
         Byte states may be shared across all G routes.
         """
-        prefix = F.pad(hidden.float().cumsum(2), (0, 0, 1, 0))
+        # Scan contiguous time rows, then restore the native layout for interval gathering.
+        prefix = hidden.float().transpose(2, 3).contiguous().cumsum(-1).transpose(2, 3)
+        prefix = F.pad(prefix, (0, 0, 1, 0))
         batch = torch.arange(hidden.size(0), device=hidden.device)[:, None, None]
         routes = torch.arange(hidden.size(1), device=hidden.device)[None, :, None]
         sums = prefix[batch, routes, ends].diff(dim=2)
@@ -39,30 +41,62 @@ class ChannelWiseAttentionPool(nn.Module):
             weights = logits.softmax(dim=-2, dtype=torch.float32 if logits.dtype in
                                     (torch.float16, torch.bfloat16) else logits.dtype)
             return (weights * self.value(hidden)).sum(dim=-2)
-        batch, routes, slots = ends.shape
-        length, dim = hidden.shape[-2:]
-        # Count interval ends through each position. Repeated ends skip empty
-        # slots; the final bin receives the unfinished suffix and is discarded.
-        boundaries = ends.new_zeros(batch, routes, length + 1)
-        boundaries.scatter_add_(2, ends[..., 1:], torch.ones_like(ends[..., 1:]))
-        index = boundaries[..., :-1].cumsum(2)[..., None].expand(-1, -1, -1, dim)
-
-        def project(layer):
-            projected = layer(hidden)
-            if projected.dtype in (torch.float16, torch.bfloat16):
-                projected = projected.float()
-            return projected.expand_as(index)
-
-        logits = project(self.attention)
-        values = project(self.value)
-        bins = logits.new_zeros(batch, routes, slots, dim)
-        maxima = bins.scatter_reduce(2, index, logits.detach(), reduce="amax", include_self=False)
-        weights = (logits - maxima.gather(2, index)).exp()
-        totals = bins.scatter_add(2, index, weights)
-        weighted = bins.scatter_add(2, index, weights * values)
-        # Each nonempty bin contains a maximum with exp(logit - max) == 1.
-        denominator = totals[:, :, :-1]
-        return weighted[:, :, :-1] / denominator.masked_fill(denominator == 0, 1)
+        return interval_attention(self.attention(hidden), self.value(hidden), ends)
 
 
-POOLING_METHODS = {"mean": MeanPool, "channel-attention": ChannelWiseAttentionPool}
+def interval_attention(logits, values, ends):
+    """Apply per-channel softmax over interval positions using precomputed values."""
+    batch, routes, slots = ends.shape
+    length, dim = values.shape[-2:]
+    # Count interval ends through each position. Repeated ends skip empty
+    # slots; the final bin receives the unfinished suffix and is discarded.
+    boundaries = ends.new_zeros(batch, routes, length + 1)
+    boundaries.scatter_add_(2, ends[..., 1:], torch.ones_like(ends[..., 1:]))
+    index = boundaries[..., :-1].cumsum(2)[..., None].expand(-1, -1, -1, dim)
+
+    if logits.dtype in (torch.float16, torch.bfloat16):
+        logits = logits.float()
+        values = values.float()
+    logits = logits.expand_as(index)
+    values = values.expand_as(index)
+    bins = logits.new_zeros(batch, routes, slots, dim)
+    maxima = bins.scatter_reduce(2, index, logits.detach(), reduce="amax", include_self=False)
+    weights = (logits - maxima.gather(2, index)).exp()
+    totals = bins.scatter_add(2, index, weights)
+    weighted = bins.scatter_add(2, index, weights * values)
+    # Each nonempty bin contains a maximum with exp(logit - max) == 1.
+    denominator = totals[:, :, :-1]
+    return weighted[:, :, :-1] / denominator.masked_fill(denominator == 0, 1)
+
+
+class ResidualAttentionPool(ChannelWiseAttentionPool):
+    """Add the unprojected interval mean before the caller's pooled RMSNorm."""
+
+    def __init__(self, dim):
+        super().__init__(dim)
+        self.skip = MeanPool(dim)
+
+    def forward(self, hidden, ends):
+        return self.skip(hidden, ends) + super().forward(hidden, ends)
+
+
+class ProjectedResidualAttentionPool(nn.Module):
+    """Write a projected mean plus a learnable multiple of interval attention."""
+
+    def __init__(self, dim, out_dim=None):
+        super().__init__()
+        width = dim if out_dim is None else out_dim
+        self.attention = nn.Linear(width, width, bias=False)
+        self.value = nn.Linear(dim, width, bias=False)
+        self.mean = MeanPool(width)
+        self.eta = nn.Parameter(torch.ones(()))
+
+    def forward(self, hidden, ends):
+        values = self.value(hidden)
+        attended = interval_attention(self.attention(values), values, ends)
+        return self.mean(values, ends) + self.eta * attended
+
+
+POOLING_METHODS = {"mean": MeanPool, "channel-attention": ChannelWiseAttentionPool,
+                   "residual-attention": ResidualAttentionPool,
+                   "projected-residual-attention": ProjectedResidualAttentionPool}

@@ -10,10 +10,13 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from experiments.backbone_graph import CoarseBackboneGraphs, capture_byte_backbone
+from experiments.backbone_graph import CoarseBackboneGraphs, HybridBackboneGraphs, capture_byte_backbone
+from model.conv_unet import ConvUNet
+from model.hybrid import HybridModel
 from model.gdn import make_tap_model
 from model.hierarchy import HierarchicalModel
 from model.pooling import POOLING_METHODS
+from model.routed import count_advantage_weight
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,16 +37,41 @@ def windows(stream, starts, length, device):
     return torch.from_numpy(batch).to(device=device, dtype=torch.long)
 
 
-def training_batches(config, stream, rng):
-    if config.epochs is None:
+def book_windows(data, split, stream_size, length, *, drop_tails=False):
+    boundaries = np.load(Path(data) / f"{split}_offsets.npy", allow_pickle=False)
+    if (boundaries.ndim != 1 or boundaries.dtype.kind not in "iu" or len(boundaries) < 2
+            or boundaries[0] != 0 or boundaries[-1] != stream_size
+            or np.any(boundaries[1:] < boundaries[:-1])):
+        raise ValueError(f"invalid book offsets for {split}")
+    return {start: min(length, int(end) - start)
+            for begin, end in zip(boundaries[:-1], boundaries[1:])
+            for start in range(int(begin), int(end), length)
+            if not drop_tails or start + length <= end}
+
+
+def training_batches(config, stream, rng, starts=None):
+    if config.epochs is None and starts is None:
         for _ in range(config.steps):
             yield offsets(stream, config.length, config.batch_size, rng)
         return
-    starts = np.arange(0, len(stream), config.length)
-    for _ in range(config.epochs):
+    if starts is None:
+        starts = np.arange(0, len(stream), config.length)
+    batches_per_pass = (len(starts) // config.batch_size if getattr(config, "drop_book_tails", False)
+                        else math.ceil(len(starts) / config.batch_size))
+    if not batches_per_pass:
+        raise ValueError("no complete training batch available")
+    passes = config.epochs or math.ceil(config.steps / batches_per_pass)
+    emitted = 0
+    for _ in range(passes):
         order = rng.permutation(starts)
-        for i in range(0, len(order), config.batch_size):
+        stop = len(order)
+        if getattr(config, "drop_book_tails", False):
+            stop -= stop % config.batch_size
+        for i in range(0, stop, config.batch_size):
             yield order[i:i + config.batch_size].tolist()
+            emitted += 1
+            if config.epochs is None and emitted == config.steps:
+                return
 
 
 def cosine_lr(step, steps, peak):
@@ -60,6 +88,13 @@ def autocast(device):
 def models(config, device):
     models_by_name = {}
     compile_objective = getattr(config, "compile", False)
+    convolutional = getattr(config, "architecture", "gdn") == "conv"
+    hybrid = getattr(config, "architecture", "gdn") == "hybrid"
+    if getattr(config, "fixed_emit_stride", None) is not None and not convolutional:
+        raise ValueError("fixed emission is supported for convolutional hierarchies")
+    if (convolutional or hybrid) and (config.residual_taps is not None or config.lambda_coarse or
+                          getattr(config, "readout_pooling", "concat") != "concat"):
+        raise ValueError("conv uses decoder skips and byte/routing losses")
     if config.residual_taps is not None:
         if compile_objective:
             raise ValueError("--compile supports the shared byte objective; --residual-taps uses a separate readout")
@@ -73,20 +108,30 @@ def models(config, device):
         model = make_tap_model(config.width, config.head_dim, depth, config.residual_taps)
         return {name: model.to(device)}
     for layers in config.layers_per_scale:
-        if not layers or min(layers) < 1:
+        if not layers or (not hybrid and min(layers) < 1):
             raise ValueError("each scale must have positive depth")
         name = "-".join(map(str, layers))
         if name in models_by_name:
             raise ValueError(f"duplicate model specification {name}")
-        model = HierarchicalModel(
-            layers, dim=config.width, head_dim=config.head_dim, lambda_byte=config.lambda_byte,
-            coarse_objective=getattr(config, "coarse_objective", "l1"),
-            readout_pooling=getattr(config, "readout_pooling", "concat"),
+        common = dict(
+            dim=config.width, lambda_byte=config.lambda_byte, lambda_route=config.lambda_route,
+            lambda_count_advantage=getattr(config, "lambda_count_advantage", 0.),
+            lambda_emit=getattr(config, "lambda_emit", 0.),
+            token_count_penalty=getattr(config, "token_count_penalty", False),
+            init_emit_prob=getattr(config, "init_emit_prob", 0.2),
+            emission_gate=getattr(config, "emission_gate", "linear"),
             pooling_factory=POOLING_METHODS[getattr(config, "pooling", "mean")],
-            routing_decay=getattr(config, "routing_decay", 1.0),
-            lambda_coarse=config.lambda_coarse, lambda_route=config.lambda_route,
-        ).to(device)
-        if compile_objective:
+            routing_decay=getattr(config, "routing_decay", 1.0))
+        if hybrid:
+            model = HybridModel(layers, head_dim=config.head_dim, kernel_size=config.kernel_size, **common).to(device)
+        elif convolutional:
+            model = ConvUNet(layers, kernel_size=config.kernel_size,
+                            fixed_emit_stride=getattr(config, "fixed_emit_stride", None), **common).to(device)
+        else:
+            model = HierarchicalModel(layers, head_dim=config.head_dim, lambda_coarse=config.lambda_coarse,
+                                      coarse_objective=getattr(config, "coarse_objective", "l1"),
+                                      readout_pooling=getattr(config, "readout_pooling", "concat"), **common).to(device)
+        if compile_objective and not (convolutional and len(layers) == 1):
             model.compile_byte_objective()
         models_by_name[name] = model
     return models_by_name
@@ -132,6 +177,8 @@ class Metrics:
 
     def __init__(self, config):
         self.coarse_key = "coarse_" + getattr(config, "coarse_objective", "l1")
+        if getattr(config, "architecture", "gdn") in ("conv", "hybrid"):
+            self.coarse_key = None
         self.bytes = self.windows = 0
         self.byte_nll = self.coarse = self.route = 0.0
         self.gates = []
@@ -141,7 +188,8 @@ class Metrics:
         self.windows += tokens.size(0)
         self.byte_nll += tokens.numel() * result["byte_loss"].item()
         if result["actions"]:
-            self.coarse += tokens.size(0) * result["coarse_loss"].item()
+            if self.coarse_key:
+                self.coarse += tokens.size(0) * result["coarse_loss"].item()
             self.route += tokens.size(0) * result["route_loss"].item()
         for i, (actions, probs, eligible) in enumerate(zip(
                 result["actions"], result["probabilities"], result["eligible"], strict=True)):
@@ -165,7 +213,8 @@ class Metrics:
                 token_length_counts_bytes=dict(sorted(gate["lengths"].items())),
             ))
         if self.gates:
-            metrics[self.coarse_key] = self.coarse / self.windows
+            if self.coarse_key:
+                metrics[self.coarse_key] = self.coarse / self.windows
             metrics["route_surrogate"] = self.route / self.windows
         return metrics
 
@@ -175,14 +224,18 @@ def save_json(path, obj):
 
 
 @torch.no_grad()
-def initial_reference(config, instances, stream, starts, device):
-    reference = {"starts": starts, "models": {}}
+def initial_reference(config, instances, stream, starts, device, lengths=None):
+    reference = {"starts": starts, "models": {name: {} for name in instances}}
+    if lengths is not None:
+        reference["lengths"] = lengths
+    if not getattr(config, "routing_diagnostics", True):
+        return reference
     for name, model in instances.items():
         model.eval()
         masks = []
         metrics = Metrics(config)
-        for start in starts:
-            tokens = windows(stream, [start], config.length, device)
+        for i, start in enumerate(starts):
+            tokens = windows(stream, [start], lengths[i] if lengths is not None else config.length, device)
             with autocast(device):
                 result = score(model, tokens, config)
             metrics.add(result, tokens)
@@ -202,27 +255,30 @@ def randomized_routes(actions, generator):
 @torch.no_grad()
 def evaluate_models(config, instances, reference, device):
     stream = open_bytes(config.data, config.eval_split)
+    diagnostics = getattr(config, "routing_diagnostics", True)
     starts = reference["starts"]
+    lengths = reference.get("lengths", [min(config.length, len(stream) - start) for start in starts])
     report = dict(split=config.eval_split, windows=len(starts), window_length=config.length,
-                  bytes_scored=sum(min(config.length, len(stream) - start) for start in starts),
+                  bytes_scored=sum(lengths),
                   models={}, at_initialization={}, comparisons={})
     for name, model in instances.items():
         model.eval()
         torch.manual_seed(config.seed + 3)
         shuffle = torch.Generator().manual_seed(config.seed + 4)
         saved = reference["models"][name]
-        report["at_initialization"][name] = saved["metrics"]
+        if diagnostics:
+            report["at_initialization"][name] = saved["metrics"]
         learned = Metrics(config)
         controls = {}
         examples = []
         for i, start in enumerate(starts):
-            tokens = windows(stream, [start], config.length, device)
+            tokens = windows(stream, [start], lengths[i], device)
             with autocast(device):
                 result = score(model, tokens, config)
                 learned.add(result, tokens)
                 actions = result["actions"]
                 del result
-                if not actions:
+                if not diagnostics or not actions or getattr(model, "fixed_emit_stride", None) is not None:
                     continue
                 random_masks = randomized_routes(actions, shuffle)
                 modes = (
@@ -242,19 +298,30 @@ def evaluate_models(config, instances, reference, device):
         if controls:
             comparison = {mode: metrics.summary() for mode, metrics in controls.items()}
             comparison["boundary_examples"] = examples
-            comparison[learned.coarse_key + "_on_initial_routes"] = {
-                "at_initialization": saved["metrics"][learned.coarse_key],
-                "after_training": comparison["initialization_routes"][learned.coarse_key],
-            }
+            if learned.coarse_key:
+                comparison[learned.coarse_key + "_on_initial_routes"] = {
+                    "at_initialization": saved["metrics"][learned.coarse_key],
+                    "after_training": comparison["initialization_routes"][learned.coarse_key],
+                }
             report["comparisons"][name] = comparison
     return report
 
 
+def save_weights(out, instances):
+    # Publish only a complete snapshot; a concurrent evaluator sees either version.
+    pending = out / "weights.pending.pt"
+    try:
+        torch.save({name: model.state_dict() for name, model in instances.items()}, pending)
+        pending.replace(out / "weights.pt")
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 def train(config, out, device):
-    for field in ("steps", "length", "batch_size", "eval_windows", "log_every", "head_dim", "width"):
+    for field in ("steps", "length", "batch_size", "eval_windows", "log_every", "head_dim", "width", "checkpoint_every"):
         if getattr(config, field) < 1:
             raise ValueError(f"{field} must be positive")
-    if any(len(layers) > 1 for layers in config.layers_per_scale) and config.group_size < 2:
+    if any(len(layers) > 1 for layers in config.layers_per_scale) and config.group_size < 2 and not getattr(config, "fixed_emit_stride", None):
         raise ValueError("group_size must be at least two for learned boundaries")
     if config.group_size < 1:
         raise ValueError("group_size must be positive")
@@ -263,17 +330,30 @@ def train(config, out, device):
         raise ValueError("--cuda-graph-backbone requires the standard byte backbone; --residual-taps uses a different forward pass")
     coarse_cache = getattr(config, "coarse_graph_cache", None)
     if coarse_cache is None:
-        coarse_cache = 2 if use_graph else 0
+        coarse_cache = 2 if use_graph and getattr(config, "architecture", "gdn") != "hybrid" else 0
     config.coarse_graph_cache = coarse_cache
     if coarse_cache < 0:
         raise ValueError("--coarse-graph-cache must be nonnegative")
     if coarse_cache and config.residual_taps is not None:
         raise ValueError("--coarse-graph-cache applies to the standard hierarchy")
     train_bytes = open_bytes(config.data, "train")
+    train_lengths = None
+    drop_book_tails = getattr(config, "drop_book_tails", False)
+    if drop_book_tails and not getattr(config, "within_book", False):
+        raise ValueError("--drop-book-tails requires --within-book")
+    if getattr(config, "within_book", False):
+        if not config.full_validation:
+            raise ValueError("--within-book requires full validation")
+        train_lengths = book_windows(config.data, "train", len(train_bytes), config.length,
+                                     drop_tails=drop_book_tails)
     if config.epochs is not None:
         if config.epochs < 1:
             raise ValueError("epochs must be positive")
-        per_epoch = math.ceil(math.ceil(len(train_bytes) / config.length) / config.batch_size)
+        window_count = len(train_lengths) if train_lengths is not None else math.ceil(len(train_bytes) / config.length)
+        per_epoch = (window_count // config.batch_size if drop_book_tails else
+                     math.ceil(window_count / config.batch_size))
+        if per_epoch == 0:
+            raise ValueError("no complete training batch available")
         config.steps = per_epoch * config.epochs
     torch.manual_seed(config.seed)
     instances = models(config, device)
@@ -288,21 +368,37 @@ def train(config, out, device):
     heldout = open_bytes(config.data, config.eval_split)
     starts = (list(range(0, len(heldout), config.length)) if config.full_validation else
               offsets(heldout, config.length, config.eval_windows, np.random.default_rng(config.seed + 1)))
-    reference = initial_reference(config, instances, heldout, starts, device)
+    lengths = None
+    if train_lengths is not None:
+        heldout_lengths = book_windows(config.data, config.eval_split, len(heldout), config.length)
+        starts, lengths = list(heldout_lengths), list(heldout_lengths.values())
+    reference = initial_reference(config, instances, heldout, starts, device, lengths)
     torch.save(reference, out / "heldout.pt")
     rng = np.random.default_rng(config.seed)
     torch.manual_seed(config.seed + 2)
     graphs = {}
+    full_batch_models = instances.copy()
     batch_shape = (config.batch_size, config.length)
     for name, model in instances.items():
         model.train()
         graphs[name] = {}
+        if isinstance(model, HybridModel):
+            if use_graph:
+                graphs[name]["hybrid_backbone"] = HybridBackboneGraphs(model, coarse_cache)
+            continue
+        if isinstance(model, ConvUNet):
+            if not model.gates and getattr(config, "compile", False):
+                full_batch_models[name] = torch.compile(model, fullgraph=True)
+            elif model.gates and coarse_cache:
+                graphs[name]["stage_backbone"] = CoarseBackboneGraphs(model, coarse_cache, convolutional=True)
+            continue
         if use_graph:
             graphs[name]["byte_backbone"] = capture_byte_backbone(model, config.batch_size, config.length, device)
         if coarse_cache and len(model.scales) > 1:
             graphs[name]["coarse_backbone"] = CoarseBackboneGraphs(model, max_shapes=coarse_cache)
+    train_starts = list(train_lengths) if train_lengths is not None else None
     with (out / "training.jsonl").open("w") as log:
-        for step, batch in enumerate(training_batches(config, train_bytes, rng), 1):
+        for step, batch in enumerate(training_batches(config, train_bytes, rng, train_starts), 1):
             lr = cosine_lr(step, config.steps, config.lr) if config.cosine else config.lr
             for opt in opts.values():
                 opt.zero_grad(set_to_none=True)
@@ -311,21 +407,29 @@ def train(config, out, device):
             # The short final corpus window participates in the same update.
             by_length = {}
             for start in batch:
-                by_length.setdefault(min(config.length, len(train_bytes) - start), []).append(start)
+                length = train_lengths[start] if train_lengths is not None else min(config.length, len(train_bytes) - start)
+                by_length.setdefault(length, []).append(start)
             logging = step == 1 or step == config.steps or step % config.log_every == 0
             metrics = {name: Metrics(config) for name in instances} if logging else {}
             for length, starts in by_length.items():
                 tokens = windows(train_bytes, starts, length, device)
                 for name, model in instances.items():
-                    with autocast(device):
-                        kwargs = graphs[name] if tokens.shape == batch_shape else {}
-                        result = score(model, tokens, config, **kwargs)
-                    (result["loss"] * (len(starts) / len(batch))).backward()
-                    if logging:
-                        metrics[name].add(result, tokens)
-                    del result
+                    limit = getattr(config, "route_microbatch", None) if getattr(model, "gates", None) else None
+                    for part in tokens.split(limit or len(tokens)):
+                        with autocast(device):
+                            if part.shape == batch_shape:
+                                result = score(full_batch_models[name], part, config, **graphs[name])
+                            else:
+                                result = score(model, part, config)
+                        (result["loss"] * (len(part) / len(batch))).backward()
+                        if logging:
+                            metrics[name].add(result, part)
+                        del result
             for opt in opts.values():
                 opt.step()
+            if step == 1 or step % config.checkpoint_every == 0 or step == config.steps:
+                save_weights(out, instances)
+                print(f"Saved weights.pt at step {step}", flush=True)
             if logging:
                 row = json.dumps(dict(step=step, lr=lr, models={n: m.summary() for n, m in metrics.items()}),
                                  allow_nan=False)
@@ -339,9 +443,9 @@ def train(config, out, device):
                 for model in instances.values():
                     model.train()
     for runtime in graphs.values():
-        if "coarse_backbone" in runtime:
-            runtime["coarse_backbone"].clear()
-    torch.save({n: m.state_dict() for n, m in instances.items()}, out / "weights.pt")
+        for key in ("coarse_backbone", "stage_backbone", "hybrid_backbone"):
+            if key in runtime:
+                runtime[key].clear()
     return evaluate_models(config, instances, reference, device)
 
 
@@ -352,14 +456,22 @@ def main():
     evaluation = commands.add_parser("evaluate", help="evaluate saved weights and replay validation routes")
     for command in (training, evaluation):
         command.add_argument("--output", required=True, help="directory for weights, routes and metrics")
-        command.add_argument("--compile", action=argparse.BooleanOptionalAction, default=None, help="compile the shared byte readout and objective")
+        command.add_argument("--compile", action=argparse.BooleanOptionalAction, default=None, help="compile byte readout/loss, or the whole single-scale convolutional model for full training batches")
         command.add_argument("--device", default="auto", choices=["auto", "cuda"])
     training.add_argument("--cuda-graph-backbone", action=argparse.BooleanOptionalAction, default=None,
-                          help="replay the training byte backbone on full-sized batches using a CUDA graph")
+                          help="enable byte-stage replay or default U-Net stage replay on full training batches")
     training.add_argument("--coarse-graph-cache", type=int,
-                          help="maximum replay shapes per coarse scale (default 2 with byte replay, 0 disables)")
+                          help="maximum cached shapes per coarse GDN scale or U-Net stage (default 0 for hybrid, otherwise 2 with replay; 0 preserves GDN/hybrid byte replay)")
+    training.add_argument("--architecture", choices=["gdn", "conv", "hybrid"], default="gdn")
+    training.add_argument("--kernel-size", type=int, default=5)
     training.add_argument("--readout-pooling", choices=["concat", "channel-attention"], default="concat")
-    training.add_argument("--pooling", choices=POOLING_METHODS, default="mean")
+    training.add_argument("--lambda-count-advantage", type=float, help="undiscounted token-count advantage weight (default 0.01, or 0 when another emission penalty is selected)")
+    training.add_argument("--lambda-emit", type=float, default=0., help="direct loss weight on mean emission probability")
+    training.add_argument("--token-count-penalty", action="store_true", help="add each route's normalized emitted count to every byte routing cost")
+    training.add_argument("--init-emit-prob", type=float)
+    training.add_argument("--fixed-emit-stride", type=int, help="emit after native positions 0, stride, 2*stride, ...")
+    training.add_argument("--emission-gate", choices=["linear", "mlp"])
+    training.add_argument("--pooling", choices=POOLING_METHODS)
     training.add_argument("--layers-per-scale", type=int, nargs="+", action="append",
                           help="positive layer counts from bytes to coarsest scale; repeat for each model")
     training.add_argument("--residual-taps", type=int, nargs="+",
@@ -368,20 +480,27 @@ def main():
     training.add_argument("--head-dim", type=int, default=32)
     training.add_argument("--lambda-byte", type=float, default=1.)
     training.add_argument("--coarse-objective", choices=["l1", "cosine"], default="l1")
-    training.add_argument("--lambda-coarse", type=float, default=1.)
-    training.add_argument("--routing-decay", type=float, default=1.0, help="per-byte routing discount in [0, 1]")
+    training.add_argument("--lambda-coarse", type=float, default=0.)
+    training.add_argument("--routing-decay", type=float, help="per-byte routing discount in [0, 1]")
     training.add_argument("--lambda-route", type=float, default=1.)
     training.add_argument("--data", default=str(ROOT / "data/wikitext-103/bytes"))
     training.add_argument("--eval-split", choices=["validation", "test"], default="validation")
     training.add_argument("--length", type=int, default=8192)
+    training.add_argument("--route-microbatch", type=int, help="maximum windows per routed backward pass within an optimizer batch")
     training.add_argument("--group-size", type=int, default=8)
     duration = training.add_mutually_exclusive_group()
     duration.add_argument("--steps", type=int, default=1000)
     duration.add_argument("--epochs", type=int, help="shuffle nonoverlapping windows once per epoch")
     training.add_argument("--cosine", action="store_true", help="decay LR from --lr to zero over the full run")
+    training.add_argument("--within-book", action="store_true", help="tile each book independently using split offsets")
+    training.add_argument("--drop-book-tails", action="store_true",
+                          help="train on full within-book windows and full batches; keep all validation bytes")
     training.add_argument("--full-validation", action="store_true", help="score every held-out byte once")
+    training.add_argument("--routing-diagnostics", action="store_true",
+                          help="evaluate initialization and three routing controls on the held-out split")
     training.add_argument("--batch-size", type=int, default=1, help="independent byte windows per step")
     training.add_argument("--eval-windows", type=int, default=4)
+    training.add_argument("--checkpoint-every", type=int, default=250, help="replace weights.pt every N completed optimizer steps")
     training.add_argument("--log-every", type=int, default=10)
     training.add_argument("--lr", type=float, default=3e-4)
     training.add_argument("--seed", type=int, default=1234)
@@ -391,11 +510,25 @@ def main():
     out = Path(args.output)
     device = torch.device("cuda")
     if args.command == "train":
+        args.lambda_count_advantage = count_advantage_weight(
+            args.lambda_count_advantage, args.lambda_emit, args.token_count_penalty)
+        conv = args.architecture == "conv"
+        hybrid = args.architecture == "hybrid"
+        if args.init_emit_prob is None:
+            args.init_emit_prob = .25 if hybrid else .2
+        if args.routing_decay is None:
+            args.routing_decay = .999 if hybrid else 1.
+        if hybrid:
+            args.pooling = args.pooling or "projected-residual-attention"
+            args.emission_gate = args.emission_gate or "mlp"
+            args.layers_per_scale = args.layers_per_scale or [[4], [0, 4]]
+        args.pooling = args.pooling or ("channel-attention" if conv else "mean")
+        args.emission_gate = args.emission_gate or ("mlp" if conv else "linear")
         if args.compile is None:
             args.compile = args.residual_taps is None
         if args.cuda_graph_backbone is None:
             args.cuda_graph_backbone = args.residual_taps is None
-        args.layers_per_scale = args.layers_per_scale or [[3]]
+        args.layers_per_scale = args.layers_per_scale or ([[6], [2, 2, 2]] if conv else [[3]])
         args.data = str(Path(args.data).resolve())
         report = train(args, out, device)
     else:

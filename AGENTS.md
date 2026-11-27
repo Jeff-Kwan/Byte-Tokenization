@@ -8,3 +8,5 @@
 - When the proposed algorithm changes, update docs/METHOD.md in the same change. Keep it a concise description of the current method.
 - When a training optimization changes, update docs/OPTIMIZATIONS.md with its scope, controls, and measured tradeoffs.
 - Every time you discover a mistake in the code, you must assess whether it carries wider impact in the repository, what it affects, and report to the user immediately.
+
+- Execute the user’s batch size and trajectory count directly. Introduce microbatching or lower-memory substitutions only when explicitly requested. Report an actual out-of-memory failure with the measured configuration.
