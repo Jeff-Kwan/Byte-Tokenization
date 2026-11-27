@@ -21,6 +21,19 @@ def test_only_later_byte_costs_credit_each_action():
     assert costs.grad is None
 
 
+@pytest.mark.parametrize("decay", [0.0, 0.7, 1.0])
+def test_routing_decay_matches_explicit_future_costs(decay):
+    costs = torch.arange(14.).square().reshape(1, 2, 7)
+    logits = torch.zeros_like(costs, requires_grad=True)
+    actions = torch.ones_like(costs, dtype=torch.bool)
+    routing_loss(costs, logits, actions, routing_decay=decay).backward()
+    expected = torch.zeros_like(costs)
+    for t in range(7):
+        for u in range(t + 1, 7):
+            expected[..., t] += decay**(u-t-1) * (costs[..., u] - costs.flip((1,))[..., u])
+    torch.testing.assert_close(logits.grad, expected * 0.5 / (2 * 7))
+
+
 def test_interval_mean_forecasts_start_at_the_next_byte():
     torch.manual_seed(13)
     model = HierarchicalModel([1, 2], dim=4, head_dim=2,

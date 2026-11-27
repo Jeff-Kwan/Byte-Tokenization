@@ -35,7 +35,7 @@ Each gate uses its own `MeanPool` from `model/pooling.py`. To try another method
 3. Feed the actual emitted vectors to the next causal GDN stack in order. After observing each emitted vector, a linear layer on the new coarse state forecasts the next one. Repeat the emission procedure if another scale follows. An upper decision is eligible only where its input scale received a token.
 4. After byte $t$, concatenate the normalized fine state and the separately RMS-normalized latest forecast from each coarse scale. A bias-free linear projection gives 256 logits for byte $t+1$. A coarse scale contributes zeros until its first emission. All features are zero before the first byte.
 5. Compute byte cross-entropy averaged over windows, routes, and bytes. At each coarse scale, compare the forecast made **at the preceding arrival** with the detached actual emitted vector using mean absolute error. Average over dimensions and adjacent token pairs per route (zero for fewer than two emissions), average over windows and routes, then sum over coarse scales.
-6. For each eligible gate decision at raw byte $t$ on route $g$, sum that route’s byte cross-entropies strictly after $t$ and divide by the window length. Subtract the mean corresponding suffix cost of the other routes on the same window. Detach this difference and multiply by the log probability of the sampled action (emit or continue). Sum over decisions and gates, averaging over windows and routes. This is the routing surrogate minimized by the optimizer.
+6. For each eligible gate decision at raw byte $t$ on route $g$, sum that route’s future byte cross-entropies with weights $1,\gamma,\gamma^2,\ldots$ starting at byte $t+1$ and divide by the window length. Subtract the mean corresponding suffix cost of the other routes on the same window. Detach this difference and multiply by the log probability of the sampled action (emit or continue). Sum over decisions and gates, averaging over windows and routes. This is the routing surrogate minimized by the optimizer.
 7. Backpropagate the weighted sum of byte, coarse, and routing losses; take one AdamW step per model on the shared batch. With one scale, use one trajectory and compute only the weighted byte loss. A short final window is scored at its actual length and weighted as one window in its batch.
 
 ### Running experiments
@@ -47,6 +47,8 @@ python -m experiments.experiment train --layers-per-scale 7 --layers-per-scale 4
   --width 128 --head-dim 32 --output runs/seven-block-comparison
 python -m experiments.experiment evaluate --output runs/seven-block-comparison
 ```
+
+Set $\gamma$ with `--routing-decay` (range 0 to 1, default 1.0). It applies on the raw byte clock at every gate.
 
 Use `--lambda-byte`, `--lambda-coarse`, and `--lambda-route` to weight the byte NTP, coarse forecast, and routing objectives respectively. Each defaults to 1. Perplexity uses the unweighted byte NTP loss. With one scale, byte NTP is the only loss computed.
 

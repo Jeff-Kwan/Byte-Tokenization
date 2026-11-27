@@ -52,9 +52,11 @@ where $a$ indexes an eligible decision, including a decision to continue, and $S
 Sample $G$ independent joint trajectories on the same bytes. Raw position aligns their costs even when their boundaries disagree. For trajectory $i$, use a leave-one-out advantage:
 
 $$
-D_i(t)=\frac1T\sum_{u=t+1}^{T}e_{i,u},\qquad
+D_i(t)=\frac1T\sum_{u=t+1}^{T}\gamma^{u-t-1}e_{i,u},\qquad
 A_i(t)=D_i(t)-\frac1{G-1}\sum_{m\ne i}D_m(t).
 $$
+
+The per-byte routing decay $\gamma$ defaults to 1 for the undiscounted objective. Smaller values downweight delayed routing credit.
 
 Conditional on the byte window, the peer baseline is independent of trajectory $i$'s sampled action, so subtracting it preserves the expected routing gradient. For an upper gate, use the raw endpoint of the arriving lower-scale token. Peers contribute their future byte costs even if their upper gates had no decision at that position.
 

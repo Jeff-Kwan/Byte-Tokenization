@@ -75,6 +75,7 @@ def models(config, device):
             raise ValueError(f"duplicate model specification {name}")
         models_by_name[name] = HierarchicalModel(
             layers, dim=config.width, head_dim=config.head_dim, lambda_byte=config.lambda_byte,
+            routing_decay=getattr(config, "routing_decay", 1.0),
             lambda_coarse=config.lambda_coarse, lambda_route=config.lambda_route,
         ).to(device)
     return models_by_name
@@ -325,6 +326,7 @@ def main():
     training.add_argument("--head-dim", type=int, default=32)
     training.add_argument("--lambda-byte", type=float, default=1.)
     training.add_argument("--lambda-coarse", type=float, default=1.)
+    training.add_argument("--routing-decay", type=float, default=1.0, help="per-byte routing discount in [0, 1]")
     training.add_argument("--lambda-route", type=float, default=1.)
     training.add_argument("--data", default=str(ROOT / "data/wikitext-103/bytes"))
     training.add_argument("--eval-split", choices=["validation", "test"], default="validation")

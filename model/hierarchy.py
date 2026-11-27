@@ -10,7 +10,7 @@ from model.gdn import make_scale
 from model.pooling import MeanPool
 
 
-def routing_loss(byte_costs, logits, actions, eligible=None):
+def routing_loss(byte_costs, logits, actions, eligible=None, *, routing_decay=1.0):
     """Time-aligned leave-one-out REINFORCE for [sequence, trajectory, time]."""
     group_size, length = byte_costs.shape[1:]
     if group_size < 2:
@@ -19,7 +19,17 @@ def routing_loss(byte_costs, logits, actions, eligible=None):
     # nearly equal returns. Both the baseline and the return are linear.
     costs = byte_costs.detach()
     relative = (costs - costs.mean(1, keepdim=True)) * (group_size / (group_size - 1))
-    future = relative[..., 1:].flip((-1,)).cumsum(-1).flip((-1,)) / length
+    future = relative[..., 1:]
+    if routing_decay == 1.0:
+        future = future.flip((-1,)).cumsum(-1).flip((-1,))
+    elif routing_decay:
+        # Combine adjacent discounted spans in logarithmically many parallel steps.
+        span = 1
+        while span < future.size(-1):
+            tail = future[..., :-span] + routing_decay**span * future[..., span:]
+            future = torch.cat((tail, future[..., -span:]), dim=-1)
+            span *= 2
+    future = future / length
     log_pi = F.logsigmoid(torch.where(actions[..., :-1], logits[..., :-1], -logits[..., :-1]))
     if eligible is not None:
         log_pi = log_pi * eligible[..., :-1]
@@ -40,10 +50,13 @@ class HierarchicalModel(nn.Module):
     """One upstream GDN backbone per scale, with a gate between adjacent scales."""
 
     def __init__(self, layers_per_scale, dim=128, head_dim=32, *,
-                 lambda_byte=1.0, lambda_coarse=1.0, lambda_route=1.0, pooling_factory=MeanPool):
+                 lambda_byte=1.0, lambda_coarse=1.0, lambda_route=1.0, routing_decay=1.0, pooling_factory=MeanPool):
         super().__init__()
         if any(not math.isfinite(w) or w < 0 for w in (lambda_byte, lambda_coarse, lambda_route)):
             raise ValueError("loss weights must be finite and nonnegative")
+        if not 0 <= routing_decay <= 1:
+            raise ValueError("routing_decay must be between zero and one")
+        self.routing_decay = routing_decay
         self.lambda_byte = lambda_byte
         self.lambda_coarse = lambda_coarse
         self.lambda_route = lambda_route
@@ -147,7 +160,7 @@ class HierarchicalModel(nn.Module):
         total = self.lambda_byte * byte
         route = byte.new_zeros(())
         if policies:
-            route = sum(routing_loss(costs, *policy) for policy in policies)
+            route = sum(routing_loss(costs, *policy, routing_decay=self.routing_decay) for policy in policies)
             total = total + self.lambda_coarse * coarse_loss + self.lambda_route * route
         return dict(loss=total, byte_loss=byte, coarse_loss=coarse_loss,
                     route_loss=route, byte_costs=costs, logits=scores[:, :, 1:],
