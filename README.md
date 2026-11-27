@@ -56,6 +56,10 @@ Use `--lambda-byte`, `--lambda-coarse`, and `--lambda-route` to weight the byte 
 
 `python -m experiments.profile_hierarchy --layers-per-scale 4 2 1` measures the forward and backward passes. `python -m experiments.profile_stacked --layers-per-scale 4 2 1` measures an optimizer step at batch size eight.
 
+Training accepts `--compile` to compile the byte projection and byte cross-entropy. Gate sampling, variable-length pooling and the upstream GDN kernels execute outside this region. Add `--cuda-graph-backbone` to replay the fixed-size byte backbone’s forward and backward passes on full training batches. Validation and partial batches use the ordinary backbone. Both options use the standard readout.
+
+To compare compiler settings with the step profiler, pass `--compile objective` or `--compile full`. The latter wraps the entire model. `--no-fullgraph` permits graph breaks (the default). `--dynamic` forces dynamic shapes. For the whole-model comparison, `--eager-emission` explicitly excludes the gate, interval pooling, and packing from compilation.
+
 ### Full WikiText run
 
 `experiments/train-full.sh` trains one six-layer vanilla baseline and both six-layer hierarchies (3–3 and 2–2–2) for two shuffled passes over the training stream, with eight independent windows per optimizer update and eight routes per window for the hierarchy. Windows are nonoverlapping within each epoch. The final short window participates in its batch. AdamW's learning rate decays from 0.0003 to zero along one cosine curve across both epochs.

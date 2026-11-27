@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from experiments.backbone_graph import capture_byte_backbone
 from model.gdn import make_tap_model
 from model.hierarchy import HierarchicalModel
 
@@ -57,7 +58,10 @@ def autocast(device):
 
 def models(config, device):
     models_by_name = {}
+    compile_objective = getattr(config, "compile", False)
     if config.residual_taps is not None:
+        if compile_objective:
+            raise ValueError("--compile supports the shared byte objective; --residual-taps uses a separate readout")
         if any(not math.isfinite(w) or w < 0 for w in
                (config.lambda_byte, config.lambda_coarse, config.lambda_route)):
             raise ValueError("loss weights must be finite and nonnegative")
@@ -73,11 +77,14 @@ def models(config, device):
         name = "-".join(map(str, layers))
         if name in models_by_name:
             raise ValueError(f"duplicate model specification {name}")
-        models_by_name[name] = HierarchicalModel(
+        model = HierarchicalModel(
             layers, dim=config.width, head_dim=config.head_dim, lambda_byte=config.lambda_byte,
             routing_decay=getattr(config, "routing_decay", 1.0),
             lambda_coarse=config.lambda_coarse, lambda_route=config.lambda_route,
         ).to(device)
+        if compile_objective:
+            model.compile_byte_objective()
+        models_by_name[name] = model
     return models_by_name
 
 
@@ -245,6 +252,9 @@ def train(config, out, device):
         raise ValueError("group_size must be at least two for learned boundaries")
     if config.group_size < 1:
         raise ValueError("group_size must be positive")
+    use_graph = getattr(config, "cuda_graph_backbone", False)
+    if use_graph and config.residual_taps is not None:
+        raise ValueError("--cuda-graph-backbone requires the standard byte backbone; --residual-taps uses a different forward pass")
     train_bytes = open_bytes(config.data, "train")
     if config.epochs is not None:
         if config.epochs < 1:
@@ -268,8 +278,12 @@ def train(config, out, device):
     torch.save(reference, out / "heldout.pt")
     rng = np.random.default_rng(config.seed)
     torch.manual_seed(config.seed + 2)
-    for model in instances.values():
+    graphs = {}
+    batch_shape = (config.batch_size, config.length)
+    for name, model in instances.items():
         model.train()
+        if use_graph:
+            graphs[name] = capture_byte_backbone(model, config.batch_size, config.length, device)
     with (out / "training.jsonl").open("w") as log:
         for step, batch in enumerate(training_batches(config, train_bytes, rng), 1):
             lr = cosine_lr(step, config.steps, config.lr) if config.cosine else config.lr
@@ -287,7 +301,10 @@ def train(config, out, device):
                 tokens = windows(train_bytes, starts, length, device)
                 for name, model in instances.items():
                     with autocast(device):
-                        result = score(model, tokens, config)
+                        if use_graph and tokens.shape == batch_shape:
+                            result = score(model, tokens, config, byte_backbone=graphs[name])
+                        else:
+                            result = score(model, tokens, config)
                     (result["loss"] * (len(starts) / len(batch))).backward()
                     if logging:
                         metrics[name].add(result, tokens)
@@ -317,7 +334,10 @@ def main():
     evaluation = commands.add_parser("evaluate", help="evaluate saved weights and replay validation routes")
     for command in (training, evaluation):
         command.add_argument("--output", required=True, help="directory for weights, routes and metrics")
+        command.add_argument("--compile", action="store_true", help="compile the shared byte readout and objective")
         command.add_argument("--device", default="auto", choices=["auto", "cuda"])
+    training.add_argument("--cuda-graph-backbone", action="store_true",
+                          help="replay the training byte backbone on full-sized batches using a CUDA graph")
     training.add_argument("--layers-per-scale", type=int, nargs="+", action="append",
                           help="positive layer counts from bytes to coarsest scale; repeat for each model")
     training.add_argument("--residual-taps", type=int, nargs="+",
@@ -353,6 +373,8 @@ def main():
         report = train(args, out, device)
     else:
         config = argparse.Namespace(**json.loads((out / "config.json").read_text()))
+        if args.compile:
+            config.compile = True
         instances = models(config, device)
         weights = torch.load(out / "weights.pt", map_location=device, weights_only=True)
         for name, model in instances.items():

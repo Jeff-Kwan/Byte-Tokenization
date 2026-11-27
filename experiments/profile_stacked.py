@@ -16,7 +16,16 @@ def main():
     parser.add_argument("--layers-per-scale", type=int, nargs="+", required=True)
     parser.add_argument("--width", type=int, default=128)
     parser.add_argument("--head-dim", type=int, default=32)
-    parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--compile", nargs="?", choices=["objective", "full"], const="objective",
+                        help="compile the byte objective (default scope) or the full model")
+    parser.add_argument("--fullgraph", action=argparse.BooleanOptionalAction, default=False,
+                        help="require a single graph within the selected compile scope")
+    parser.add_argument("--dynamic", action=argparse.BooleanOptionalAction, default=None,
+                        help="force dynamic or static shapes; omit for PyTorch auto-dynamic")
+    parser.add_argument("--eager-emission", action="store_true",
+                        help="exclude routing and interval packing from whole-model compilation")
+    parser.add_argument("--cuda-graph-backbone", action="store_true",
+                        help="capture and replay the fixed-shape byte backbone forward and backward")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=5)
     args = parser.parse_args()
@@ -26,8 +35,23 @@ def main():
     torch.manual_seed(1234)
     model = HierarchicalModel(args.layers_per_scale, dim=args.width, head_dim=args.head_dim).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
-    if args.compile:
-        model = torch.compile(model)
+    if args.eager_emission:
+        if args.compile != "full":
+            parser.error("--eager-emission applies to --compile full")
+        model.disable_emission_compilation()
+    graph_kwargs = {}
+    capture_s = 0.0
+    if args.cuda_graph_backbone:
+        from experiments.backbone_graph import capture_byte_backbone
+        torch.cuda.synchronize()
+        start = perf_counter()
+        graph_kwargs["byte_backbone"] = capture_byte_backbone(model, 8, 8192, device)
+        torch.cuda.synchronize()
+        capture_s = perf_counter() - start
+    if args.compile == "objective":
+        model.compile_byte_objective(fullgraph=args.fullgraph, dynamic=args.dynamic)
+    elif args.compile == "full":
+        model = torch.compile(model, fullgraph=args.fullgraph, dynamic=args.dynamic)
     stream = open_bytes(ROOT / "data/wikitext-103/bytes", "train")
     rng = np.random.default_rng(1234)
     times, allocated, reserved = [], [], []
@@ -38,7 +62,7 @@ def main():
         start = perf_counter()
         opt.zero_grad(set_to_none=True)
         with autocast(device):
-            out = model(x, group_size=8)
+            out = model(x, group_size=8, **graph_kwargs)
         out["loss"].backward()
         opt.step()
         torch.cuda.synchronize()
@@ -51,7 +75,7 @@ def main():
         del out
         print(f"step {step+1}: {seconds:.4f}s", flush=True)
     assert all(p.grad is None or torch.isfinite(p.grad).all() for p in model.parameters())
-    print(json.dumps(dict(**vars(args), parameters=sum(p.numel() for p in model.parameters()),
+    print(json.dumps(dict(**vars(args), capture_s=capture_s, parameters=sum(p.numel() for p in model.parameters()),
                           seconds=times, median=median(times), peak_allocated_GiB=max(allocated),
                           peak_reserved_GiB=max(reserved))), flush=True)
 
