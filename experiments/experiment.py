@@ -20,6 +20,7 @@ from model.routed import count_advantage_weight
 
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_GATE_LR_MULTIPLIER = 0.1
 
 
 def open_bytes(data, split):
@@ -79,6 +80,25 @@ def cosine_lr(step, steps, peak):
     return peak * (1 + math.cos(math.pi * progress)) / 2
 
 
+def make_optimizer(model, lr, gate_lr_multiplier=DEFAULT_GATE_LR_MULTIPLIER):
+    """Separate all emission-gate parameters from the remaining model weights."""
+    if not math.isfinite(gate_lr_multiplier) or gate_lr_multiplier < 0:
+        raise ValueError("gate LR multiplier must be finite and nonnegative")
+    gate_ids = {id(p) for gate in getattr(model, "gates", ()) for p in gate.parameters()}
+    gate, rest = [], []
+    for parameter in model.parameters():
+        (gate if id(parameter) in gate_ids else rest).append(parameter)
+    groups = [dict(params=rest, lr=lr, lr_multiplier=1.)]
+    if gate:
+        groups.append(dict(params=gate, lr=lr * gate_lr_multiplier, lr_multiplier=gate_lr_multiplier))
+    return torch.optim.AdamW(groups, lr=lr)
+
+
+def set_learning_rate(optimizer, lr):
+    for group in optimizer.param_groups:
+        group["lr"] = lr * group["lr_multiplier"]
+
+
 def autocast(device):
     if device.type == "cuda":
         return torch.autocast("cuda", dtype=torch.bfloat16)
@@ -90,6 +110,9 @@ def models(config, device):
     compile_objective = getattr(config, "compile", False)
     convolutional = getattr(config, "architecture", "gdn") == "conv"
     hybrid = getattr(config, "architecture", "gdn") == "hybrid"
+    if (getattr(config, "count_modulated_advantage", False) or
+            getattr(config, "count_horizon_prior", False)) and not convolutional:
+        raise ValueError("--count-modulated-advantage is supported for convolutional models")
     if getattr(config, "fixed_emit_stride", None) is not None and not convolutional:
         raise ValueError("fixed emission is supported for convolutional hierarchies")
     if (convolutional or hybrid) and (config.residual_taps is not None or config.lambda_coarse or
@@ -126,6 +149,8 @@ def models(config, device):
             model = HybridModel(layers, head_dim=config.head_dim, kernel_size=config.kernel_size, **common).to(device)
         elif convolutional:
             model = ConvUNet(layers, kernel_size=config.kernel_size,
+                            count_modulated_advantage=getattr(config, "count_modulated_advantage", False),
+                            count_horizon_prior=getattr(config, "count_horizon_prior", False),
                             fixed_emit_stride=getattr(config, "fixed_emit_stride", None), **common).to(device)
         else:
             model = HierarchicalModel(layers, head_dim=config.head_dim, lambda_coarse=config.lambda_coarse,
@@ -318,6 +343,7 @@ def save_weights(out, instances):
 
 
 def train(config, out, device):
+    config.gate_lr_multiplier = getattr(config, "gate_lr_multiplier", DEFAULT_GATE_LR_MULTIPLIER)
     for field in ("steps", "length", "batch_size", "eval_windows", "log_every", "head_dim", "width", "checkpoint_every"):
         if getattr(config, field) < 1:
             raise ValueError(f"{field} must be positive")
@@ -364,7 +390,7 @@ def train(config, out, device):
     with (out / "config.json").open("x") as file:
         json.dump(vars(config), file, indent=2)
         file.write("\n")
-    opts = {name: torch.optim.AdamW(model.parameters(), lr=config.lr) for name, model in instances.items()}
+    opts = {name: make_optimizer(model, config.lr, config.gate_lr_multiplier) for name, model in instances.items()}
     heldout = open_bytes(config.data, config.eval_split)
     starts = (list(range(0, len(heldout), config.length)) if config.full_validation else
               offsets(heldout, config.length, config.eval_windows, np.random.default_rng(config.seed + 1)))
@@ -402,8 +428,7 @@ def train(config, out, device):
             lr = cosine_lr(step, config.steps, config.lr) if config.cosine else config.lr
             for opt in opts.values():
                 opt.zero_grad(set_to_none=True)
-                for group in opt.param_groups:
-                    group["lr"] = lr
+                set_learning_rate(opt, lr)
             # The short final corpus window participates in the same update.
             by_length = {}
             for start in batch:
@@ -431,7 +456,7 @@ def train(config, out, device):
                 save_weights(out, instances)
                 print(f"Saved weights.pt at step {step}", flush=True)
             if logging:
-                row = json.dumps(dict(step=step, lr=lr, models={n: m.summary() for n, m in metrics.items()}),
+                row = json.dumps(dict(step=step, lr=lr, gate_lr=lr * config.gate_lr_multiplier, models={n: m.summary() for n, m in metrics.items()}),
                                  allow_nan=False)
                 print(row, flush=True)
                 log.write(row + "\n")
@@ -465,6 +490,12 @@ def main():
     training.add_argument("--architecture", choices=["gdn", "conv", "hybrid"], default="gdn")
     training.add_argument("--kernel-size", type=int, default=5)
     training.add_argument("--readout-pooling", choices=["concat", "channel-attention"], default="concat")
+    training.add_argument("--gate-lr-multiplier", type=float, default=DEFAULT_GATE_LR_MULTIPLIER,
+                          help="emission-gate learning rate relative to the model (default 0.1), including cosine decay")
+    training.add_argument("--count-horizon-prior", action="store_true",
+                          help="add init emission probability times discounted horizon to the count pseudocount")
+    training.add_argument("--count-modulated-advantage", action="store_true",
+                          help="scale positive reward advantages by LOO/own discounted emission counts; replaces token penalties (conv)")
     training.add_argument("--lambda-count-advantage", type=float, help="undiscounted token-count advantage weight (default 0.01, or 0 when another emission penalty is selected)")
     training.add_argument("--lambda-emit", type=float, default=0., help="direct loss weight on mean emission probability")
     training.add_argument("--token-count-penalty", action="store_true", help="add each route's normalized emitted count to every byte routing cost")
@@ -510,6 +541,8 @@ def main():
     out = Path(args.output)
     device = torch.device("cuda")
     if args.command == "train":
+        if args.count_modulated_advantage and args.lambda_count_advantage is None:
+            args.lambda_count_advantage = 0.
         args.lambda_count_advantage = count_advantage_weight(
             args.lambda_count_advantage, args.lambda_emit, args.token_count_penalty)
         conv = args.architecture == "conv"

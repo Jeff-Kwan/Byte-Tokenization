@@ -183,3 +183,54 @@ def test_shared_prediction_advantage_matches_independent_gate_gradients(normaliz
     assert actual_grads[0] is expected_grads[0] is None
     for actual_grad, expected_grad in zip(actual_grads[1:], expected_grads[1:]):
         torch.testing.assert_close(actual_grad, expected_grad)
+
+
+@pytest.mark.parametrize("decay", [0., .95, 1.])
+@pytest.mark.parametrize("prior_probability", [0., .5])
+def test_count_modulation_matches_reward_recurrence_and_gradients(decay, prior_probability):
+    torch.manual_seed(8)
+    costs = torch.randn(2, 3, 6, requires_grad=True)
+    # Equal rewards must give zero signal even when emission counts differ.
+    with torch.no_grad():
+        costs[1].fill_(2.)
+    actions = torch.rand(2, 3, 6) < .5
+    eligible = torch.ones_like(actions)
+    eligible[0, 1, 2] = False
+    logits = torch.randn_like(costs, requires_grad=True)
+    actual = routing_loss(costs, logits, actions, eligible, routing_decay=decay,
+                          count_modulated_advantage=True, count_prior_probability=prior_probability)
+    reward = torch.zeros(2, 3)
+    count = torch.zeros(2, 3)
+    shaped = torch.zeros_like(costs)
+    horizon = 0.
+    for t in reversed(range(6)):
+        horizon = 1 + decay * horizon
+        count = (actions[..., t] & eligible[..., t]).float() + decay * count
+        if t < 5:
+            reward = -costs.detach()[..., t + 1] + decay * reward
+        for i in range(3):
+            peers = [j for j in range(3) if j != i]
+            advantage = reward[:, i] - reward[:, peers].mean(1)
+            prior = 1 + prior_probability * horizon
+            ratio = (count[:, peers].mean(1) + prior) / (count[:, i] + prior)
+            shaped[:, i, t] = advantage.clamp_min(0) * ratio + advantage.clamp_max(0)
+    log_pi = torch.nn.functional.logsigmoid(torch.where(actions, logits, -logits))
+    expected = -(shaped * log_pi * eligible).sum(-1).mean() / 6
+    torch.testing.assert_close(actual, expected)
+    grad, cost_grad = torch.autograd.grad(actual, (logits, costs), allow_unused=True)
+    expected_grad, = torch.autograd.grad(expected, logits)
+    torch.testing.assert_close(grad, expected_grad)
+    assert cost_grad is None
+    assert torch.count_nonzero(grad[1]) == 0
+    assert torch.count_nonzero(grad[..., -1]) == 0
+
+
+def test_conv_count_modulation_replaces_penalties():
+    from model.conv_unet import ConvUNet
+
+    model = ConvUNet([1, 1, 1], dim=4, count_modulated_advantage=True)
+    assert model.count_advantage_scale == model.lambda_emit == 0
+    assert model.token_count_normalizer is None
+    for penalty in ({"lambda_emit": .02}, {"token_count_penalty": True}, {"lambda_count_advantage": .01}):
+        with pytest.raises(ValueError, match="replaces additive"):
+            ConvUNet([1, 1, 1], dim=4, count_modulated_advantage=True, **penalty)

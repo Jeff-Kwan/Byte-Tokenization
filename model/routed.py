@@ -12,14 +12,8 @@ def count_advantage_weight(weight, lambda_emit, token_count_penalty):
     return weight
 
 
-def _prediction_advantage(costs, routing_decay):
-    """Detached leave-one-out future byte costs, shared by all gates."""
-    group_size, length = costs.shape[1:]
-    if group_size < 2:
-        raise ValueError("group REINFORCE requires at least two trajectories")
-    costs = costs.detach()
-    relative = (costs - costs.mean(1, keepdim=True)) * (group_size / (group_size - 1))
-    future = relative[..., 1:]
+def _discounted_suffix(future, routing_decay):
+    """Inclusive discounted sums along the final (raw-byte time) axis."""
     if routing_decay == 1.0:
         future = future.flip((-1,)).cumsum(-1).flip((-1,))
     elif routing_decay:
@@ -29,13 +23,28 @@ def _prediction_advantage(costs, routing_decay):
             tail = future[..., :-span] + routing_decay**span * future[..., span:]
             future = torch.cat((tail, future[..., -span:]), dim=-1)
             span *= 2
+    return future
+
+
+def _prediction_advantage(costs, routing_decay):
+    """Detached leave-one-out future byte costs, shared by all gates."""
+    group_size, length = costs.shape[1:]
+    if group_size < 2:
+        raise ValueError("group REINFORCE requires at least two trajectories")
+    costs = costs.detach()
+    relative = (costs - costs.mean(1, keepdim=True)) * (group_size / (group_size - 1))
+    future = relative[..., 1:]
+    future = _discounted_suffix(future, routing_decay)
     future = future / length
     return future
 
 
 def routing_loss(byte_costs, logits, actions, eligible=None, *, routing_decay=1.0, token_count_normalizer=None,
-                 count_advantage_scale=0., prediction_advantage=None):
+                 count_advantage_scale=0., prediction_advantage=None, count_modulated_advantage=False,
+                 count_prior_probability=0.):
     """Time-aligned leave-one-out REINFORCE for [sequence, trajectory, time]."""
+    if count_modulated_advantage and (token_count_normalizer is not None or count_advantage_scale):
+        raise ValueError("count modulation replaces additive token penalties")
     group_size, length = byte_costs.shape[1:]
     if prediction_advantage is None or token_count_normalizer is not None:
         costs = byte_costs.detach()
@@ -44,6 +53,21 @@ def routing_loss(byte_costs, logits, actions, eligible=None, *, routing_decay=1.
             costs = costs + actions.sum(-1, keepdim=True) / (length * token_count_normalizer)
         prediction_advantage = _prediction_advantage(costs, routing_decay)
     future = prediction_advantage.detach()
+    if count_modulated_advantage:
+        counts = actions.detach().float()
+        if eligible is not None:
+            counts = counts * eligible
+        counts = _discounted_suffix(counts, routing_decay)[..., :-1]
+        peers = (counts.sum(1, keepdim=True) - counts) / (group_size - 1)
+        prior = 1.
+        if count_prior_probability:
+            horizon = _discounted_suffix(torch.ones_like(actions[:1, :1], dtype=torch.float32),
+                                         routing_decay)[..., :-1]
+            prior = prior + count_prior_probability * horizon
+        ratio = (peers + prior) / (counts + prior)
+        # Negative cost advantage is positive reward advantage. Keep the
+        # existing 1/T policy-loss normalization; counts are raw discounted sums.
+        future = future.clamp_max(0) * ratio + future.clamp_min(0)
     if count_advantage_scale:
         counts = actions.sum(-1, keepdim=True).float()
         relative_count = (counts - counts.mean(1, keepdim=True)) * (group_size / (group_size - 1))
@@ -139,7 +163,10 @@ class RoutedByteModel(nn.Module):
             route = sum(routing_loss(costs, *policy, routing_decay=self.routing_decay,
                                      token_count_normalizer=self.token_count_normalizer,
                                      count_advantage_scale=self.count_advantage_scale,
-                                     prediction_advantage=prediction_advantage) for policy in policies)
+                                     prediction_advantage=prediction_advantage,
+                                     count_modulated_advantage=getattr(self, "count_modulated_advantage", False),
+                                     count_prior_probability=getattr(self, "count_prior_probability", 0.))
+                        for policy in policies)
             if coarse_loss is not None:
                 total = total + self.lambda_coarse * coarse_loss
             total = total + self.lambda_route * route

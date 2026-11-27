@@ -1,0 +1,28 @@
+import torch
+
+from experiments.experiment import cosine_lr, make_optimizer, set_learning_rate
+
+
+def test_gate_learning_rate_default_override_and_cosine():
+    model = torch.nn.Module()
+    model.gates = torch.nn.ModuleList([torch.nn.Linear(2, 1)])
+    model.backbone = torch.nn.Linear(2, 1)
+    for multiplier in (None, 1.):
+        optimizer = (make_optimizer(model, 3e-4) if multiplier is None else
+                     make_optimizer(model, 3e-4, multiplier))
+        main, gate = optimizer.param_groups
+        assert {id(p) for p in gate['params']} == {id(p) for p in model.gates.parameters()}
+        assert {id(p) for p in main['params']} == {id(p) for p in model.backbone.parameters()}
+        ratio = .1 if multiplier is None else multiplier
+        for step in (1, 50, 100):
+            lr = cosine_lr(step, 100, 3e-4)
+            set_learning_rate(optimizer, lr)
+            assert main['lr'] == lr
+            assert gate['lr'] == lr * ratio
+        for p in model.parameters():
+            p.data.fill_(1.)
+            p.grad = torch.ones_like(p)
+        set_learning_rate(optimizer, 3e-4)
+        optimizer.step()
+        actual_ratio = (1 - model.gates[0].weight[0, 0]) / (1 - model.backbone.weight[0, 0])
+        torch.testing.assert_close(actual_ratio, torch.tensor(ratio), atol=1e-3, rtol=0)

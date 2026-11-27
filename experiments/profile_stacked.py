@@ -7,7 +7,8 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from experiments.experiment import ROOT, autocast, offsets, open_bytes, windows
+from experiments.experiment import (ROOT, DEFAULT_GATE_LR_MULTIPLIER, autocast,
+                                    make_optimizer, offsets, open_bytes, windows)
 from model.hierarchy import HierarchicalModel
 from model.pooling import POOLING_METHODS
 
@@ -15,6 +16,7 @@ from model.pooling import POOLING_METHODS
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--layers-per-scale", type=int, nargs="+", required=True)
+    parser.add_argument("--gate-lr-multiplier", type=float, default=DEFAULT_GATE_LR_MULTIPLIER)
     parser.add_argument("--width", type=int, default=128)
     parser.add_argument("--head-dim", type=int, default=32)
     parser.add_argument("--compile", nargs="?", choices=["objective", "full"], const="objective",
@@ -44,7 +46,7 @@ def main():
     torch.manual_seed(1234)
     model = HierarchicalModel(args.layers_per_scale, dim=args.width, head_dim=args.head_dim,
                               emission_gate=args.emission_gate, pooling_factory=POOLING_METHODS[args.pooling]).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
+    opt = make_optimizer(model, lr=3e-4, gate_lr_multiplier=args.gate_lr_multiplier)
     if args.eager_emission:
         if args.compile != "full":
             parser.error("--eager-emission applies to --compile full")

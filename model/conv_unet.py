@@ -33,10 +33,19 @@ class ConvUNet(RoutedByteModel):
 
     def __init__(self, depths=(2, 2, 2), dim=64, kernel_size=5, *,
                  pooling_factory=ChannelWiseAttentionPool, emission_gate="mlp", lambda_emit=0., token_count_penalty=False, init_emit_prob=0.2, fixed_emit_stride=None,
-                 lambda_byte=1., lambda_route=1., routing_decay=1., lambda_count_advantage=None):
+                 lambda_byte=1., lambda_route=1., routing_decay=1., lambda_count_advantage=None,
+                 count_modulated_advantage=False, count_horizon_prior=False):
         super().__init__()
         if not math.isfinite(lambda_emit) or lambda_emit < 0:
             raise ValueError("lambda_emit must be finite and nonnegative")
+        if count_horizon_prior and not count_modulated_advantage:
+            raise ValueError("count horizon prior requires count-modulated advantage")
+        self.count_prior_probability = init_emit_prob if count_horizon_prior else 0.
+        self.count_modulated_advantage = count_modulated_advantage
+        if count_modulated_advantage:
+            if lambda_emit or token_count_penalty or lambda_count_advantage not in (None, 0):
+                raise ValueError("count modulation replaces additive token penalties")
+            lambda_count_advantage = 0.
         lambda_count_advantage = count_advantage_weight(lambda_count_advantage, lambda_emit, token_count_penalty)
         if not math.isfinite(lambda_count_advantage) or lambda_count_advantage < 0:
             raise ValueError("lambda_count_advantage must be finite and nonnegative")

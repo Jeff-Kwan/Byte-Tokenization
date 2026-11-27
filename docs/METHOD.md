@@ -76,6 +76,38 @@ A_{i,s}^{\rm route}(t)=A_i(t)+\lambda_{\rm count}\left(Q_{i,s}-\frac{1}{G-1}\sum
 $$
 The count term charges for producing coarse tokens. Its weight is constant across the window. Both advantages are unwhitened.
 
+## Count-modulated positive reward advantage (convolutional U-Net option)
+
+This option replaces additive token costs with a preference among trajectories that predict better than their peers. For a gate decision after byte $t$, define the next-byte loss $\ell_{i,t}=e_{i,t+1}$. At the final position its reward-to-go is zero because there is no remaining target in the window. With zero terminal conditions, compute
+
+$$
+R_{i,t}=-\ell_{i,t}+\gamma R_{i,t+1},\qquad
+C_{i,t}=a_{i,t}+\gamma C_{i,t+1}.
+$$
+
+Counts include the current sampled emission and future eligible emissions on the raw-byte clock, using the same discount as reward. They are discounted sums, not rates or averages over the remaining horizon. Across the other trajectories of the same window, let
+
+$$
+A^R_{i,t}=R_{i,t}-\frac1{G-1}\sum_{j\ne i}R_{j,t},\qquad
+\bar C_{i,t}=\frac1{G-1}\sum_{j\ne i}C_{j,t},
+$$
+$$
+\widetilde A^R_{i,t}=\max(A^R_{i,t},0)\frac{\bar C_{i,t}+1}{C_{i,t}+1}
++\min(A^R_{i,t},0).
+$$
+
+A successful route receives stronger reinforcement when it uses fewer discounted emissions than its peers, and weaker reinforcement when it uses more. Negative reward advantages are unchanged. Equal reward-to-go gives zero routing signal regardless of counts. The positive pseudocount keeps the ratio finite even with no emissions.
+
+The policy surrogate is $L_{\rm route}=-(BGT)^{-1}\sum_{b,i,t\text{ eligible}}\operatorname{stopgrad}(\widetilde A^R_{b,i,t})\log\pi(a_{b,i,t})$. The existing sequence-length normalization is applied to the policy loss, not the counts. There is no whitening and no extra count weight. Byte cross-entropy remains unchanged; additive count, broadcast count and direct probability penalties are disabled. This deliberately shapes the routing gradient: the trajectory-dependent multiplier does not preserve the unbiased gradient of the original expected byte loss.
+
+The horizon-prior variant uses $H_t=1+\gamma H_{t+1}$ with zero terminal horizon, and replaces the multiplier by
+$$
+w_{i,t}=\frac{\bar C_{i,t}+1+p_{\rm init}H_t}{C_{i,t}+1+p_{\rm init}H_t}.
+$$
+Here $\bar C$ remains the leave-one-out mean. The fixed initial emission probability anchors the denominator as learned counts shrink; the horizon includes the current decision and shortens at the window end. Enable it with `--count-horizon-prior` alongside count modulation. No additive token penalty is introduced.
+
+Select with `--architecture conv --count-modulated-advantage`. Other model families retain their existing objective.
+
 ## Combined learning rule
 
 Let $\operatorname{sg}$ denote stop-gradient, $K_{i,\ell}$ the number of completed tokens at coarse scale $\ell$, and $d$ their dimension. Its native next-token loss is
@@ -116,3 +148,7 @@ The broadcast penalty adds $N_i/(T p_0)$ to every byte cost before constructing 
 ## Hybrid convolutional GDN
 
 A causal convolutional residual block embeds local byte context before the GDN stages. The layout gives the number of full upstream GDN blocks per actual scale. A zero first entry places the first gate directly after the byte conv. Between stages, a gate closes intervals and the projected residual attention pool writes their normalized summaries. Each scale supplies its own RMS-normalized final state to the merge. At each byte, a coarse scale supplies its latest completed state or zero before its first arrival. Concatenate these aligned states, project to embedding width, apply one byte-resolution causal conv block, RMS-normalize, and project to next-byte logits.
+
+## Gate learning rate
+
+All emission-gate parameters use a separate optimizer group with learning rate $\eta_{\rm gate}=m\eta_{\rm model}$, where the configurable multiplier defaults to $m=0.1$. The ratio is preserved throughout cosine decay. Backbone, pooling and readout parameters use the main learning rate. This slows policy adaptation without changing the routing objective.
