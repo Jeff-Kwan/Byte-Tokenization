@@ -7,7 +7,7 @@ from torch import nn
 from transformers.modeling_outputs import CausalLMOutput
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vendor" / "flash-linear-attention"))
-from fla.models.gated_deltanet import GatedDeltaNetConfig, GatedDeltaNetForCausalLM, GatedDeltaNetModel
+from fla.models.gated_deltanet import GatedDeltaNetConfig, GatedDeltaNetModel
 
 
 def byte_config(dim, head_dim, depth):
@@ -48,10 +48,8 @@ class ByteTapReadout(nn.Module):
         return CausalLMOutput(logits=self.readout(torch.cat(features, dim=-1)))
 
 
-def make_byte_model(dim, head_dim, depth, taps=None):
+def make_tap_model(dim, head_dim, depth, taps):
     config = byte_config(dim, head_dim, depth)
-    if taps is None or tuple(taps) == (depth,):
-        return GatedDeltaNetForCausalLM(config)
     if sorted(set(taps)) != list(taps) or not taps or taps[0] < 1 or taps[-1] != depth:
         raise ValueError("readout taps must increase and end at the final layer")
     return ByteTapReadout(config, tuple(taps))

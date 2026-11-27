@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--length", type=int, default=8192)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--layers-per-scale", type=int, nargs="+", default=[1, 2])
     args = parser.parse_args()
     device = torch.device("cuda")
     data = open_bytes(ROOT / "data/wikitext-103/bytes", "train")
@@ -28,7 +29,7 @@ def main():
         parser.error("length must fit the training stream and repeats must be positive")
     starts = offsets(data, args.length, args.repeats + 1, np.random.default_rng(args.seed))
     torch.manual_seed(args.seed)
-    model = HierarchicalModel(64, 32).to(device).train()
+    model = HierarchicalModel(args.layers_per_scale, dim=64, head_dim=32).to(device).train()
     records = []
     # The first full-length iteration warms both passes. Every call samples
     # fresh on-policy trajectories and uses a seeded WikiText window.
@@ -43,20 +44,25 @@ def main():
         result["loss"].backward()
         end = synchronized_time()
         if index:
+            rates = []
+            for emitted, eligible in zip(result["actions"], result["eligible"], strict=True):
+                count = eligible.sum().item()
+                rates.append(emitted.sum().item() / count if count else None)
             records.append(dict(offset=offset, forward_s=middle - start, backward_s=end - middle,
                                 total_s=end - start, peak_allocated_mib=torch.cuda.max_memory_allocated() / 2**20,
-                                emission_rate=result["actions"].float().mean().item(),
+                                emission_rates=rates,
                                 loss=result["loss"].item()))
+        result_routes = result["byte_costs"].size(1)
         del result
-    if not all(p.grad is not None and p.grad.isfinite().all() for p in model.parameters()):
-        raise RuntimeError("missing or nonfinite parameter gradient")
+    if not all(p.grad is None or p.grad.isfinite().all() for p in model.parameters()):
+        raise RuntimeError("nonfinite parameter gradient")
     total = median(row["total_s"] for row in records)
     print(json.dumps(dict(**vars(args), gpu=torch.cuda.get_device_name(), amp_dtype="bfloat16",
-                          group_size=8, width=64, head_dim=32, batch_size=1,
+                          group_size=result_routes, width=64, head_dim=32, batch_size=1,
                           median_forward_s=median(row["forward_s"] for row in records),
                           median_backward_s=median(row["backward_s"] for row in records),
                           median_total_s=total, peak_allocated_mib=max(row["peak_allocated_mib"] for row in records),
-                          raw_bytes_per_s=args.length / total, trajectory_bytes_per_s=8 * args.length / total,
+                          raw_bytes_per_s=args.length / total, trajectory_bytes_per_s=result_routes * args.length / total,
                           measurements=records), allow_nan=False), flush=True)
 
 

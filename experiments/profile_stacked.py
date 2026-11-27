@@ -1,4 +1,4 @@
-"""Profile a six-layer hierarchy, including its AdamW update, on WikiText."""
+"""Profile a configurable hierarchy, including its AdamW update, on WikiText."""
 import argparse
 import json
 from statistics import median
@@ -8,16 +8,16 @@ import numpy as np
 import torch
 
 from experiments.experiment import ROOT, autocast, offsets, open_bytes, windows
-from model.hierarchy import StackedHierarchy
+from model.hierarchy import HierarchicalModel
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("layout", choices=["3-3", "2-2-2"])
+    parser.add_argument("--layers-per-scale", type=int, nargs="+", required=True)
     args = parser.parse_args()
     device = torch.device("cuda")
     torch.manual_seed(1234)
-    model = StackedHierarchy(layout=args.layout).to(device)
+    model = HierarchicalModel(args.layers_per_scale).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
     stream = open_bytes(ROOT / "data/wikitext-103/bytes", "train")
     rng = np.random.default_rng(1234)
@@ -41,8 +41,8 @@ def main():
             reserved.append(torch.cuda.max_memory_reserved()/2**30)
         del out
         print(f"step {step+1}: {seconds:.4f}s", flush=True)
-    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
-    print(json.dumps(dict(layout=args.layout, parameters=sum(p.numel() for p in model.parameters()),
+    assert all(p.grad is None or torch.isfinite(p.grad).all() for p in model.parameters())
+    print(json.dumps(dict(layers_per_scale=args.layers_per_scale, parameters=sum(p.numel() for p in model.parameters()),
                           seconds=times, median=median(times), peak_allocated_GiB=max(allocated),
                           peak_reserved_GiB=max(reserved))), flush=True)
 

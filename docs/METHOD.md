@@ -4,7 +4,7 @@ The model learns **when to summarize** a stream of bytes. A fine causal model se
 
 ## From bytes to nested intervals
 
-Index scales by $\ell=0,\ldots,L-1$, with bytes at scale zero. Each scale uses the upstream Gated DeltaNet backbone, including its final RMSNorm. Within every block, $u=x+\mathrm{GDN}(N_1(x))$ and $y=u+\mathrm{SwiGLUMLP}(N_2(u))$, with separate learned RMS normalizations. Both residual additions operate within the same scale; only emitted interval summaries move upward. Let $z^\ell_i$ be its $i$-th input and $h^\ell_i=F_\ell(z^\ell_{1:i})$ its state readout. At the byte scale, $z^0_t=E(x_t)$. After processing a native token, each scale below the top samples a boundary:
+A depth list $(n_0,\ldots,n_{L-1})$ specifies $n_\ell$ blocks at scale $\ell$, with bytes at scale zero and one emission gate between adjacent scales. Each scale uses the upstream Gated DeltaNet backbone, including its final RMSNorm. Within every block, $u=x+\mathrm{GDN}(N_1(x))$ and $y=u+\mathrm{SwiGLUMLP}(N_2(u))$, with separate learned RMS normalizations. Both residual additions operate within the same scale; only emitted interval summaries move upward. Let $z^\ell_i$ be its $i$-th input and $h^\ell_i=F_\ell(z^\ell_{1:i})$ its state readout. At the byte scale, $z^0_t=E(x_t)$. After processing a native token, each scale below the top samples a boundary:
 
 $$
 b^\ell_i\sim\operatorname{Bernoulli}\!\left(\sigma(w_\ell^\top h^\ell_i+c_\ell)\right).
@@ -16,7 +16,7 @@ $$
 z^{\ell+1}_j=N^{\rm pool}_\ell\!\left(\frac{1}{b-a}\sum_{i=a+1}^{b}h^\ell_i\right),
 $$
 
-where $N$ denotes learned RMS normalization. The closing token is included, and all states in the interval contribute equally. A trailing open interval produces no token. Each stack carries its own memory across its emissions.
+The pooling module computes the interval mean; the hierarchy then applies learned RMS normalization $N^{\rm pool}_\ell$. The closing token is included, and all states in the interval contribute equally. A trailing open interval produces no token. Each stack carries its own memory across its emissions.
 
 In the two-scale model, a gate can act after every byte. In the three-scale model, the middle gate can act only after a middle token arrives. Its intervals therefore group whole middle tokens; each such token has equal weight in the upper mean regardless of its byte length. Coarse predictions never enter the finer stacks or gates. Under teacher forcing, each stack consumes the actual tokens constructed below it. The byte states can be computed once and shared across sampled segmentations; once a scale's boundaries are known, all its completed intervals can be pooled together.
 
@@ -28,13 +28,13 @@ $$
 q(x_{t+1}\mid x_{\le t},B_{\le t})=
 \operatorname{softmax}\!\left(
 W_{\rm out}\left[
-N^{\rm read}_0(h^0_t)\,;\,
+h^0_t\,;\,
 N^{\rm read}_1(p^1_{k_1(t)+1})\,;\,\ldots\,;\,
 N^{\rm read}_{L-1}(p^{L-1}_{k_{L-1}(t)+1})
-\right]+d_{\rm out}\right).
+\right]\right).
 $$
 
-The brackets concatenate features. Each scale has its own readout RMSNorm, separate from the normalization used in pooling. Thus the single affine head adds a learned logit contribution from each scale. Information crosses scales through emitted tokens and meets at the byte head. For the first byte, the fine feature is zero and the coarse features come from their initial forecasts. If a byte closes intervals at multiple scales, all resulting forecasts first affect the **following** byte.
+The brackets concatenate one normalized feature per scale. The fine state $h^0_t$ already includes the backbone’s final RMSNorm. Each coarse forecast has its own readout RMSNorm after its forecast projection. With a single scale, concatenation is the identity and the logits reduce to $W_{\rm out} h^0_t$, the vanilla Gated DeltaNet byte head. For the first byte, the fine feature is zero and the coarse features come from their initial forecasts. If a byte closes intervals at multiple scales, all resulting forecasts first affect the **following** byte.
 
 ## Why a boundary receives credit only for future bytes
 
@@ -73,9 +73,11 @@ For one window, minimize the surrogate
 
 $$
 \mathcal L=\frac1G\sum_{i=1}^{G}\left[
- C(B_i)+\sum_{\ell=1}^{L-1}L_{i,\ell}
- +\sum_{a\in B_i}\operatorname{sg}(A_i(t_a))\log\pi_\theta(b_a\mid S_a)
+ \lambda_{\rm byte}C(B_i)+\lambda_{\rm coarse}\sum_{\ell=1}^{L-1}L_{i,\ell}
+ +\lambda_{\rm route}\sum_{a\in B_i}\operatorname{sg}(A_i(t_a))\log\pi_\theta(b_a\mid S_a)
 \right].
 $$
+
+The three coefficients weight byte prediction, coarse forecasts, and routing credit independently. With one scale, there are no coarse targets or gate decisions; the objective reduces to $\lambda_{\rm byte} C$.
 
 The positive sign follows from minimizing cost: a sampled action with lower future cost than its peers receives a negative advantage, so gradient descent increases its log probability. The routing term credits byte prediction alone; the coarse losses shape continuous representations along sampled paths. To distinguish useful coarse forecasts from useful boundary placement, compare byte prediction after zeroing coarse forecasts at fixed boundaries and after shuffling boundaries at fixed emission counts. [Model implementation](../model/hierarchy.py)

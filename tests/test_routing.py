@@ -23,61 +23,88 @@ def test_only_later_byte_costs_credit_each_action():
 
 def test_interval_mean_forecasts_start_at_the_next_byte():
     torch.manual_seed(13)
-    model = HierarchicalModel(4, 2)
-    model.predict = torch.nn.Identity()
+    model = HierarchicalModel([1, 2], dim=4, head_dim=2,
+                              lambda_byte=0.25, lambda_coarse=0.5, lambda_route=2.)
+    model.forecasts[0] = torch.nn.Identity()
     tokens = torch.tensor([[1, 2, 3, 4, 5, 6]])
     routes = torch.tensor([[[False, True, False, False, True, False], [False] * 6]])
-    embedding = model.fine.embeddings
+    embedding = model.scales[0].embeddings
     # Isolate interval pooling and forecast alignment from sequence mixing.
-    for scale in (model.fine, model.coarse):
+    for scale in model.scales:
         scale.layers = torch.nn.ModuleList()
         scale.norm = torch.nn.Identity()
     with torch.no_grad():
         # Make epsilon significant so RMSNorm(sum) and RMSNorm(mean) differ.
         embedding.weight.mul_(1e-3)
         hidden = embedding(tokens)[0]
-        first = model.pool_norm(hidden[:2].mean(0))
-        second = model.pool_norm(hidden[2:5].mean(0))
-        prior = model.initial_prediction
-        emitted = torch.stack((prior, prior, first, first, first, second))
-        context = torch.stack((emitted, prior.expand_as(emitted)))
-        past = torch.cat((torch.zeros_like(hidden[:1]), hidden[:-1])).expand_as(context)
-        scores = model.readout(torch.cat((context, past), -1))
-        expected = -scores.log_softmax(-1).gather(-1, tokens.expand(2, -1)[..., None]).squeeze(-1)
-        result = model(tokens, group_size=2, actions=routes)
-    torch.testing.assert_close(result["byte_costs"][0], expected)
-    # Two predictions on the first route, zero on the empty route.
+        first = model.pool_norms[0](hidden[:2].mean(0))
+        second = model.pool_norms[0](hidden[2:5].mean(0))
+        prior = model.priors[0]
+        emitted = torch.stack((prior, first, first, first, second, second))
+        context = model.forecast_norms[0](torch.stack((emitted, prior.expand_as(emitted))))
+        expected = model.readout(torch.cat((hidden.expand_as(context), context), -1))
+        result = model(tokens, group_size=2, actions=(routes,))
+    torch.testing.assert_close(result["logits"][0], expected)
+    torch.testing.assert_close(result["loss"], 0.25 * result["byte_loss"]
+                               + 0.5 * result["coarse_loss"] + 2 * result["route_loss"])
     torch.testing.assert_close(result["coarse_loss"], ((prior - first).abs().mean()
                                                       + (first - second).abs().mean()) / 4)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="upstream kernels require an accelerator")
-def test_third_scale_changes_logits_only_after_a_nested_emission():
-    from model.hierarchy import StackedHierarchy
-
+def test_four_scales_align_nested_emissions_to_future_bytes():
     torch.manual_seed(17)
-    model = StackedHierarchy(128, 32, "2-2-2").cuda().eval()
-    x = torch.tensor([[1, 2, 3, 4, 5, 6]], device="cuda")
-    lower = torch.tensor([[[False, True, False, True, False, True]]], device="cuda").expand(1, 2, 6)
+    depths = [2, 1, 1, 1]
+    class SumPool(torch.nn.Module):
+        def __init__(self, dim):
+            super().__init__()
+            self.dim = dim
+
+        def forward(self, hidden, ends):
+            self.ends = ends
+            positions = torch.arange(hidden.size(2), device=hidden.device)
+            member = (ends[..., :-1, None] <= positions) & (positions < ends[..., 1:, None])
+            return member.to(hidden.dtype) @ hidden
+
+    model = HierarchicalModel(depths, dim=64, head_dim=32, pooling_factory=SumPool).cuda().eval()
+    pools = [module for module in model.modules() if isinstance(module, SumPool)]
+    assert [pool.dim for pool in pools] == [64] * 3
+    assert [len(scale.layers) for scale in model.scales] == depths
+    x = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], device="cuda")
+    lower = torch.zeros((1, 2, 8), device="cuda", dtype=torch.bool)
+    lower[..., 1::2] = True
+    middle = torch.zeros_like(lower)
+    middle[..., [3, 7]] = True
     upper = torch.zeros_like(lower)
     upper[0, 0, 3] = True
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-        out = model(x, 2, actions=lower, upper_actions=upper)
-    assert torch.equal(out["upper_actions"], upper)
+        out = model(x, 2, actions=(lower, middle, upper))
+    assert [pool.ends[0, 0].tolist() for pool in pools] == [[0, 2, 4, 6, 8], [0, 2, 4], [0, 1]]
+    assert pools[-1].ends[0, 1].tolist() == [0, 0]  # padded route with no emission
+    for actual, replay in zip(out["actions"], (lower, middle, upper), strict=True):
+        assert torch.equal(actual, replay)
     costs = out["byte_costs"][0]
     torch.testing.assert_close(costs[0, :4], costs[1, :4])
     assert not torch.equal(costs[0, 4:], costs[1, 4:])
 
 
-def test_every_scale_and_baseline_uses_the_full_residual_block():
-    from fla.models.gated_deltanet.modeling_gated_deltanet import GatedDeltaNetBlock, GatedDeltaNetForCausalLM
-    from model.gdn import make_byte_model
-    from model.hierarchy import StackedHierarchy
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="upstream kernels require an accelerator")
+def test_single_scale_matches_upstream_next_byte_logits():
+    from fla.models.gated_deltanet import GatedDeltaNetForCausalLM
+    from model.gdn import byte_config
 
-    baseline = make_byte_model(128, 32, 6)
-    assert type(baseline) is GatedDeltaNetForCausalLM
-    for layout in ("3-3", "2-2-2"):
-        model = StackedHierarchy(128, 32, layout)
-        assert [len(scale.layers) for scale in model.scales] == list(map(int, layout.split("-")))
-        for stack in [baseline.model, *model.scales]:
-            assert all(type(layer) is GatedDeltaNetBlock for layer in stack.layers)
+    torch.manual_seed(23)
+    upstream = GatedDeltaNetForCausalLM(byte_config(64, 32, 2)).cuda().eval()
+    model = HierarchicalModel([2], dim=64, head_dim=32).cuda().eval()
+    x = torch.randint(0, 256, (2, 16), device="cuda")
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        # Nonuniform gains expose an extra application of the final RMSNorm.
+        upstream.model.norm.weight.copy_(torch.linspace(0.25, 2, 64, device="cuda"))
+        model.scales[0].load_state_dict(upstream.model.state_dict())
+        model.readout.load_state_dict(upstream.lm_head.state_dict())
+        result = model(x)
+        expected = upstream(input_ids=x).logits
+    assert len(model.gates) == 0
+    assert result["actions"] == ()
+    torch.testing.assert_close(result["loss"], result["byte_loss"])
+    torch.testing.assert_close(result["logits"].float(), expected[:, None].float(), rtol=0, atol=0)
