@@ -60,7 +60,6 @@ class HierarchicalModel(nn.Module):
         self.pooling = nn.ModuleList(pooling_factory(dim) for _ in transitions)
         self.pool_norms = nn.ModuleList(nn.RMSNorm(dim, eps=1e-5) for _ in transitions)
         self.forecasts = nn.ModuleList(nn.Linear(dim, dim) for _ in transitions)
-        self.priors = nn.ParameterList(nn.Parameter(torch.zeros(dim)) for _ in transitions)
         self.forecast_norms = nn.ModuleList(nn.RMSNorm(dim, eps=1e-5) for _ in transitions)
         # The fine readout already has the upstream backbone's final RMSNorm.
         self.readout = nn.Linear(len(self.scales) * dim, 256, bias=False)
@@ -115,7 +114,6 @@ class HierarchicalModel(nn.Module):
 
             counts = emit.sum(-1)
             n = int(counts.max())
-            forecasts = self.priors[level].expand(batch, routes, 1, dim)
             if n:
                 offsets = interval_offsets(emit, n)
                 pooled = self.pool_norms[level](self.pooling[level](hidden, offsets))
@@ -125,18 +123,19 @@ class HierarchicalModel(nn.Module):
                     sequence = F.pad(sequence, (0, 0, 0, (-n) % 256))
                 native = self.scales[level + 1](inputs_embeds=sequence).last_hidden_state
                 hidden = native[:, :n].reshape(batch, routes, n, dim)
-                forecasts = torch.cat((forecasts, self.forecasts[level](hidden)), 2)
+                forecasts = self.forecasts[level](hidden)
                 native_valid = torch.arange(n, device=tokens.device) < counts[..., None]
-                errors = (forecasts[:, :, :-1] - pooled.detach()).float().abs().mean(-1)
-                coarse_loss = coarse_loss + ((errors * native_valid).sum(-1) / counts.clamp_min(1)).mean()
+                errors = (forecasts[:, :, :-1] - pooled[:, :, 1:].detach()).float().abs().mean(-1)
+                coarse_loss = coarse_loss + ((errors * native_valid[:, :, 1:]).sum(-1) / (counts - 1).clamp_min(1)).mean()
                 endpoints = endpoints.gather(2, (offsets[..., 1:] - 1).clamp_min(0))
             else:
-                hidden = forecasts[:, :, :0]
+                hidden = hidden.new_empty(batch, routes, 0, dim)
+                forecasts = hidden
                 native_valid = available[:, :, :0]
                 endpoints = endpoints[:, :, :0]
 
             latest = F.pad(raw_emit.cumsum(-1), (1, 0))
-            normalized = self.forecast_norms[level](forecasts)
+            normalized = F.pad(self.forecast_norms[level](forecasts), (0, 0, 1, 0))
             aligned = normalized.gather(2, latest[..., None].expand(-1, -1, -1, dim))
             features.append(torch.zeros_like(aligned) if ablate_coarse else aligned)
 

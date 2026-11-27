@@ -39,16 +39,18 @@ def test_interval_mean_forecasts_start_at_the_next_byte():
         hidden = embedding(tokens)[0]
         first = model.pool_norms[0](hidden[:2].mean(0))
         second = model.pool_norms[0](hidden[2:5].mean(0))
-        prior = model.priors[0]
-        emitted = torch.stack((prior, first, first, first, second, second))
-        context = model.forecast_norms[0](torch.stack((emitted, prior.expand_as(emitted))))
+        zero = torch.zeros_like(first)
+        emitted = torch.stack((zero, first, first, first, second, second))
+        context = model.forecast_norms[0](torch.stack((emitted, zero.expand_as(emitted))))
         expected = model.readout(torch.cat((hidden.expand_as(context), context), -1))
         result = model(tokens, group_size=2, actions=(routes,))
+        routes[..., 4] = False
+        assert model(tokens, group_size=2, actions=(routes,))["coarse_loss"].item() == 0
+        assert model(tokens, group_size=2, actions=(torch.zeros_like(routes),))["coarse_loss"].item() == 0
     torch.testing.assert_close(result["logits"][0], expected)
     torch.testing.assert_close(result["loss"], 0.25 * result["byte_loss"]
                                + 0.5 * result["coarse_loss"] + 2 * result["route_loss"])
-    torch.testing.assert_close(result["coarse_loss"], ((prior - first).abs().mean()
-                                                      + (first - second).abs().mean()) / 4)
+    torch.testing.assert_close(result["coarse_loss"], (first - second).abs().mean() / 2)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="upstream kernels require an accelerator")

@@ -22,7 +22,7 @@ In the two-scale model, a gate can act after every byte. In the three-scale mode
 
 ## Native forecasts and causal byte readout
 
-After observing coarse token $z^\ell_j$, scale $\ell>0$ forecasts its next token as $p^\ell_{j+1}=W_\ell h^\ell_j+d_\ell$. A learned vector $p^\ell_1$ supplies the forecast before its first token arrives. Let $k_\ell(t)$ count tokens delivered to scale $\ell$ through raw byte $t$. Its latest available forecast is then $p^\ell_{k_\ell(t)+1}$. The fine state goes directly to the byte head alongside these forecasts:
+After observing coarse token $z^\ell_j$, scale $\ell>0$ forecasts its next token as $p^\ell_{j+1}=W_\ell h^\ell_j+d_\ell$. Before the first arrival, the scale contributes a fixed zero vector to the readout. Let $k_\ell(t)$ count tokens delivered to scale $\ell$ through raw byte $t$. For $k_\ell(t)>0$, its latest available forecast is $p^\ell_{k_\ell(t)+1}$. The fine state goes directly to the byte head alongside these forecasts:
 
 $$
 q(x_{t+1}\mid x_{\le t},B_{\le t})=
@@ -34,7 +34,7 @@ N^{\rm read}_{L-1}(p^{L-1}_{k_{L-1}(t)+1})
 \right]\right).
 $$
 
-The brackets concatenate one normalized feature per scale. The fine state $h^0_t$ already includes the backbone’s final RMSNorm. Each coarse forecast has its own readout RMSNorm after its forecast projection. With a single scale, concatenation is the identity and the logits reduce to $W_{\rm out} h^0_t$, the vanilla Gated DeltaNet byte head. For the first byte, the fine feature is zero and the coarse features come from their initial forecasts. If a byte closes intervals at multiple scales, all resulting forecasts first affect the **following** byte.
+The brackets concatenate one normalized feature per scale. The fine state $h^0_t$ already includes the backbone’s final RMSNorm. Each coarse forecast has its own readout RMSNorm after its forecast projection. With a single scale, concatenation is the identity and the logits reduce to $W_{\rm out} h^0_t$, the vanilla Gated DeltaNet byte head. For the first byte, all features are zero. If a byte closes intervals at multiple scales, all resulting forecasts first affect the **following** byte.
 
 ## Why a boundary receives credit only for future bytes
 
@@ -63,11 +63,11 @@ Conditional on the byte window, the peer baseline is independent of trajectory $
 Let $\operatorname{sg}$ denote stop-gradient, $K_{i,\ell}$ the number of completed tokens at coarse scale $\ell$, and $d$ their dimension. Its native next-token loss is
 
 $$
-L_{i,\ell}=\frac{1}{K_{i,\ell}d}\sum_{j=1}^{K_{i,\ell}}
+L_{i,\ell}=\frac{1}{(K_{i,\ell}-1)d}\sum_{j=2}^{K_{i,\ell}}
 \left\|p^\ell_{i,j}-\operatorname{sg}(z^\ell_{i,j})\right\|_1,
 $$
 
-with zero contribution for an empty scale. Detaching the target trains the forecast to match the observed token. Earlier pooled tokens remain differentiable inputs to later predictions.
+for two or more arrivals, with zero contribution otherwise. Detaching the target trains the forecast to match the observed token. Earlier pooled tokens remain differentiable inputs to later predictions.
 
 For one window, minimize the surrogate
 
