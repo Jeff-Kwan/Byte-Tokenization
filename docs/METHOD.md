@@ -34,7 +34,7 @@ N^{\rm read}_{L-1}(p^{L-1}_{k_{L-1}(t)+1})
 \right]\right).
 $$
 
-The brackets concatenate one normalized feature per scale. The fine state $h^0_t$ already includes the backbone’s final RMSNorm. Each coarse forecast has its own readout RMSNorm after its forecast projection. With a single scale, concatenation is the identity and the logits reduce to $W_{\rm out} h^0_t$, the vanilla Gated DeltaNet byte head. For the first byte, all features are zero. If a byte closes intervals at multiple scales, all resulting forecasts first affect the **following** byte.
+The brackets concatenate one normalized feature per scale in the default readout. In the attention-readout variant, stack these same features into $S_t$ and replace the concatenation with $\sum_s \mathrm{softmax}_s(S_t W_a)_s \odot (S_t W_v)_s$. The readout learns its own projections; the softmax runs over scales at the same byte. A scale awaiting its first emission supplies a zero vector. A single scale feeds its normalized state directly to the byte projection. The fine state $h^0_t$ already includes the backbone’s final RMSNorm. Each coarse forecast has its own readout RMSNorm after its forecast projection. With a single scale, concatenation is the identity and the logits reduce to $W_{\rm out} h^0_t$, the vanilla Gated DeltaNet byte head. For the first byte, all features are zero. If a byte closes intervals at multiple scales, all resulting forecasts first affect the **following** byte.
 
 ## Why a boundary receives credit only for future bytes
 

@@ -38,6 +38,8 @@ Each gate defaults to mean pooling. Select `--pooling channel-attention` for a s
 6. For each eligible gate decision at raw byte $t$ on route $g$, sum that route’s future byte cross-entropies with weights $1,\gamma,\gamma^2,\ldots$ starting at byte $t+1$ and divide by the window length. Subtract the mean corresponding suffix cost of the other routes on the same window. Detach this difference and multiply by the log probability of the sampled action (emit or continue). Sum over decisions and gates, averaging over windows and routes. This is the routing surrogate minimized by the optimizer.
 7. Backpropagate the weighted sum of byte, coarse, and routing losses; take one AdamW step per model on the shared batch. With one scale, use one trajectory and compute only the weighted byte loss. A short final window is scored at its actual length and weighted as one window in its batch.
 
+Use `--readout-pooling channel-attention` to pool normalized readout features across scales at each byte before projecting to logits. The default is concatenation.
+
 ### Running experiments
 
 Specify each model with a separate list. For example, to compare a seven-block vanilla model with the three-scale model on the same batches:

@@ -7,7 +7,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from model.gdn import make_scale
-from model.pooling import MeanPool
+from model.pooling import ChannelWiseAttentionPool, MeanPool
 
 
 def routing_loss(byte_costs, logits, actions, eligible=None, *, routing_decay=1.0):
@@ -50,7 +50,8 @@ class HierarchicalModel(nn.Module):
     """One upstream GDN backbone per scale, with a gate between adjacent scales."""
 
     def __init__(self, layers_per_scale, dim=128, head_dim=32, *,
-                 lambda_byte=1.0, lambda_coarse=1.0, lambda_route=1.0, routing_decay=1.0, pooling_factory=MeanPool):
+                 lambda_byte=1.0, lambda_coarse=1.0, lambda_route=1.0, routing_decay=1.0, pooling_factory=MeanPool,
+                 readout_pooling="concat"):
         super().__init__()
         if any(not math.isfinite(w) or w < 0 for w in (lambda_byte, lambda_coarse, lambda_route)):
             raise ValueError("loss weights must be finite and nonnegative")
@@ -75,7 +76,12 @@ class HierarchicalModel(nn.Module):
         self.forecasts = nn.ModuleList(nn.Linear(dim, dim) for _ in transitions)
         self.forecast_norms = nn.ModuleList(nn.RMSNorm(dim, eps=1e-5) for _ in transitions)
         # The fine readout already has the upstream backbone's final RMSNorm.
-        self.readout = nn.Linear(len(self.scales) * dim, 256, bias=False)
+        if readout_pooling not in ("concat", "channel-attention"):
+            raise ValueError("unknown readout pooling method")
+        self.scale_pool = (ChannelWiseAttentionPool(dim)
+                           if readout_pooling == "channel-attention" and len(self.scales) > 1 else None)
+        width = dim if self.scale_pool is not None else len(self.scales) * dim
+        self.readout = nn.Linear(width, 256, bias=False)
         nn.init.normal_(self.readout.weight, std=self.scales[0].config.initializer_range)
 
     def compile_byte_objective(self, *, fullgraph=False, dynamic=None):
@@ -84,7 +90,9 @@ class HierarchicalModel(nn.Module):
 
     def _byte_objective(self, features, tokens):
         """Compute native next-byte logits and costs indexed by the bytes they score."""
-        scores = self.readout(torch.cat(features, dim=-1))
+        combined = (torch.cat(features, dim=-1) if self.scale_pool is None
+                    else self.scale_pool(torch.stack(features, dim=-2)))
+        scores = self.readout(combined)
         # Shift targets on the narrow byte axis, keeping the full logits contiguous.
         targets = F.pad(tokens[:, 1:], (0, 1), value=-100)[:, None].expand(scores.shape[:-1])
         next_costs = F.cross_entropy(scores.flatten(0, 2).float(), targets.reshape(-1),

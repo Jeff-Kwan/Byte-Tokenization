@@ -32,7 +32,13 @@ class ChannelWiseAttentionPool(nn.Module):
         self.attention = nn.Linear(dim, dim, bias=False)
         self.value = nn.Linear(dim, dim, bias=False)
 
-    def forward(self, hidden, ends):
+    def forward(self, hidden, ends=None):
+        if ends is None:
+            # Dense groups, e.g. the aligned scale features at each byte.
+            logits = self.attention(hidden)
+            weights = logits.softmax(dim=-2, dtype=torch.float32 if logits.dtype in
+                                    (torch.float16, torch.bfloat16) else logits.dtype)
+            return (weights * self.value(hidden)).sum(dim=-2)
         batch, routes, slots = ends.shape
         length, dim = hidden.shape[-2:]
         # Count interval ends through each position. Repeated ends skip empty
