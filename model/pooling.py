@@ -22,3 +22,41 @@ class MeanPool(nn.Module):
         routes = torch.arange(hidden.size(1), device=hidden.device)[None, :, None]
         sums = prefix[batch, routes, ends].diff(dim=2)
         return sums / ends.diff(dim=2).clamp_min(1).unsqueeze(-1)
+
+
+class ChannelWiseAttentionPool(nn.Module):
+    """Softmax attention over each completed interval, independently per channel."""
+
+    def __init__(self, dim):
+        super().__init__()
+        self.attention = nn.Linear(dim, dim, bias=False)
+        self.value = nn.Linear(dim, dim, bias=False)
+
+    def forward(self, hidden, ends):
+        batch, routes, slots = ends.shape
+        length, dim = hidden.shape[-2:]
+        # Count interval ends through each position. Repeated ends skip empty
+        # slots; the final bin receives the unfinished suffix and is discarded.
+        boundaries = ends.new_zeros(batch, routes, length + 1)
+        boundaries.scatter_add_(2, ends[..., 1:], torch.ones_like(ends[..., 1:]))
+        index = boundaries[..., :-1].cumsum(2)[..., None].expand(-1, -1, -1, dim)
+
+        def project(layer):
+            projected = layer(hidden)
+            if projected.dtype in (torch.float16, torch.bfloat16):
+                projected = projected.float()
+            return projected.expand_as(index)
+
+        logits = project(self.attention)
+        values = project(self.value)
+        bins = logits.new_zeros(batch, routes, slots, dim)
+        maxima = bins.scatter_reduce(2, index, logits.detach(), reduce="amax", include_self=False)
+        weights = (logits - maxima.gather(2, index)).exp()
+        totals = bins.scatter_add(2, index, weights)
+        weighted = bins.scatter_add(2, index, weights * values)
+        # Each nonempty bin contains a maximum with exp(logit - max) == 1.
+        denominator = totals[:, :, :-1]
+        return weighted[:, :, :-1] / denominator.masked_fill(denominator == 0, 1)
+
+
+POOLING_METHODS = {"mean": MeanPool, "channel-attention": ChannelWiseAttentionPool}

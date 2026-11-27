@@ -13,6 +13,7 @@ from torch.nn import functional as F
 from experiments.backbone_graph import capture_byte_backbone
 from model.gdn import make_tap_model
 from model.hierarchy import HierarchicalModel
+from model.pooling import POOLING_METHODS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +80,7 @@ def models(config, device):
             raise ValueError(f"duplicate model specification {name}")
         model = HierarchicalModel(
             layers, dim=config.width, head_dim=config.head_dim, lambda_byte=config.lambda_byte,
+            pooling_factory=POOLING_METHODS[getattr(config, "pooling", "mean")],
             routing_decay=getattr(config, "routing_decay", 1.0),
             lambda_coarse=config.lambda_coarse, lambda_route=config.lambda_route,
         ).to(device)
@@ -338,6 +340,7 @@ def main():
         command.add_argument("--device", default="auto", choices=["auto", "cuda"])
     training.add_argument("--cuda-graph-backbone", action=argparse.BooleanOptionalAction, default=None,
                           help="replay the training byte backbone on full-sized batches using a CUDA graph")
+    training.add_argument("--pooling", choices=POOLING_METHODS, default="mean")
     training.add_argument("--layers-per-scale", type=int, nargs="+", action="append",
                           help="positive layer counts from bytes to coarsest scale; repeat for each model")
     training.add_argument("--residual-taps", type=int, nargs="+",

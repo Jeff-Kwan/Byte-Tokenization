@@ -9,6 +9,7 @@ import torch
 
 from experiments.experiment import ROOT, autocast, offsets, open_bytes, windows
 from model.hierarchy import HierarchicalModel
+from model.pooling import POOLING_METHODS
 
 
 def main():
@@ -28,12 +29,13 @@ def main():
                         help="capture and replay the fixed-shape byte backbone forward and backward")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--pooling", choices=POOLING_METHODS, default="mean")
     args = parser.parse_args()
     if args.warmup < 1 or args.repeats < 1:
         parser.error("warmup and repeats must be positive")
     device = torch.device("cuda")
     torch.manual_seed(1234)
-    model = HierarchicalModel(args.layers_per_scale, dim=args.width, head_dim=args.head_dim).to(device)
+    model = HierarchicalModel(args.layers_per_scale, dim=args.width, head_dim=args.head_dim, pooling_factory=POOLING_METHODS[args.pooling]).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
     if args.eager_emission:
         if args.compile != "full":

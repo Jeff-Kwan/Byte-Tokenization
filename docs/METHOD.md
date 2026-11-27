@@ -16,7 +16,7 @@ $$
 z^{\ell+1}_j=N^{\rm pool}_\ell\!\left(\frac{1}{b-a}\sum_{i=a+1}^{b}h^\ell_i\right),
 $$
 
-The pooling module computes the interval mean; the hierarchy then applies learned RMS normalization $N^{\rm pool}_\ell$. The closing token is included, and all states in the interval contribute equally. A trailing open interval produces no token. Each stack carries its own memory across its emissions.
+The equation above uses the default interval mean. Alternatively, for the interval state matrix $X$, channel-wise attention pooling uses $y=\sum_i \mathrm{softmax}_{i}(XW_a)_i\odot(XW_v)_i$. The softmax normalizes over the interval separately for each channel. Each gate learns two bias-free matrices of shape $d\times d$. Both pooling methods include the closing token and apply learned RMS normalization to the pooled vector. A trailing open interval produces no token. Each stack carries its own memory across its emissions.
 
 In the two-scale model, a gate can act after every byte. In the three-scale model, the middle gate can act only after a middle token arrives. Its intervals therefore group whole middle tokens; each such token has equal weight in the upper mean regardless of its byte length. Coarse predictions never enter the finer stacks or gates. Under teacher forcing, each stack consumes the actual tokens constructed below it. The byte states can be computed once and shared across sampled segmentations; once a scale's boundaries are known, all its completed intervals can be pooled together.
 
