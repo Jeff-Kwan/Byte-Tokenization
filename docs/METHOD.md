@@ -69,7 +69,7 @@ L_{i,\ell}=\frac{1}{(K_{i,\ell}-1)d}\sum_{j=2}^{K_{i,\ell}}
 \left\|p^\ell_{i,j}-\operatorname{sg}(z^\ell_{i,j})\right\|_1,
 $$
 
-for two or more arrivals, with zero contribution otherwise. Detaching the target trains the forecast to match the observed token. Earlier pooled tokens remain differentiable inputs to later predictions.
+for two or more arrivals, with zero contribution otherwise. The cosine variant replaces each per-pair mean absolute error with $1-\cos(p^\ell_{i,j},\operatorname{sg}(z^\ell_{i,j}))$, using a norm floor of $10^{-8}$ for each vector. Detaching the target trains the forecast to match the observed token. Earlier pooled tokens remain differentiable inputs to later predictions.
 
 For one window, minimize the surrogate
 

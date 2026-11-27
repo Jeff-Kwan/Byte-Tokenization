@@ -34,10 +34,11 @@ def test_routing_decay_matches_explicit_future_costs(decay):
     torch.testing.assert_close(logits.grad, expected * 0.5 / (2 * 7))
 
 
-def test_interval_mean_forecasts_start_at_the_next_byte():
+@pytest.mark.parametrize("objective", ["l1", "cosine"])
+def test_interval_mean_forecasts_start_at_the_next_byte(objective):
     torch.manual_seed(13)
     model = HierarchicalModel([1, 2], dim=4, head_dim=2,
-                              lambda_byte=0.25, lambda_coarse=0.5, lambda_route=2.)
+                              coarse_objective=objective, lambda_byte=0.25, lambda_coarse=0.5, lambda_route=2.)
     model.forecasts[0] = torch.nn.Identity()
     tokens = torch.tensor([[1, 2, 3, 4, 5, 6]])
     routes = torch.tensor([[[False, True, False, False, True, False], [False] * 6]])
@@ -63,7 +64,9 @@ def test_interval_mean_forecasts_start_at_the_next_byte():
     torch.testing.assert_close(result["logits"][0], expected)
     torch.testing.assert_close(result["loss"], 0.25 * result["byte_loss"]
                                + 0.5 * result["coarse_loss"] + 2 * result["route_loss"])
-    torch.testing.assert_close(result["coarse_loss"], (first - second).abs().mean() / 2)
+    distance = ((first - second).abs().mean() if objective == "l1" else
+                1 - first.dot(second) / (first.norm() * second.norm()))
+    torch.testing.assert_close(result["coarse_loss"], distance / 2)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="upstream kernels require an accelerator")

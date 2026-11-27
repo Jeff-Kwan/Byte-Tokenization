@@ -51,13 +51,16 @@ class HierarchicalModel(nn.Module):
 
     def __init__(self, layers_per_scale, dim=128, head_dim=32, *,
                  lambda_byte=1.0, lambda_coarse=1.0, lambda_route=1.0, routing_decay=1.0, pooling_factory=MeanPool,
-                 readout_pooling="concat"):
+                 readout_pooling="concat", coarse_objective="l1"):
         super().__init__()
         if any(not math.isfinite(w) or w < 0 for w in (lambda_byte, lambda_coarse, lambda_route)):
             raise ValueError("loss weights must be finite and nonnegative")
         if not 0 <= routing_decay <= 1:
             raise ValueError("routing_decay must be between zero and one")
         self.routing_decay = routing_decay
+        if coarse_objective not in ("l1", "cosine"):
+            raise ValueError("unknown coarse objective")
+        self.coarse_objective = coarse_objective
         self.lambda_byte = lambda_byte
         self.lambda_coarse = lambda_coarse
         self.lambda_route = lambda_route
@@ -178,7 +181,12 @@ class HierarchicalModel(nn.Module):
                 native = self.scales[level + 1](inputs_embeds=sequence).last_hidden_state
                 hidden = native[:, :n].reshape(batch, routes, n, dim)
                 forecasts = self.forecasts[level](hidden)
-                errors = (forecasts[:, :, :-1] - pooled[:, :, 1:].detach()).float().abs().mean(-1)
+                prediction = forecasts[:, :, :-1]
+                target = pooled[:, :, 1:].detach()
+                if self.coarse_objective == "cosine":
+                    errors = 1 - F.cosine_similarity(prediction.float(), target.float(), dim=-1, eps=1e-8)
+                else:
+                    errors = (prediction - target).float().abs().mean(-1)
                 coarse_loss = coarse_loss + ((errors * native_valid[:, :, 1:]).sum(-1) / (counts - 1).clamp_min(1)).mean()
             else:
                 hidden = hidden.new_empty(batch, routes, 0, dim)

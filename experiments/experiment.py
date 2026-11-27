@@ -80,6 +80,7 @@ def models(config, device):
             raise ValueError(f"duplicate model specification {name}")
         model = HierarchicalModel(
             layers, dim=config.width, head_dim=config.head_dim, lambda_byte=config.lambda_byte,
+            coarse_objective=getattr(config, "coarse_objective", "l1"),
             readout_pooling=getattr(config, "readout_pooling", "concat"),
             pooling_factory=POOLING_METHODS[getattr(config, "pooling", "mean")],
             routing_decay=getattr(config, "routing_decay", 1.0),
@@ -129,7 +130,8 @@ def boundary_example(tokens, actions, limit=120):
 class Metrics:
     """Accumulate byte costs per byte, native objectives per window, and gate rates per opportunity."""
 
-    def __init__(self):
+    def __init__(self, config):
+        self.coarse_key = "coarse_" + getattr(config, "coarse_objective", "l1")
         self.bytes = self.windows = 0
         self.byte_nll = self.coarse = self.route = 0.0
         self.gates = []
@@ -163,7 +165,8 @@ class Metrics:
                 token_length_counts_bytes=dict(sorted(gate["lengths"].items())),
             ))
         if self.gates:
-            metrics.update(coarse_l1=self.coarse / self.windows, route_surrogate=self.route / self.windows)
+            metrics[self.coarse_key] = self.coarse / self.windows
+            metrics["route_surrogate"] = self.route / self.windows
         return metrics
 
 
@@ -177,7 +180,7 @@ def initial_reference(config, instances, stream, starts, device):
     for name, model in instances.items():
         model.eval()
         masks = []
-        metrics = Metrics()
+        metrics = Metrics(config)
         for start in starts:
             tokens = windows(stream, [start], config.length, device)
             with autocast(device):
@@ -209,7 +212,7 @@ def evaluate_models(config, instances, reference, device):
         shuffle = torch.Generator().manual_seed(config.seed + 4)
         saved = reference["models"][name]
         report["at_initialization"][name] = saved["metrics"]
-        learned = Metrics()
+        learned = Metrics(config)
         controls = {}
         examples = []
         for i, start in enumerate(starts):
@@ -229,7 +232,7 @@ def evaluate_models(config, instances, reference, device):
                 )
                 for mode, masks, ablate in modes:
                     replay = score(model, tokens, config, actions=masks, ablate_coarse=ablate)
-                    controls.setdefault(mode, Metrics()).add(replay, tokens)
+                    controls.setdefault(mode, Metrics(config)).add(replay, tokens)
                     del replay
                 if i < 3:
                     examples.append(dict(offset=start,
@@ -239,9 +242,9 @@ def evaluate_models(config, instances, reference, device):
         if controls:
             comparison = {mode: metrics.summary() for mode, metrics in controls.items()}
             comparison["boundary_examples"] = examples
-            comparison["coarse_l1_on_initial_routes"] = {
-                "at_initialization": saved["metrics"]["coarse_l1"],
-                "after_training": comparison["initialization_routes"]["coarse_l1"],
+            comparison[learned.coarse_key + "_on_initial_routes"] = {
+                "at_initialization": saved["metrics"][learned.coarse_key],
+                "after_training": comparison["initialization_routes"][learned.coarse_key],
             }
             report["comparisons"][name] = comparison
     return report
@@ -299,7 +302,7 @@ def train(config, out, device):
             for start in batch:
                 by_length.setdefault(min(config.length, len(train_bytes) - start), []).append(start)
             logging = step == 1 or step == config.steps or step % config.log_every == 0
-            metrics = {name: Metrics() for name in instances} if logging else {}
+            metrics = {name: Metrics(config) for name in instances} if logging else {}
             for length, starts in by_length.items():
                 tokens = windows(train_bytes, starts, length, device)
                 for name, model in instances.items():
@@ -350,6 +353,7 @@ def main():
     training.add_argument("--width", type=int, default=64)
     training.add_argument("--head-dim", type=int, default=32)
     training.add_argument("--lambda-byte", type=float, default=1.)
+    training.add_argument("--coarse-objective", choices=["l1", "cosine"], default="l1")
     training.add_argument("--lambda-coarse", type=float, default=1.)
     training.add_argument("--routing-decay", type=float, default=1.0, help="per-byte routing discount in [0, 1]")
     training.add_argument("--lambda-route", type=float, default=1.)
