@@ -56,6 +56,8 @@ Use `--lambda-byte`, `--lambda-coarse`, and `--lambda-route` to weight the byte 
 
 ### Profiling
 
+[Training optimizations and measured tradeoffs](docs/OPTIMIZATIONS.md)
+
 `python -m experiments.profile_hierarchy --layers-per-scale 4 2 1` measures the forward and backward passes. `python -m experiments.profile_stacked --layers-per-scale 4 2 1` measures an optimizer step at batch size eight.
 
 Standard training compiles the byte projection and cross-entropy and uses CUDA graph replay for the GDN forward and backward passes on full batches. The byte backbone has a fixed shape. Each coarse scale captures a padded sequence length the second time it appears within 32 calls. The default cache holds two lengths per scale, with a separate GPU memory pool for each. After the cache fills, a recurring length can replace one unused for the past 32 calls. Other lengths run eagerly. Gate sampling and pooling run on every batch. Partial batches and validation use the ordinary backbones.

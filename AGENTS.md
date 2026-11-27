@@ -6,4 +6,5 @@
 - Keep the project directory clean. Remove temporary files you create when they are no longer needed.
 - Use only the minimal functional tests needed to verify the changed behavior. Avoid redundant checks and elaborate test suites.
 - When the proposed algorithm changes, update docs/METHOD.md in the same change. Keep it a concise description of the current method.
+- When a training optimization changes, update docs/OPTIMIZATIONS.md with its scope, controls, and measured tradeoffs.
 - Every time you discover a mistake in the code, you must assess whether it carries wider impact in the repository, what it affects, and report to the user immediately.
