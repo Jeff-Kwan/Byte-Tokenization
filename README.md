@@ -56,7 +56,7 @@ Use `--lambda-byte`, `--lambda-coarse`, and `--lambda-route` to weight the byte 
 
 `python -m experiments.profile_hierarchy --layers-per-scale 4 2 1` measures the forward and backward passes. `python -m experiments.profile_stacked --layers-per-scale 4 2 1` measures an optimizer step at batch size eight.
 
-Training accepts `--compile` to compile the byte projection and byte cross-entropy. Gate sampling, variable-length pooling and the upstream GDN kernels execute outside this region. Add `--cuda-graph-backbone` to replay the fixed-size byte backbone’s forward and backward passes on full training batches. Validation and partial batches use the ordinary backbone. Both options use the standard readout.
+Training defaults to `--compile --cuda-graph-backbone` for the standard models. Use `--no-compile` and `--no-cuda-graph-backbone` to disable them independently. The first option compiles the byte projection and byte cross-entropy. Gate sampling, variable-length pooling and the upstream GDN kernels execute outside this region. The second option replays the fixed-size byte backbone’s forward and backward passes on full training batches. Validation and partial batches use the ordinary backbone. Both options use the standard readout.
 
 To compare compiler settings with the step profiler, pass `--compile objective` or `--compile full`. The latter wraps the entire model. `--no-fullgraph` permits graph breaks (the default). `--dynamic` forces dynamic shapes. For the whole-model comparison, `--eager-emission` explicitly excludes the gate, interval pooling, and packing from compilation.
 

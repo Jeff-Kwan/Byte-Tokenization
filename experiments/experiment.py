@@ -334,9 +334,9 @@ def main():
     evaluation = commands.add_parser("evaluate", help="evaluate saved weights and replay validation routes")
     for command in (training, evaluation):
         command.add_argument("--output", required=True, help="directory for weights, routes and metrics")
-        command.add_argument("--compile", action="store_true", help="compile the shared byte readout and objective")
+        command.add_argument("--compile", action=argparse.BooleanOptionalAction, default=None, help="compile the shared byte readout and objective")
         command.add_argument("--device", default="auto", choices=["auto", "cuda"])
-    training.add_argument("--cuda-graph-backbone", action="store_true",
+    training.add_argument("--cuda-graph-backbone", action=argparse.BooleanOptionalAction, default=None,
                           help="replay the training byte backbone on full-sized batches using a CUDA graph")
     training.add_argument("--layers-per-scale", type=int, nargs="+", action="append",
                           help="positive layer counts from bytes to coarsest scale; repeat for each model")
@@ -368,13 +368,17 @@ def main():
     out = Path(args.output)
     device = torch.device("cuda")
     if args.command == "train":
+        if args.compile is None:
+            args.compile = args.residual_taps is None
+        if args.cuda_graph_backbone is None:
+            args.cuda_graph_backbone = args.residual_taps is None
         args.layers_per_scale = args.layers_per_scale or [[3]]
         args.data = str(Path(args.data).resolve())
         report = train(args, out, device)
     else:
         config = argparse.Namespace(**json.loads((out / "config.json").read_text()))
-        if args.compile:
-            config.compile = True
+        if args.compile is not None:
+            config.compile = args.compile
         instances = models(config, device)
         weights = torch.load(out / "weights.pt", map_location=device, weights_only=True)
         for name, model in instances.items():
