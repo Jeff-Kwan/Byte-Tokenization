@@ -10,3 +10,5 @@
 - Every time you discover a mistake in the code, you must assess whether it carries wider impact in the repository, what it affects, and report to the user immediately.
 
 - Execute the user’s batch size and trajectory count directly. Introduce microbatching or lower-memory substitutions only when explicitly requested. Report an actual out-of-memory failure with the measured configuration.
+
+- Before launching a new hierarchy training configuration with large context length, batch size, or trajectory group size, test full forward/backward/optimizer steps at 100% emission, including warmed replay buffers, to check for OOM. Use the exact requested configuration and report failures; do not silently reduce it.

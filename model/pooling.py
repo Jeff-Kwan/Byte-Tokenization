@@ -20,9 +20,11 @@ class MeanPool(nn.Module):
         # Scan contiguous time rows, then restore the native layout for interval gathering.
         prefix = hidden.float().transpose(2, 3).contiguous().cumsum(-1).transpose(2, 3)
         prefix = F.pad(prefix, (0, 0, 1, 0))
-        batch = torch.arange(hidden.size(0), device=hidden.device)[:, None, None]
-        routes = torch.arange(hidden.size(1), device=hidden.device)[None, :, None]
-        sums = prefix[batch, routes, ends].diff(dim=2)
+        # Separate route gradients before reducing a shared prefix's route axis.
+        # General advanced indexing accumulates all routes into the same buffer.
+        prefix = prefix.expand(ends.size(0), ends.size(1), -1, -1)
+        index = ends[..., None].expand(-1, -1, -1, hidden.size(-1))
+        sums = prefix.gather(2, index).diff(dim=2)
         return sums / ends.diff(dim=2).clamp_min(1).unsqueeze(-1)
 
 
@@ -46,6 +48,15 @@ class ChannelWiseAttentionPool(nn.Module):
 
 def interval_attention(logits, values, ends):
     """Apply per-channel softmax over interval positions using precomputed values."""
+    if logits.is_cuda:
+        from model.interval_attention import fused_interval_attention, supports_fused_interval_attention
+        if supports_fused_interval_attention(logits, values, ends):
+            return fused_interval_attention(logits, values, ends)
+    return _reference_interval_attention(logits, values, ends)
+
+
+def _reference_interval_attention(logits, values, ends):
+    """Native implementation for CPU and dtypes outside the fused CUDA path."""
     batch, routes, slots = ends.shape
     length, dim = values.shape[-2:]
     # Count interval ends through each position. Repeated ends skip empty

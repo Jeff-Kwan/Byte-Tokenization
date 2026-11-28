@@ -76,7 +76,7 @@ A_{i,s}^{\rm route}(t)=A_i(t)+\lambda_{\rm count}\left(Q_{i,s}-\frac{1}{G-1}\sum
 $$
 The count term charges for producing coarse tokens. Its weight is constant across the window. Both advantages are unwhitened.
 
-## Count-modulated positive reward advantage (convolutional U-Net option)
+## Count-modulated positive reward advantage (convolutional U-Net and hybrid option)
 
 This option replaces additive token costs with a preference among trajectories that predict better than their peers. For a gate decision after byte $t$, define the next-byte loss $\ell_{i,t}=e_{i,t+1}$. At the final position its reward-to-go is zero because there is no remaining target in the window. With zero terminal conditions, compute
 
@@ -106,7 +106,7 @@ w_{i,t}=\frac{\bar C_{i,t}+1+p_{\rm init}H_t}{C_{i,t}+1+p_{\rm init}H_t}.
 $$
 Here $\bar C$ remains the leave-one-out mean. The fixed initial emission probability anchors the denominator as learned counts shrink; the horizon includes the current decision and shortens at the window end. Enable it with `--count-horizon-prior` alongside count modulation. No additive token penalty is introduced.
 
-Select with `--architecture conv --count-modulated-advantage`. Other model families retain their existing objective.
+Select with `--count-modulated-advantage` for `--architecture conv` or `--architecture hybrid`. The same shared routing calculation applies to either backbone; GDN-only models retain their existing objective.
 
 ## Combined learning rule
 

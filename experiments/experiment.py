@@ -11,6 +11,7 @@ import torch
 from torch.nn import functional as F
 
 from experiments.backbone_graph import CoarseBackboneGraphs, HybridBackboneGraphs, capture_byte_backbone
+from experiments.microbatch import backward_microbatch
 from model.conv_unet import ConvUNet
 from model.hybrid import HybridModel
 from model.gdn import make_tap_model
@@ -111,8 +112,8 @@ def models(config, device):
     convolutional = getattr(config, "architecture", "gdn") == "conv"
     hybrid = getattr(config, "architecture", "gdn") == "hybrid"
     if (getattr(config, "count_modulated_advantage", False) or
-            getattr(config, "count_horizon_prior", False)) and not convolutional:
-        raise ValueError("--count-modulated-advantage is supported for convolutional models")
+            getattr(config, "count_horizon_prior", False)) and not (convolutional or hybrid):
+        raise ValueError("count modulation is supported for convolutional and hybrid models")
     if getattr(config, "fixed_emit_stride", None) is not None and not convolutional:
         raise ValueError("fixed emission is supported for convolutional hierarchies")
     if (convolutional or hybrid) and (config.residual_taps is not None or config.lambda_coarse or
@@ -145,12 +146,19 @@ def models(config, device):
             emission_gate=getattr(config, "emission_gate", "linear"),
             pooling_factory=POOLING_METHODS[getattr(config, "pooling", "mean")],
             routing_decay=getattr(config, "routing_decay", 1.0))
+        if convolutional or hybrid:
+            common.update(count_modulated_advantage=getattr(config, "count_modulated_advantage", False),
+                          count_horizon_prior=getattr(config, "count_horizon_prior", False))
         if hybrid:
-            model = HybridModel(layers, head_dim=config.head_dim, kernel_size=config.kernel_size, **common).to(device)
+            pack_coarse = getattr(config, "pack_coarse", None)
+            if pack_coarse is None:
+                pack_coarse = not bool(getattr(config, "coarse_graph_cache", 0))
+            if pack_coarse and getattr(config, "coarse_graph_cache", 0):
+                raise ValueError("packed coarse stages use eager kernels; select --no-pack-coarse for coarse replay")
+            model = HybridModel(layers, head_dim=config.head_dim, kernel_size=config.kernel_size,
+                                pack_coarse=pack_coarse, **common).to(device)
         elif convolutional:
             model = ConvUNet(layers, kernel_size=config.kernel_size,
-                            count_modulated_advantage=getattr(config, "count_modulated_advantage", False),
-                            count_horizon_prior=getattr(config, "count_horizon_prior", False),
                             fixed_emit_stride=getattr(config, "fixed_emit_stride", None), **common).to(device)
         else:
             model = HierarchicalModel(layers, head_dim=config.head_dim, lambda_coarse=config.lambda_coarse,
@@ -351,6 +359,10 @@ def train(config, out, device):
         raise ValueError("group_size must be at least two for learned boundaries")
     if config.group_size < 1:
         raise ValueError("group_size must be positive")
+    microbatch_size = getattr(config, "microbatch_size", None)
+    if microbatch_size is not None and not 1 <= microbatch_size <= config.batch_size:
+        raise ValueError("microbatch size must be between 1 and batch size")
+    execution_batch = microbatch_size or config.batch_size
     use_graph = getattr(config, "cuda_graph_backbone", False)
     if use_graph and config.residual_taps is not None:
         raise ValueError("--cuda-graph-backbone requires the standard byte backbone; --residual-taps uses a different forward pass")
@@ -383,6 +395,9 @@ def train(config, out, device):
         config.steps = per_epoch * config.epochs
     torch.manual_seed(config.seed)
     instances = models(config, device)
+    if microbatch_size and getattr(config, "lambda_emit", 0.) and any(
+            len(getattr(model, "gates", ())) > 1 for model in instances.values()):
+        raise ValueError("microbatching the mean-probability penalty currently requires a single gate")
     out.mkdir(parents=True, exist_ok=True)
     filenames = ("config.json", "initial_routes.pt", "heldout.pt", "weights.pt", "training.jsonl", "evaluation.json")
     if any((out / name).exists() for name in filenames):
@@ -403,8 +418,8 @@ def train(config, out, device):
     rng = np.random.default_rng(config.seed)
     torch.manual_seed(config.seed + 2)
     graphs = {}
-    full_batch_models = instances.copy()
-    batch_shape = (config.batch_size, config.length)
+    execution_models = instances.copy()
+    batch_shape = (execution_batch, config.length)
     for name, model in instances.items():
         model.train()
         graphs[name] = {}
@@ -414,12 +429,12 @@ def train(config, out, device):
             continue
         if isinstance(model, ConvUNet):
             if not model.gates and getattr(config, "compile", False):
-                full_batch_models[name] = torch.compile(model, fullgraph=True)
+                execution_models[name] = torch.compile(model, fullgraph=True)
             elif model.gates and coarse_cache:
                 graphs[name]["stage_backbone"] = CoarseBackboneGraphs(model, coarse_cache, convolutional=True)
             continue
         if use_graph:
-            graphs[name]["byte_backbone"] = capture_byte_backbone(model, config.batch_size, config.length, device)
+            graphs[name]["byte_backbone"] = capture_byte_backbone(model, execution_batch, config.length, device)
         if coarse_cache and len(model.scales) > 1:
             graphs[name]["coarse_backbone"] = CoarseBackboneGraphs(model, max_shapes=coarse_cache)
     train_starts = list(train_lengths) if train_lengths is not None else None
@@ -436,17 +451,20 @@ def train(config, out, device):
                 by_length.setdefault(length, []).append(start)
             logging = step == 1 or step == config.steps or step % config.log_every == 0
             metrics = {name: Metrics(config) for name in instances} if logging else {}
+            processed = {name: 0 for name in instances}
             for length, starts in by_length.items():
                 tokens = windows(train_bytes, starts, length, device)
                 for name, model in instances.items():
-                    limit = getattr(config, "route_microbatch", None) if getattr(model, "gates", None) else None
-                    for part in tokens.split(limit or len(tokens)):
+                    for offset in range(0, len(tokens), execution_batch):
+                        part = tokens[offset:offset + execution_batch]
                         with autocast(device):
                             if part.shape == batch_shape:
-                                result = score(full_batch_models[name], part, config, **graphs[name])
+                                result = score(execution_models[name], part, config, **graphs[name])
                             else:
                                 result = score(model, part, config)
-                        (result["loss"] * (len(part) / len(batch))).backward()
+                        processed[name] += len(part)
+                        backward_microbatch(result["loss"], model, weight=len(part) / len(batch),
+                                            more_microbatches=processed[name] < len(batch))
                         if logging:
                             metrics[name].add(result, part)
                         del result
@@ -487,6 +505,8 @@ def main():
                           help="enable byte-stage replay or default U-Net stage replay on full training batches")
     training.add_argument("--coarse-graph-cache", type=int,
                           help="maximum cached shapes per coarse GDN scale or U-Net stage (default 0 for hybrid, otherwise 2 with replay; 0 preserves GDN/hybrid byte replay)")
+    training.add_argument("--pack-coarse", action=argparse.BooleanOptionalAction, default=None,
+                          help="pack hybrid coarse sequences without per-route padding (default enabled with coarse replay off)")
     training.add_argument("--architecture", choices=["gdn", "conv", "hybrid"], default="gdn")
     training.add_argument("--kernel-size", type=int, default=5)
     training.add_argument("--readout-pooling", choices=["concat", "channel-attention"], default="concat")
@@ -495,7 +515,7 @@ def main():
     training.add_argument("--count-horizon-prior", action="store_true",
                           help="add init emission probability times discounted horizon to the count pseudocount")
     training.add_argument("--count-modulated-advantage", action="store_true",
-                          help="scale positive reward advantages by LOO/own discounted emission counts; replaces token penalties (conv)")
+                          help="scale positive reward advantages by LOO/own discounted emission counts; replaces token penalties (conv/hybrid)")
     training.add_argument("--lambda-count-advantage", type=float, help="undiscounted token-count advantage weight (default 0.01, or 0 when another emission penalty is selected)")
     training.add_argument("--lambda-emit", type=float, default=0., help="direct loss weight on mean emission probability")
     training.add_argument("--token-count-penalty", action="store_true", help="add each route's normalized emitted count to every byte routing cost")
@@ -517,7 +537,8 @@ def main():
     training.add_argument("--data", default=str(ROOT / "data/wikitext-103/bytes"))
     training.add_argument("--eval-split", choices=["validation", "test"], default="validation")
     training.add_argument("--length", type=int, default=8192)
-    training.add_argument("--route-microbatch", type=int, help="maximum windows per routed backward pass within an optimizer batch")
+    training.add_argument("--microbatch-size", type=int,
+                          help="windows per forward/backward (default full batch); all trajectories stay together, one optimizer update per batch")
     training.add_argument("--group-size", type=int, default=8)
     duration = training.add_mutually_exclusive_group()
     duration.add_argument("--steps", type=int, default=1000)
@@ -552,6 +573,8 @@ def main():
         if args.routing_decay is None:
             args.routing_decay = .999 if hybrid else 1.
         if hybrid:
+            if args.pack_coarse is None:
+                args.pack_coarse = not bool(args.coarse_graph_cache)
             args.pooling = args.pooling or "projected-residual-attention"
             args.emission_gate = args.emission_gate or "mlp"
             args.layers_per_scale = args.layers_per_scale or [[4], [0, 4]]

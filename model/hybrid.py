@@ -9,6 +9,7 @@ from model.causal_conv import CausalConvBlock
 from model.emission import make_emission_gate
 from model.gdn import make_scale
 from model.pooling import ProjectedResidualAttentionPool
+from model.packed_gdn import packed_gdn
 from model.routed import RoutedByteModel, count_advantage_weight
 
 
@@ -16,7 +17,8 @@ class HybridModel(RoutedByteModel):
     def __init__(self, depths, dim=64, head_dim=32, kernel_size=5, *,
                  pooling_factory=ProjectedResidualAttentionPool, emission_gate="mlp",
                  init_emit_prob=.25, routing_decay=.999, lambda_count_advantage=None,
-                 lambda_byte=1., lambda_route=1., lambda_emit=0., token_count_penalty=False):
+                 lambda_byte=1., lambda_route=1., lambda_emit=0., token_count_penalty=False,
+                 count_modulated_advantage=False, count_horizon_prior=False, pack_coarse=True):
         super().__init__()
         if not depths or depths[0] < 0 or any(n < 1 for n in depths[1:]) or not sum(depths):
             raise ValueError("supply GDN depths per scale; only the byte scale may have zero GDN blocks")
@@ -24,6 +26,14 @@ class HybridModel(RoutedByteModel):
             raise ValueError("init_emit_prob must be strictly between zero and one")
         if not 0 <= routing_decay <= 1:
             raise ValueError("routing_decay must be between zero and one")
+        if count_horizon_prior and not count_modulated_advantage:
+            raise ValueError("count horizon prior requires count-modulated advantage")
+        self.count_prior_probability = init_emit_prob if count_horizon_prior else 0.
+        self.count_modulated_advantage = count_modulated_advantage
+        if count_modulated_advantage:
+            if lambda_emit or token_count_penalty or lambda_count_advantage not in (None, 0):
+                raise ValueError("count modulation replaces additive token penalties")
+            lambda_count_advantage = 0.
         lambda_count_advantage = count_advantage_weight(lambda_count_advantage, lambda_emit, token_count_penalty)
         if any(not math.isfinite(weight) or weight < 0
                for weight in (lambda_byte, lambda_route, lambda_emit, lambda_count_advantage)):
@@ -49,6 +59,7 @@ class HybridModel(RoutedByteModel):
         self.pooling = nn.ModuleList(pooling_factory(dim) for _ in self.gates)
         self.pool_norms = nn.ModuleList(nn.RMSNorm(dim, eps=1e-5) for _ in self.gates)
         self.pad_coarse = False
+        self.pack_coarse = pack_coarse
         self.merge = nn.Linear(dim * len(depths), dim, bias=False)
         self.decoder = CausalConvBlock(dim, kernel_size)
         self.out_norm = nn.RMSNorm(dim, eps=1e-5)
@@ -72,9 +83,13 @@ class HybridModel(RoutedByteModel):
             if hidden.size(2) and not isinstance(stage, nn.Identity):
                 shape = hidden.shape
                 sequence = hidden.flatten(0, 1)
-                hidden = (stage(inputs_embeds=sequence).last_hidden_state if hybrid_backbone is None else
-                          hybrid_backbone(f"gdn_{level}", stage, sequence,
-                                          coarse=level > 0, convolutional=False)).reshape(shape)
+                if level and self.pack_coarse:
+                    hidden = packed_gdn(stage, sequence, valid.sum(-1).flatten(),
+                                        pad_to_multiple=sequence.size(0) * min(256, sequence.size(1))).reshape(shape)
+                else:
+                    hidden = (stage(inputs_embeds=sequence).last_hidden_state if hybrid_backbone is None else
+                              hybrid_backbone(f"gdn_{level}", stage, sequence,
+                                              coarse=level > 0, convolutional=False)).reshape(shape)
             if hidden.size(2):
                 # The upstream readout norm also specializes kernels by flattened length.
                 norm_input = (F.pad(hidden, (0, 0, 0, (-hidden.size(2)) % 256))
