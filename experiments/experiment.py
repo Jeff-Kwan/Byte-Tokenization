@@ -8,14 +8,10 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.nn import functional as F
 
-from experiments.backbone_graph import CoarseBackboneGraphs, HybridBackboneGraphs, capture_byte_backbone
+from experiments.backbone_graph import AttentionBackboneGraphs
 from experiments.microbatch import backward_microbatch
-from model.conv_unet import ConvUNet
-from model.hybrid import HybridModel
-from model.gdn import make_tap_model
-from model.hierarchy import HierarchicalModel
+from model.attention_hierarchy import AttentionHierarchy
 from model.pooling import POOLING_METHODS
 from model.routed import count_advantage_weight
 
@@ -81,10 +77,44 @@ def cosine_lr(step, steps, peak):
     return peak * (1 + math.cos(math.pi * progress)) / 2
 
 
-def make_optimizer(model, lr, gate_lr_multiplier=DEFAULT_GATE_LR_MULTIPLIER):
-    """Separate all emission-gate parameters from the remaining model weights."""
+def tokenizer_parameters(model):
+    """Fine-stage encoder through token fusion.
+
+    Covers the fine embedding, the first (fine) stage, the emission gate, the
+    interval pooling with its normalization, and the scale-fusion module, but
+    not the coarse stage or the readout.
+    """
+    stages = getattr(model, "stages", None)
+    if stages is None or len(stages) == 0:
+        raise ValueError("tokenizer LR multiplier requires a model with fine stages")
+    modules = [getattr(model, "embedding", None), stages[0]]
+    modules.extend(getattr(model, "gates", ()) or ())
+    modules.extend(getattr(model, "pooling", ()) or ())
+    modules.extend(getattr(model, "pool_norms", ()) or ())
+    modules.append(getattr(model, "merge", None))
+    return [p for module in modules if module is not None for p in module.parameters()]
+
+
+def make_optimizer(model, lr, gate_lr_multiplier=DEFAULT_GATE_LR_MULTIPLIER,
+                   tokenizer_lr_multiplier=None):
+    """Separate emission-gate weights, or the whole tokenizer group, from the rest."""
     if not math.isfinite(gate_lr_multiplier) or gate_lr_multiplier < 0:
         raise ValueError("gate LR multiplier must be finite and nonnegative")
+    if tokenizer_lr_multiplier is not None:
+        if (not math.isfinite(tokenizer_lr_multiplier) or tokenizer_lr_multiplier <= 0):
+            raise ValueError("tokenizer LR multiplier must be finite and positive")
+        if gate_lr_multiplier != 1:
+            raise ValueError("a tokenizer LR multiplier covers the gate; set the gate multiplier to 1")
+        tokenizer_ids = {id(p) for p in tokenizer_parameters(model)}
+        tokenizer, rest = [], []
+        for parameter in model.parameters():
+            (tokenizer if id(parameter) in tokenizer_ids else rest).append(parameter)
+        if not tokenizer:
+            raise ValueError("tokenizer LR multiplier found no tokenizer parameters")
+        return torch.optim.AdamW([
+            dict(params=rest, lr=lr, lr_multiplier=1.),
+            dict(params=tokenizer, lr=lr * tokenizer_lr_multiplier, lr_multiplier=tokenizer_lr_multiplier),
+        ], lr=lr)
     gate_ids = {id(p) for gate in getattr(model, "gates", ()) for p in gate.parameters()}
     gate, rest = [], []
     for parameter in model.parameters():
@@ -109,77 +139,46 @@ def autocast(device):
 def models(config, device):
     models_by_name = {}
     compile_objective = getattr(config, "compile", False)
-    convolutional = getattr(config, "architecture", "gdn") == "conv"
-    hybrid = getattr(config, "architecture", "gdn") == "hybrid"
-    if (getattr(config, "count_modulated_advantage", False) or
-            getattr(config, "count_horizon_prior", False)) and not (convolutional or hybrid):
-        raise ValueError("count modulation is supported for convolutional and hybrid models")
-    if getattr(config, "fixed_emit_stride", None) is not None and not convolutional:
-        raise ValueError("fixed emission is supported for convolutional hierarchies")
-    if (convolutional or hybrid) and (config.residual_taps is not None or config.lambda_coarse or
-                          getattr(config, "readout_pooling", "concat") != "concat"):
-        raise ValueError("conv uses decoder skips and byte/routing losses")
-    if config.residual_taps is not None:
-        if compile_objective:
-            raise ValueError("--compile supports the shared byte objective; --residual-taps uses a separate readout")
-        if any(not math.isfinite(w) or w < 0 for w in
-               (config.lambda_byte, config.lambda_coarse, config.lambda_route)):
-            raise ValueError("loss weights must be finite and nonnegative")
-        if len(config.layers_per_scale) != 1 or len(config.layers_per_scale[0]) != 1:
-            raise ValueError("--residual-taps requires a single one-scale model")
-        depth, = config.layers_per_scale[0]
-        name = f"{depth}-taps-" + "-".join(map(str, config.residual_taps))
-        model = make_tap_model(config.width, config.head_dim, depth, config.residual_taps)
-        return {name: model.to(device)}
+    if getattr(config, "architecture", "attention") != "attention":
+        raise ValueError("only the attention architecture is active; GDN, conv and hybrid models are archived under archive/")
+    if getattr(config, "residual_taps", None) is not None or getattr(config, "lambda_coarse", 0):
+        raise ValueError("retired readout and coarse-forecast options are archived; only the attention hierarchy is active")
     for layers in config.layers_per_scale:
-        if not layers or (not hybrid and min(layers) < 1):
+        if not layers or min(layers) < 1:
             raise ValueError("each scale must have positive depth")
+        if len(layers) > 2:
+            raise ValueError("the attention hierarchy supports one or two scales")
         name = "-".join(map(str, layers))
         if name in models_by_name:
             raise ValueError(f"duplicate model specification {name}")
-        common = dict(
-            dim=config.width, lambda_byte=config.lambda_byte, lambda_route=config.lambda_route,
+        if config.width % config.head_dim:
+            raise ValueError("head dimension must divide width")
+        model = AttentionHierarchy(
+            layers, dim=config.width, heads=config.width // config.head_dim,
+            window=getattr(config, "attention_window", 128), mlp_ratio=getattr(config, "mlp_ratio", 4),
+            lambda_byte=config.lambda_byte, lambda_route=config.lambda_route,
             lambda_count_advantage=getattr(config, "lambda_count_advantage", 0.),
             lambda_emit=getattr(config, "lambda_emit", 0.),
             token_count_penalty=getattr(config, "token_count_penalty", False),
             init_emit_prob=getattr(config, "init_emit_prob", 0.2),
             emission_gate=getattr(config, "emission_gate", "linear"),
             pooling_factory=POOLING_METHODS[getattr(config, "pooling", "mean")],
-            routing_decay=getattr(config, "routing_decay", 1.0))
-        if convolutional or hybrid:
-            common.update(count_modulated_advantage=getattr(config, "count_modulated_advantage", False),
-                          count_horizon_prior=getattr(config, "count_horizon_prior", False))
-        if hybrid:
-            pack_coarse = getattr(config, "pack_coarse", None)
-            if pack_coarse is None:
-                pack_coarse = not bool(getattr(config, "coarse_graph_cache", 0))
-            if pack_coarse and getattr(config, "coarse_graph_cache", 0):
-                raise ValueError("packed coarse stages use eager kernels; select --no-pack-coarse for coarse replay")
-            model = HybridModel(layers, head_dim=config.head_dim, kernel_size=config.kernel_size,
-                                pack_coarse=pack_coarse, **common).to(device)
-        elif convolutional:
-            model = ConvUNet(layers, kernel_size=config.kernel_size,
-                            fixed_emit_stride=getattr(config, "fixed_emit_stride", None), **common).to(device)
-        else:
-            model = HierarchicalModel(layers, head_dim=config.head_dim, lambda_coarse=config.lambda_coarse,
-                                      coarse_objective=getattr(config, "coarse_objective", "l1"),
-                                      readout_pooling=getattr(config, "readout_pooling", "concat"), **common).to(device)
-        if compile_objective and not (convolutional and len(layers) == 1):
+            routing_decay=getattr(config, "routing_decay", 1.0),
+            count_modulated_advantage=getattr(config, "count_modulated_advantage", False),
+            count_horizon_prior=getattr(config, "count_horizon_prior", False),
+            count_standardized_advantage=getattr(config, "count_standardized_advantage", False),
+            efficiency_temperature=getattr(config, "efficiency_temperature", 8.),
+            efficiency_normalization=getattr(config, "efficiency_normalization", "mean"),
+            scale_integration=getattr(config, "scale_integration", "film"),
+            post_depth=getattr(config, "post_fine_layers", 0)).to(device)
+        if compile_objective:
             model.compile_byte_objective()
         models_by_name[name] = model
     return models_by_name
 
 
 def score(model, tokens, config, **kwargs):
-    if config.residual_taps is None:
-        return model(tokens, config.group_size, **kwargs)
-    # The skip-readout control also pays the uniform first-byte prior.
-    logits = model(input_ids=tokens).logits
-    nll = F.cross_entropy(logits[:, :-1].float().reshape(-1, logits.size(-1)),
-                          tokens[:, 1:].reshape(-1), reduction="sum")
-    byte = (nll + tokens.size(0) * math.log(256)) / tokens.numel()
-    return dict(loss=config.lambda_byte * byte, byte_loss=byte,
-                actions=(), probabilities=(), eligible=())
+    return model(tokens, config.group_size, **kwargs)
 
 
 def emitted_lengths(actions):
@@ -210,7 +209,7 @@ class Metrics:
 
     def __init__(self, config):
         self.coarse_key = "coarse_" + getattr(config, "coarse_objective", "l1")
-        if getattr(config, "architecture", "gdn") in ("conv", "hybrid"):
+        if getattr(config, "architecture", "gdn") in ("conv", "hybrid", "attention"):
             self.coarse_key = None
         self.bytes = self.windows = 0
         self.byte_nll = self.coarse = self.route = 0.0
@@ -311,7 +310,7 @@ def evaluate_models(config, instances, reference, device):
                 learned.add(result, tokens)
                 actions = result["actions"]
                 del result
-                if not diagnostics or not actions or getattr(model, "fixed_emit_stride", None) is not None:
+                if not diagnostics or not actions:
                     continue
                 random_masks = randomized_routes(actions, shuffle)
                 modes = (
@@ -352,10 +351,16 @@ def save_weights(out, instances):
 
 def train(config, out, device):
     config.gate_lr_multiplier = getattr(config, "gate_lr_multiplier", DEFAULT_GATE_LR_MULTIPLIER)
+    config.tokenizer_lr_multiplier = getattr(config, "tokenizer_lr_multiplier", None)
+    if config.tokenizer_lr_multiplier is not None:
+        if (not math.isfinite(config.tokenizer_lr_multiplier) or config.tokenizer_lr_multiplier <= 0):
+            raise ValueError("tokenizer LR multiplier must be finite and positive")
+        if config.gate_lr_multiplier != 1:
+            raise ValueError("a tokenizer LR multiplier covers the gate; set --gate-lr-multiplier 1")
     for field in ("steps", "length", "batch_size", "eval_windows", "log_every", "head_dim", "width", "checkpoint_every"):
         if getattr(config, field) < 1:
             raise ValueError(f"{field} must be positive")
-    if any(len(layers) > 1 for layers in config.layers_per_scale) and config.group_size < 2 and not getattr(config, "fixed_emit_stride", None):
+    if any(len(layers) > 1 for layers in config.layers_per_scale) and config.group_size < 2:
         raise ValueError("group_size must be at least two for learned boundaries")
     if config.group_size < 1:
         raise ValueError("group_size must be positive")
@@ -364,16 +369,12 @@ def train(config, out, device):
         raise ValueError("microbatch size must be between 1 and batch size")
     execution_batch = microbatch_size or config.batch_size
     use_graph = getattr(config, "cuda_graph_backbone", False)
-    if use_graph and config.residual_taps is not None:
-        raise ValueError("--cuda-graph-backbone requires the standard byte backbone; --residual-taps uses a different forward pass")
     coarse_cache = getattr(config, "coarse_graph_cache", None)
     if coarse_cache is None:
-        coarse_cache = 2 if use_graph and getattr(config, "architecture", "gdn") != "hybrid" else 0
+        coarse_cache = 2 if use_graph else 0
     config.coarse_graph_cache = coarse_cache
     if coarse_cache < 0:
         raise ValueError("--coarse-graph-cache must be nonnegative")
-    if coarse_cache and config.residual_taps is not None:
-        raise ValueError("--coarse-graph-cache applies to the standard hierarchy")
     train_bytes = open_bytes(config.data, "train")
     train_lengths = None
     drop_book_tails = getattr(config, "drop_book_tails", False)
@@ -405,7 +406,8 @@ def train(config, out, device):
     with (out / "config.json").open("x") as file:
         json.dump(vars(config), file, indent=2)
         file.write("\n")
-    opts = {name: make_optimizer(model, config.lr, config.gate_lr_multiplier) for name, model in instances.items()}
+    opts = {name: make_optimizer(model, config.lr, config.gate_lr_multiplier, config.tokenizer_lr_multiplier)
+            for name, model in instances.items()}
     heldout = open_bytes(config.data, config.eval_split)
     starts = (list(range(0, len(heldout), config.length)) if config.full_validation else
               offsets(heldout, config.length, config.eval_windows, np.random.default_rng(config.seed + 1)))
@@ -423,20 +425,8 @@ def train(config, out, device):
     for name, model in instances.items():
         model.train()
         graphs[name] = {}
-        if isinstance(model, HybridModel):
-            if use_graph:
-                graphs[name]["hybrid_backbone"] = HybridBackboneGraphs(model, coarse_cache)
-            continue
-        if isinstance(model, ConvUNet):
-            if not model.gates and getattr(config, "compile", False):
-                execution_models[name] = torch.compile(model, fullgraph=True)
-            elif model.gates and coarse_cache:
-                graphs[name]["stage_backbone"] = CoarseBackboneGraphs(model, coarse_cache, convolutional=True)
-            continue
         if use_graph:
-            graphs[name]["byte_backbone"] = capture_byte_backbone(model, execution_batch, config.length, device)
-        if coarse_cache and len(model.scales) > 1:
-            graphs[name]["coarse_backbone"] = CoarseBackboneGraphs(model, max_shapes=coarse_cache)
+            graphs[name]["stage_backbone"] = AttentionBackboneGraphs(model, coarse_cache)
     train_starts = list(train_lengths) if train_lengths is not None else None
     with (out / "training.jsonl").open("w") as log:
         for step, batch in enumerate(training_batches(config, train_bytes, rng, train_starts), 1):
@@ -474,8 +464,11 @@ def train(config, out, device):
                 save_weights(out, instances)
                 print(f"Saved weights.pt at step {step}", flush=True)
             if logging:
-                row = json.dumps(dict(step=step, lr=lr, gate_lr=lr * config.gate_lr_multiplier, models={n: m.summary() for n, m in metrics.items()}),
-                                 allow_nan=False)
+                report = dict(step=step, lr=lr, gate_lr=lr * config.gate_lr_multiplier,
+                              models={n: m.summary() for n, m in metrics.items()})
+                if config.tokenizer_lr_multiplier is not None:
+                    report["tokenizer_lr"] = lr * config.tokenizer_lr_multiplier
+                row = json.dumps(report, allow_nan=False)
                 print(row, flush=True)
                 log.write(row + "\n")
                 log.flush()
@@ -486,7 +479,7 @@ def train(config, out, device):
                 for model in instances.values():
                     model.train()
     for runtime in graphs.values():
-        for key in ("coarse_backbone", "stage_backbone", "hybrid_backbone"):
+        for key in ("stage_backbone",):
             if key in runtime:
                 runtime[key].clear()
     return evaluate_models(config, instances, reference, device)
@@ -499,39 +492,46 @@ def main():
     evaluation = commands.add_parser("evaluate", help="evaluate saved weights and replay validation routes")
     for command in (training, evaluation):
         command.add_argument("--output", required=True, help="directory for weights, routes and metrics")
-        command.add_argument("--compile", action=argparse.BooleanOptionalAction, default=None, help="compile byte readout/loss, or the whole single-scale convolutional model for full training batches")
+        command.add_argument("--compile", action=argparse.BooleanOptionalAction, default=None, help="compile the byte readout and loss")
         command.add_argument("--device", default="auto", choices=["auto", "cuda"])
     training.add_argument("--cuda-graph-backbone", action=argparse.BooleanOptionalAction, default=None,
-                          help="enable byte-stage replay or default U-Net stage replay on full training batches")
+                          help="replay captured attention stages on full training batches")
     training.add_argument("--coarse-graph-cache", type=int,
-                          help="maximum cached shapes per coarse GDN scale or U-Net stage (default 0 for hybrid, otherwise 2 with replay; 0 preserves GDN/hybrid byte replay)")
-    training.add_argument("--pack-coarse", action=argparse.BooleanOptionalAction, default=None,
-                          help="pack hybrid coarse sequences without per-route padding (default enabled with coarse replay off)")
-    training.add_argument("--architecture", choices=["gdn", "conv", "hybrid"], default="gdn")
-    training.add_argument("--kernel-size", type=int, default=5)
-    training.add_argument("--readout-pooling", choices=["concat", "channel-attention"], default="concat")
+                          help="maximum cached coarse-stage shapes (default 2 with replay; 0 disables coarse replay)")
+    training.add_argument("--architecture", choices=["attention"], default="attention",
+                          help="only the SWA attention hierarchy is active; GDN, conv and hybrid models are archived")
+    training.add_argument("--scale-integration", choices=["concat", "film"], default=None,
+                          help="coarse-to-fine integration (attention default film; conv default concat)")
+    training.add_argument("--attention-window", type=int, default=128)
+    training.add_argument("--post-fine-layers", type=int, default=0,
+                          help="byte-resolution blocks applied after coarse-to-fine fusion (default 0)")
+    training.add_argument("--mlp-ratio", type=int, default=4)
     training.add_argument("--gate-lr-multiplier", type=float, default=DEFAULT_GATE_LR_MULTIPLIER,
                           help="emission-gate learning rate relative to the model (default 0.1), including cosine decay")
+    training.add_argument("--tokenizer-lr-multiplier", type=float,
+                          help="learning rate for the whole fine tokenizer (embedding, fine stage, gate, pooling, fusion) "
+                               "relative to the coarse stage and readout; requires --gate-lr-multiplier 1")
+    training.add_argument("--count-standardized-advantage", action="store_true",
+                          help="normalize exp(efficiency Z / temperature) over positive reward advantages; replaces token penalties")
+    training.add_argument("--efficiency-normalization", choices=["mean", "mass", "sign-mass"], default="mean",
+                          help="mean: positive mean-one; mass: positive mass; sign-mass: preserve positive and negative masses separately")
+    training.add_argument("--efficiency-temperature", type=float, default=8.,
+                          help="temperature for standardized efficiency modulation (default 8)")
     training.add_argument("--count-horizon-prior", action="store_true",
                           help="add init emission probability times discounted horizon to the count pseudocount")
     training.add_argument("--count-modulated-advantage", action="store_true",
-                          help="scale positive reward advantages by LOO/own discounted emission counts; replaces token penalties (conv/hybrid)")
+                          help="scale positive reward advantages by LOO/own discounted emission counts; replaces token penalties")
     training.add_argument("--lambda-count-advantage", type=float, help="undiscounted token-count advantage weight (default 0.01, or 0 when another emission penalty is selected)")
     training.add_argument("--lambda-emit", type=float, default=0., help="direct loss weight on mean emission probability")
     training.add_argument("--token-count-penalty", action="store_true", help="add each route's normalized emitted count to every byte routing cost")
     training.add_argument("--init-emit-prob", type=float)
-    training.add_argument("--fixed-emit-stride", type=int, help="emit after native positions 0, stride, 2*stride, ...")
     training.add_argument("--emission-gate", choices=["linear", "mlp"])
     training.add_argument("--pooling", choices=POOLING_METHODS)
     training.add_argument("--layers-per-scale", type=int, nargs="+", action="append",
                           help="positive layer counts from bytes to coarsest scale; repeat for each model")
-    training.add_argument("--residual-taps", type=int, nargs="+",
-                          help="select a skip-readout experiment on a single byte-resolution model")
     training.add_argument("--width", type=int, default=64)
     training.add_argument("--head-dim", type=int, default=32)
     training.add_argument("--lambda-byte", type=float, default=1.)
-    training.add_argument("--coarse-objective", choices=["l1", "cosine"], default="l1")
-    training.add_argument("--lambda-coarse", type=float, default=0.)
     training.add_argument("--routing-decay", type=float, help="per-byte routing discount in [0, 1]")
     training.add_argument("--lambda-route", type=float, default=1.)
     training.add_argument("--data", default=str(ROOT / "data/wikitext-103/bytes"))
@@ -558,33 +558,26 @@ def main():
     training.add_argument("--seed", type=int, default=1234)
     args = parser.parse_args()
     if not torch.cuda.is_available():
-        parser.error("the vendored Gated DeltaNet kernels require CUDA")
+        parser.error("CUDA is required")
     out = Path(args.output)
     device = torch.device("cuda")
     if args.command == "train":
-        if args.count_modulated_advantage and args.lambda_count_advantage is None:
+        if (args.count_modulated_advantage or args.count_standardized_advantage) and args.lambda_count_advantage is None:
             args.lambda_count_advantage = 0.
         args.lambda_count_advantage = count_advantage_weight(
             args.lambda_count_advantage, args.lambda_emit, args.token_count_penalty)
-        conv = args.architecture == "conv"
-        hybrid = args.architecture == "hybrid"
+        args.scale_integration = args.scale_integration or "film"
+        args.pooling = args.pooling or "projected-residual-attention"
+        args.emission_gate = args.emission_gate or "mlp"
+        args.layers_per_scale = args.layers_per_scale or [[2], [1, 1]]
         if args.init_emit_prob is None:
-            args.init_emit_prob = .25 if hybrid else .2
+            args.init_emit_prob = .2
         if args.routing_decay is None:
-            args.routing_decay = .999 if hybrid else 1.
-        if hybrid:
-            if args.pack_coarse is None:
-                args.pack_coarse = not bool(args.coarse_graph_cache)
-            args.pooling = args.pooling or "projected-residual-attention"
-            args.emission_gate = args.emission_gate or "mlp"
-            args.layers_per_scale = args.layers_per_scale or [[4], [0, 4]]
-        args.pooling = args.pooling or ("channel-attention" if conv else "mean")
-        args.emission_gate = args.emission_gate or ("mlp" if conv else "linear")
+            args.routing_decay = 1.
         if args.compile is None:
-            args.compile = args.residual_taps is None
+            args.compile = True
         if args.cuda_graph_backbone is None:
-            args.cuda_graph_backbone = args.residual_taps is None
-        args.layers_per_scale = args.layers_per_scale or ([[6], [2, 2, 2]] if conv else [[3]])
+            args.cuda_graph_backbone = True
         args.data = str(Path(args.data).resolve())
         report = train(args, out, device)
     else:

@@ -9,23 +9,7 @@ from model.causal_conv import CausalConvBlock
 from model.emission import make_emission_gate
 from model.pooling import ChannelWiseAttentionPool
 from model.routed import count_advantage_weight, RoutedByteModel
-
-
-class SkipFusion(nn.Module):
-    def __init__(self, dim):
-        super().__init__()
-        self.skip_norm = nn.RMSNorm(dim, eps=1e-5)
-        self.coarse_norm = nn.RMSNorm(dim, eps=1e-5)
-        self.project = nn.Linear(2 * dim, dim, bias=False)
-
-    def forward(self, skip, coarse, closed, ablate):
-        # At each native position, gather the latest *completed* coarse interval.
-        coarse = F.pad(self.coarse_norm(coarse), (0, 0, 1, 0))
-        index = closed.cumsum(-1)[..., None].expand(*closed.shape, skip.size(-1))
-        aligned = coarse.gather(2, index)
-        if ablate:
-            aligned = torch.zeros_like(aligned)
-        return self.project(torch.cat((self.skip_norm(skip).expand_as(aligned), aligned), dim=-1))
+from model.scale_integration import make_scale_integration
 
 
 class ConvUNet(RoutedByteModel):
@@ -34,15 +18,27 @@ class ConvUNet(RoutedByteModel):
     def __init__(self, depths=(2, 2, 2), dim=64, kernel_size=5, *,
                  pooling_factory=ChannelWiseAttentionPool, emission_gate="mlp", lambda_emit=0., token_count_penalty=False, init_emit_prob=0.2, fixed_emit_stride=None,
                  lambda_byte=1., lambda_route=1., routing_decay=1., lambda_count_advantage=None,
-                 count_modulated_advantage=False, count_horizon_prior=False):
+                 count_modulated_advantage=False, count_horizon_prior=False,
+                 count_standardized_advantage=False, efficiency_temperature=8., efficiency_normalization="mean", scale_integration="concat"):
         super().__init__()
         if not math.isfinite(lambda_emit) or lambda_emit < 0:
             raise ValueError("lambda_emit must be finite and nonnegative")
         if count_horizon_prior and not count_modulated_advantage:
             raise ValueError("count horizon prior requires count-modulated advantage")
+        if not math.isfinite(efficiency_temperature) or efficiency_temperature <= 0:
+            raise ValueError("efficiency temperature must be finite and positive")
+        if count_standardized_advantage and (count_modulated_advantage or count_horizon_prior):
+            raise ValueError("select either ratio or standardized count modulation")
+        self.count_standardized_advantage = count_standardized_advantage
+        if efficiency_normalization not in ("mean", "mass", "sign-mass"):
+            raise ValueError("efficiency normalization must be mean, mass, or sign-mass")
+        if efficiency_normalization in ("mass", "sign-mass") and not count_standardized_advantage:
+            raise ValueError("mass normalization requires standardized count modulation")
+        self.efficiency_normalization = efficiency_normalization
+        self.efficiency_temperature = efficiency_temperature
         self.count_prior_probability = init_emit_prob if count_horizon_prior else 0.
         self.count_modulated_advantage = count_modulated_advantage
-        if count_modulated_advantage:
+        if count_modulated_advantage or count_standardized_advantage:
             if lambda_emit or token_count_penalty or lambda_count_advantage not in (None, 0):
                 raise ValueError("count modulation replaces additive token penalties")
             lambda_count_advantage = 0.
@@ -52,6 +48,9 @@ class ConvUNet(RoutedByteModel):
         self.count_advantage_scale = lambda_count_advantage / init_emit_prob if lambda_count_advantage else 0.
         self.lambda_emit = lambda_emit
         self.token_count_normalizer = init_emit_prob if token_count_penalty else None
+        if scale_integration not in ("concat", "film"):
+            raise ValueError("scale integration must be concat or film")
+        self.scale_integration = scale_integration
         depths = tuple(depths)
         if len(depths) % 2 != 1 or any(type(n) is not int or n < 1 for n in depths):
             raise ValueError("supply an odd number of positive stage depths")
@@ -71,7 +70,7 @@ class ConvUNet(RoutedByteModel):
             self.gates.requires_grad_(False)
         self.pooling = nn.ModuleList(pooling_factory(dim) for _ in levels)
         self.pool_norms = nn.ModuleList(nn.RMSNorm(dim, eps=1e-5) for _ in levels)
-        self.fusions = nn.ModuleList(SkipFusion(dim) for _ in levels)
+        self.fusions = nn.ModuleList(make_scale_integration(dim, scale_integration) for _ in levels)
         self.out_norm = nn.RMSNorm(dim, eps=1e-5)
         self.scale_pool = None
         self.readout = nn.Linear(dim, 256, bias=False)

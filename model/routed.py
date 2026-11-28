@@ -39,11 +39,77 @@ def _prediction_advantage(costs, routing_decay):
     return future
 
 
+@torch.no_grad()
+def standardized_efficiency_weights(advantage, logits, actions, eligible=None, *,
+                                    routing_decay=1., temperature=8., normalization="mean"):
+    """Efficiency weights over reward-advantage sign subsets at each window/byte.
+
+    ``advantage`` is the existing cost advantage (positive reward means < 0).
+    All shaping statistics are detached; only the policy log-probability trains
+    the gate. The final action has a count but no subsequent prediction reward.
+    """
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("efficiency temperature must be finite and positive")
+    if normalization not in ("mean", "mass", "sign-mass"):
+        raise ValueError("efficiency normalization must be mean, mass, or sign-mass")
+    group_size = actions.size(1)
+    if group_size < 2:
+        raise ValueError("group REINFORCE requires at least two trajectories")
+    probability = logits.detach().float().sigmoid()
+    counts = actions.detach().float()
+    variance = probability * (1 - probability)
+    if eligible is not None:
+        counts = counts * eligible
+        variance = variance * eligible
+    counts = _discounted_suffix(counts, routing_decay)[..., :-1]
+    variance = _discounted_suffix(variance, routing_decay**2)[..., :-1]
+    peer_counts = (counts.sum(1, keepdim=True) - counts) / (group_size - 1)
+    # Allow different current probabilities across trajectories. For a shared
+    # fine gate this reduces to G/(G-1) times its discounted Bernoulli variance.
+    difference_variance = variance + (variance.sum(1, keepdim=True) - variance) / (group_size - 1)**2
+    tiny = torch.finfo(variance.dtype).tiny
+    z = torch.where(difference_variance > 0,
+                    (peer_counts - counts) / difference_variance.clamp_min(tiny).sqrt(), 0.)
+    if normalization == "sign-mass":
+        weights = torch.ones_like(advantage)
+        for reward_sign in (1., -1.):
+            # Our REINFORCE objective uses cost advantage = -reward advantage.
+            subset = advantage * reward_sign < 0
+            if eligible is not None:
+                subset = subset & eligible[..., :-1]
+            scaled = (reward_sign * z / temperature).masked_fill(
+                ~subset, torch.finfo(z.dtype).min)
+            exponential = (scaled - scaled.amax(1, keepdim=True)).exp() * subset
+            mass = advantage.abs() * subset
+            mass = mass / mass.amax(1, keepdim=True).clamp_min(tiny)
+            reweight = exponential * mass.sum(1, keepdim=True) / (
+                exponential * mass).sum(1, keepdim=True).clamp_min(tiny)
+            weights = torch.where(subset, reweight, weights)
+        return weights
+    positive = advantage < 0
+    if eligible is not None:
+        positive = positive & eligible[..., :-1]
+    scaled = (z / temperature).masked_fill(~positive, torch.finfo(z.dtype).min)
+    exponential = (scaled - scaled.amax(1, keepdim=True)).exp() * positive
+    if normalization == "mass":
+        mass = (-advantage).clamp_min(0) * positive
+        # A common scale cancels, keeping tiny positive advantages well scaled.
+        mass = mass / mass.amax(1, keepdim=True).clamp_min(tiny)
+        weights = exponential * mass.sum(1, keepdim=True) / (exponential * mass).sum(1, keepdim=True).clamp_min(tiny)
+    else:
+        weights = exponential * positive.sum(1, keepdim=True) / exponential.sum(1, keepdim=True).clamp_min(tiny)
+    # No positives, one positive, and all-zero variance remain neutral.
+    return torch.where(positive, weights, 1.)
+
+
 def routing_loss(byte_costs, logits, actions, eligible=None, *, routing_decay=1.0, token_count_normalizer=None,
                  count_advantage_scale=0., prediction_advantage=None, count_modulated_advantage=False,
-                 count_prior_probability=0.):
+                 count_prior_probability=0., count_standardized_advantage=False, efficiency_temperature=8.,
+                 efficiency_normalization="mean"):
     """Time-aligned leave-one-out REINFORCE for [sequence, trajectory, time]."""
-    if count_modulated_advantage and (token_count_normalizer is not None or count_advantage_scale):
+    if count_standardized_advantage and (count_modulated_advantage or count_prior_probability):
+        raise ValueError("select either ratio or standardized count modulation")
+    if (count_modulated_advantage or count_standardized_advantage) and (token_count_normalizer is not None or count_advantage_scale):
         raise ValueError("count modulation replaces additive token penalties")
     group_size, length = byte_costs.shape[1:]
     if prediction_advantage is None or token_count_normalizer is not None:
@@ -53,6 +119,10 @@ def routing_loss(byte_costs, logits, actions, eligible=None, *, routing_decay=1.
             costs = costs + actions.sum(-1, keepdim=True) / (length * token_count_normalizer)
         prediction_advantage = _prediction_advantage(costs, routing_decay)
     future = prediction_advantage.detach()
+    if count_standardized_advantage:
+        future = future * standardized_efficiency_weights(
+            future, logits, actions, eligible, routing_decay=routing_decay, temperature=efficiency_temperature,
+            normalization=efficiency_normalization)
     if count_modulated_advantage:
         counts = actions.detach().float()
         if eligible is not None:
@@ -165,7 +235,10 @@ class RoutedByteModel(nn.Module):
                                      count_advantage_scale=self.count_advantage_scale,
                                      prediction_advantage=prediction_advantage,
                                      count_modulated_advantage=getattr(self, "count_modulated_advantage", False),
-                                     count_prior_probability=getattr(self, "count_prior_probability", 0.))
+                                     count_prior_probability=getattr(self, "count_prior_probability", 0.),
+                                     count_standardized_advantage=getattr(self, "count_standardized_advantage", False),
+                                     efficiency_temperature=getattr(self, "efficiency_temperature", 8.),
+                                     efficiency_normalization=getattr(self, "efficiency_normalization", "mean"))
                         for policy in policies)
             if coarse_loss is not None:
                 total = total + self.lambda_coarse * coarse_loss

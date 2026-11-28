@@ -3,24 +3,33 @@ from copy import deepcopy
 import pytest
 import torch
 
-from experiments.backbone_graph import HybridBackboneGraphs
+from experiments.backbone_graph import AttentionBackboneGraphs
 from experiments.microbatch import backward_microbatch
+
+
+class ReplayedStage(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.stages = torch.nn.ModuleList([torch.nn.Linear(8, 8)])
+        self.unused = torch.nn.Parameter(torch.ones(3))
+
+    @property
+    def stem(self):
+        return self.stages[0]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires a GPU")
 def test_microbatch_replay_preserves_gradients_and_optimizer_updates():
     torch.manual_seed(19)
-    model = torch.nn.Module()
-    model.stem = torch.nn.Linear(8, 8).cuda()
-    model.unused = torch.nn.Parameter(torch.ones(3, device="cuda"))
+    model = ReplayedStage().cuda()
     reference = deepcopy(model)
-    cache = HybridBackboneGraphs(None, max_shapes=0)
+    cache = AttentionBackboneGraphs(model, max_shapes=1)
     parts = (torch.randn(4, 16, 8, device="cuda"),
              torch.randn(4, 16, 8, device="cuda") * 3 + 2)
     for _ in range(2):
         model.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            output = cache("stem", model.stem, parts[0].clone().requires_grad_())
+            output = cache(0, parts[0].clone().requires_grad_())
         output.square().mean().backward()
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
@@ -33,7 +42,7 @@ def test_microbatch_replay_preserves_gradients_and_optimizer_updates():
                 expected = reference.stem(part).square().mean()
             (expected / 2).backward()
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                actual = cache("stem", model.stem, part.clone().requires_grad_()).square().mean()
+                actual = cache(0, part.clone().requires_grad_()).square().mean()
             if index:
                 # A subsequent graph forward must not overwrite accumulated gradients.
                 torch.testing.assert_close(model.stem.weight.grad, first_gradient, rtol=0, atol=0)

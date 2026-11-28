@@ -18,7 +18,8 @@ class HybridModel(RoutedByteModel):
                  pooling_factory=ProjectedResidualAttentionPool, emission_gate="mlp",
                  init_emit_prob=.25, routing_decay=.999, lambda_count_advantage=None,
                  lambda_byte=1., lambda_route=1., lambda_emit=0., token_count_penalty=False,
-                 count_modulated_advantage=False, count_horizon_prior=False, pack_coarse=True):
+                 count_modulated_advantage=False, count_horizon_prior=False,
+                 count_standardized_advantage=False, efficiency_temperature=8., efficiency_normalization="mean", pack_coarse=True):
         super().__init__()
         if not depths or depths[0] < 0 or any(n < 1 for n in depths[1:]) or not sum(depths):
             raise ValueError("supply GDN depths per scale; only the byte scale may have zero GDN blocks")
@@ -28,9 +29,20 @@ class HybridModel(RoutedByteModel):
             raise ValueError("routing_decay must be between zero and one")
         if count_horizon_prior and not count_modulated_advantage:
             raise ValueError("count horizon prior requires count-modulated advantage")
+        if not math.isfinite(efficiency_temperature) or efficiency_temperature <= 0:
+            raise ValueError("efficiency temperature must be finite and positive")
+        if count_standardized_advantage and (count_modulated_advantage or count_horizon_prior):
+            raise ValueError("select either ratio or standardized count modulation")
+        self.count_standardized_advantage = count_standardized_advantage
+        if efficiency_normalization not in ("mean", "mass", "sign-mass"):
+            raise ValueError("efficiency normalization must be mean, mass, or sign-mass")
+        if efficiency_normalization in ("mass", "sign-mass") and not count_standardized_advantage:
+            raise ValueError("mass normalization requires standardized count modulation")
+        self.efficiency_normalization = efficiency_normalization
+        self.efficiency_temperature = efficiency_temperature
         self.count_prior_probability = init_emit_prob if count_horizon_prior else 0.
         self.count_modulated_advantage = count_modulated_advantage
-        if count_modulated_advantage:
+        if count_modulated_advantage or count_standardized_advantage:
             if lambda_emit or token_count_penalty or lambda_count_advantage not in (None, 0):
                 raise ValueError("count modulation replaces additive token penalties")
             lambda_count_advantage = 0.
