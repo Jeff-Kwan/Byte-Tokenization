@@ -32,7 +32,11 @@ def _prediction_advantage(costs, routing_decay):
     if group_size < 2:
         raise ValueError("group REINFORCE requires at least two trajectories")
     costs = costs.detach()
-    relative = (costs - costs.mean(1, keepdim=True)) * (group_size / (group_size - 1))
+    # Remove a shared per-window anchor before reducing. Algebraically this is
+    # the same leave-one-out centering, but identical rewards now subtract to
+    # exact zero instead of inheriting a rounded mean of large common costs.
+    offsets = costs - costs[:, :1]
+    relative = (offsets - offsets.mean(1, keepdim=True)) * (group_size / (group_size - 1))
     future = relative[..., 1:]
     future = _discounted_suffix(future, routing_decay)
     future = future / length
@@ -41,7 +45,8 @@ def _prediction_advantage(costs, routing_decay):
 
 @torch.no_grad()
 def standardized_efficiency_weights(advantage, logits, actions, eligible=None, *,
-                                    routing_decay=1., temperature=8., normalization="mean"):
+                                    routing_decay=1., temperature=8., normalization="mean",
+                                    optimize_shared_variance=False):
     """Efficiency weights over reward-advantage sign subsets at each window/byte.
 
     ``advantage`` is the existing cost advantage (positive reward means < 0).
@@ -55,14 +60,20 @@ def standardized_efficiency_weights(advantage, logits, actions, eligible=None, *
     group_size = actions.size(1)
     if group_size < 2:
         raise ValueError("group REINFORCE requires at least two trajectories")
-    probability = logits.detach().float().sigmoid()
+    shared = (optimize_shared_variance and logits.stride(1) == 0
+              and (eligible is None or eligible.stride(1) == 0))
+    probability = (logits[:, :1] if shared else logits).detach().float().sigmoid()
     counts = actions.detach().float()
     variance = probability * (1 - probability)
     if eligible is not None:
         counts = counts * eligible
-        variance = variance * eligible
+        variance = variance * (eligible[:, :1] if shared else eligible)
     counts = _discounted_suffix(counts, routing_decay)[..., :-1]
     variance = _discounted_suffix(variance, routing_decay**2)[..., :-1]
+    if shared:
+        # Keep the existing dense G reduction layout/order. Only pointwise
+        # variance construction and its time suffix are shared by window.
+        variance = variance.expand_as(counts).contiguous()
     peer_counts = (counts.sum(1, keepdim=True) - counts) / (group_size - 1)
     # Allow different current probabilities across trajectories. For a shared
     # fine gate this reduces to G/(G-1) times its discounted Bernoulli variance.
@@ -105,7 +116,7 @@ def standardized_efficiency_weights(advantage, logits, actions, eligible=None, *
 def routing_loss(byte_costs, logits, actions, eligible=None, *, routing_decay=1.0, token_count_normalizer=None,
                  count_advantage_scale=0., prediction_advantage=None, count_modulated_advantage=False,
                  count_prior_probability=0., count_standardized_advantage=False, efficiency_temperature=8.,
-                 efficiency_normalization="mean"):
+                 efficiency_normalization="mean", optimize_shared_variance=False):
     """Time-aligned leave-one-out REINFORCE for [sequence, trajectory, time]."""
     if count_standardized_advantage and (count_modulated_advantage or count_prior_probability):
         raise ValueError("select either ratio or standardized count modulation")
@@ -122,7 +133,7 @@ def routing_loss(byte_costs, logits, actions, eligible=None, *, routing_decay=1.
     if count_standardized_advantage:
         future = future * standardized_efficiency_weights(
             future, logits, actions, eligible, routing_decay=routing_decay, temperature=efficiency_temperature,
-            normalization=efficiency_normalization)
+            normalization=efficiency_normalization, optimize_shared_variance=optimize_shared_variance)
     if count_modulated_advantage:
         counts = actions.detach().float()
         if eligible is not None:
@@ -167,7 +178,11 @@ class RoutedByteModel(nn.Module):
 
     def compile_byte_objective(self, *, fullgraph=False, dynamic=None):
         """Compile the dense byte projection and cross-entropy at fixed byte resolution."""
-        self._byte_objective = torch.compile(self._byte_objective, fullgraph=fullgraph, dynamic=dynamic)
+        objective = self._byte_objective
+        if getattr(self, "deduplicate_routes", False) or getattr(self, "single_route_ntp", False):
+            self._packed_byte_objective = torch.compile(
+                objective, fullgraph=fullgraph, dynamic=True if dynamic is None else dynamic)
+        self._byte_objective = torch.compile(objective, fullgraph=fullgraph, dynamic=dynamic)
 
     def _byte_objective(self, features, tokens):
         """Compute native next-byte logits and costs indexed by the bytes they score."""
@@ -186,11 +201,14 @@ class RoutedByteModel(nn.Module):
         """Keep sampling, packing and the data-dependent token count in eager execution."""
         self._emit_intervals = torch.compiler.disable(self._emit_intervals)
 
-    def _emit_intervals(self, level, hidden, known, available, endpoints, native_valid, threshold=None):
+    def _emit_intervals(self, level, hidden, known, available, endpoints, native_valid, threshold=None, pool=True,
+                        precomputed_logits=None):
         """Sample one gate, align its policy to raw bytes, and pack its completed intervals."""
         if known is not None and (known.shape != available.shape or known.dtype != torch.bool):
             raise ValueError("boundary masks must be boolean [batch, group, bytes]")
-        logits = self.gates[level](hidden).squeeze(-1).float().expand_as(native_valid)
+        native_logits = (self.gates[level](hidden).squeeze(-1).float() if precomputed_logits is None
+                         else precomputed_logits.float())
+        logits = native_logits.expand_as(native_valid)
         if known is None:
             if threshold is None:
                 emit = torch.rand_like(logits) < logits.detach().sigmoid()
@@ -210,6 +228,13 @@ class RoutedByteModel(nn.Module):
             raw_emit = torch.zeros_like(available)
         policy = (raw_logits, raw_emit, available)
 
+        if not pool:
+            return policy, None, None, None
+
+        return self._pack_intervals(level, hidden, emit, endpoints, available, policy)
+
+    def _pack_intervals(self, level, hidden, emit, endpoints, available, policy):
+        """Pool already sampled masks without reevaluating the gate or fine stage."""
         counts = emit.sum(-1)
         n = int(counts.max())
         if not n:
@@ -225,26 +250,39 @@ class RoutedByteModel(nn.Module):
         native_valid = torch.arange(n, device=hidden.device) < counts[..., None]
         return policy, (sequence, pooled, counts), endpoints, native_valid
 
-    def _result(self, features, tokens, policies, coarse_loss=None):
-        scores, costs = self._byte_objective(features, tokens)
-        byte = costs.mean()
+    def _routing_objective(self, costs, policies):
+        prediction_advantage = (None if self.token_count_normalizer is not None else
+                                _prediction_advantage(costs, self.routing_decay))
+        return sum(routing_loss(costs, *policy, routing_decay=self.routing_decay,
+                                 token_count_normalizer=self.token_count_normalizer,
+                                 count_advantage_scale=self.count_advantage_scale,
+                                 prediction_advantage=prediction_advantage,
+                                 count_modulated_advantage=getattr(self, "count_modulated_advantage", False),
+                                 count_prior_probability=getattr(self, "count_prior_probability", 0.),
+                                 count_standardized_advantage=getattr(self, "count_standardized_advantage", False),
+                                 efficiency_temperature=getattr(self, "efficiency_temperature", 8.),
+                                 efficiency_normalization=getattr(self, "efficiency_normalization", "mean"),
+                                 optimize_shared_variance=getattr(self, "optimize_routes", False))
+                    for policy in policies)
+
+    def _result(self, features, tokens, policies, coarse_loss=None, byte_objective=None, byte_loss=None, routing_objective=None,
+                skip_routing=False):
+        scores, costs = self._byte_objective(features, tokens) if byte_objective is None else byte_objective
+        reported_byte = costs.mean()
+        byte = reported_byte if byte_loss is None else byte_loss
         total = self.lambda_byte * byte
         route = byte.new_zeros(())
         # A single route (deterministic inference) has no peer baseline, so the
         # routing surrogate is skipped rather than computed over one sample.
         if policies and costs.size(1) > 1:
-            prediction_advantage = (None if self.token_count_normalizer is not None else
-                                    _prediction_advantage(costs, self.routing_decay))
-            route = sum(routing_loss(costs, *policy, routing_decay=self.routing_decay,
-                                     token_count_normalizer=self.token_count_normalizer,
-                                     count_advantage_scale=self.count_advantage_scale,
-                                     prediction_advantage=prediction_advantage,
-                                     count_modulated_advantage=getattr(self, "count_modulated_advantage", False),
-                                     count_prior_probability=getattr(self, "count_prior_probability", 0.),
-                                     count_standardized_advantage=getattr(self, "count_standardized_advantage", False),
-                                     efficiency_temperature=getattr(self, "efficiency_temperature", 8.),
-                                     efficiency_normalization=getattr(self, "efficiency_normalization", "mean"))
-                        for policy in policies)
+            objective = self._routing_objective if routing_objective is None else routing_objective
+            if skip_routing:
+                # The caller has proved identical deterministic route rewards
+                # and routing statistics. Preserve connected zero gradients:
+                # AdamW still needs to decay/update existing gate moments.
+                route = sum(logits.sum() * 0 for logits, _, _ in policies)
+            else:
+                route = objective(costs, policies)
             if coarse_loss is not None:
                 total = total + self.lambda_coarse * coarse_loss
             total = total + self.lambda_route * route
@@ -252,7 +290,7 @@ class RoutedByteModel(nn.Module):
                 expected_count = sum((logits.sigmoid() * eligible).sum() for logits, _, eligible in policies)
                 opportunities = sum(eligible.sum() for _, _, eligible in policies)
                 total = total + self.lambda_emit * expected_count / opportunities.clamp_min(1)
-        return dict(loss=total, byte_loss=byte, coarse_loss=coarse_loss,
+        return dict(loss=total, byte_loss=reported_byte, coarse_loss=coarse_loss,
                     route_loss=route, byte_costs=costs, logits=scores,
                     actions=tuple(action for _, action, _ in policies),
                     probabilities=tuple(logit.detach().sigmoid() * mask for logit, _, mask in policies),

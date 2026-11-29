@@ -19,7 +19,7 @@ from experiments.experiment import autocast, book_windows, models, open_bytes, w
 POLICIES = ("learned", "random", "threshold", "all_on", "all_off", "ablate")
 
 
-def evaluate(model, data, starts, lengths, mode, seed):
+def evaluate(model, data, starts, lengths, mode, seed, group_size=8):
     """Byte loss under one emission policy, accumulated over validation windows."""
     device = next(model.parameters()).device
     rng = torch.Generator(device=device).manual_seed(seed)
@@ -35,12 +35,17 @@ def evaluate(model, data, starts, lengths, mode, seed):
             probability = model.gates[0](hidden[:, None]).squeeze(-1).float().sigmoid()
             probabilities.append(probability.cpu().flatten())
             if mode == "learned":
-                result = model(tokens, 8)
+                # Replay explicitly sampled masks so this seed controls the
+                # policy independently of model initialization/global RNG use.
+                actions = torch.rand((tokens.size(0), group_size, length),
+                                     device=device, dtype=probability.dtype, generator=rng) < probability
+                result = model(tokens, group_size, actions=(actions,))
                 emitted += int(result["actions"][0].sum().item())
-                positions += tokens.size(0) * 8 * length
+                positions += tokens.size(0) * group_size * length
             else:
                 if mode == "random":
-                    masks = torch.rand_like(probability) < probability.mean()
+                    masks = torch.rand(probability.shape, device=device,
+                                       dtype=probability.dtype, generator=rng) < probability.mean()
                 elif mode in ("threshold", "ablate"):
                     masks = probability >= .5
                 elif mode == "all_on":
@@ -70,12 +75,17 @@ def main():
     device = torch.device("cuda")
     torch.manual_seed(args.seed)
     data = open_bytes(config.data, config.eval_split)
-    offsets = book_windows(config.data, config.eval_split, len(data), config.length)
-    starts = [start for start, length in offsets.items() if length == config.length]
+    if getattr(config, "within_book", False):
+        offsets = book_windows(config.data, config.eval_split, len(data), config.length)
+        starts = [start for start, length in offsets.items() if length == config.length]
+    else:
+        starts = list(range(0, len(data) - config.length + 1, config.length))
+    if not starts or (args.windows is not None and args.windows < 1):
+        raise ValueError("positive windows and at least one full validation window are required")
     rng = np.random.default_rng(args.seed)
     if args.windows and args.windows < len(starts):
         starts = list(rng.choice(starts, size=args.windows, replace=False))
-    lengths = [offsets[start] for start in starts]
+    lengths = [config.length] * len(starts)
     name = "-".join(map(str, config.layers_per_scale[0]))
     model = models(config, device)[name]
     model.load_state_dict(torch.load(run / "weights.pt", map_location=device, weights_only=True)[name])
@@ -83,7 +93,7 @@ def main():
 
     report = {}
     for mode in POLICIES:
-        result = evaluate(model, data, starts, lengths, mode, args.seed)
+        result = evaluate(model, data, starts, lengths, mode, args.seed, config.group_size)
         probs = result.pop("probabilities")
         result["gate"] = dict(
             mean=float(probs.mean()), std=float(probs.std()),

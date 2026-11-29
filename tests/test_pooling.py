@@ -39,3 +39,25 @@ def test_channel_attention_matches_interval_softmax(native_routes):
     params = (x, *pool.parameters())
     for a, b in zip(torch.autograd.grad(actual, params, grad), torch.autograd.grad(expected, params, grad)):
         torch.testing.assert_close(a, b)
+
+
+@pytest.mark.parametrize('kind', ['mean', 'projected-residual-attention', 'projected-attention-only'])
+def test_prepared_pooling_matches_outputs_and_gradients(kind):
+    from model.pooling import POOLING_METHODS
+    torch.manual_seed(28)
+    pool = POOLING_METHODS[kind](4).double()
+    hidden = torch.randn(2, 1, 7, 4, dtype=torch.double, requires_grad=True)
+    rows = torch.tensor([1, 0, 1])
+    ends = torch.tensor([[[0, 1, 5, 5]], [[0, 2, 4, 7]], [[0, 3, 3, 6]]])
+    ordinary = pool(hidden, ends, rows=rows)
+    prepared = pool.prepare(hidden)
+    if isinstance(prepared, torch.Tensor):
+        prepared = (prepared,)
+    shared = pool.forward_prepared(prepared, ends, rows=rows)
+    torch.testing.assert_close(shared, ordinary)
+    weight = torch.randn_like(ordinary)
+    inputs = (hidden, *pool.parameters())
+    ga = torch.autograd.grad(ordinary, inputs, weight)
+    gb = torch.autograd.grad(shared, inputs, weight)
+    for a, b in zip(ga, gb):
+        torch.testing.assert_close(a, b)

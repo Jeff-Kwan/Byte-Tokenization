@@ -1,8 +1,9 @@
-"""Train and compare byte predictors on matched WikiText windows."""
+"""Train and compare byte predictors on matched corpus windows."""
 import argparse
 from collections import Counter
 from contextlib import nullcontext
 import json
+import time
 import math
 from pathlib import Path
 
@@ -32,7 +33,7 @@ def offsets(stream, length, count, rng):
 
 def windows(stream, starts, length, device):
     batch = np.stack([stream[start:start + length] for start in starts])
-    return torch.from_numpy(batch).to(device=device, dtype=torch.long)
+    return torch.from_numpy(batch).to(device=device).long()
 
 
 def book_windows(data, split, stream_size, length, *, drop_tails=False):
@@ -130,6 +131,14 @@ def set_learning_rate(optimizer, lr):
         group["lr"] = lr * group["lr_multiplier"]
 
 
+def learning_rate_metrics(config, lr):
+    tokenizer = getattr(config, "tokenizer_lr_multiplier", None)
+    rates = dict(lr=lr, gate_lr=lr * (tokenizer if tokenizer is not None else config.gate_lr_multiplier))
+    if tokenizer is not None:
+        rates["tokenizer_lr"] = lr * tokenizer
+    return rates
+
+
 def autocast(device):
     if device.type == "cuda":
         return torch.autocast("cuda", dtype=torch.bfloat16)
@@ -171,6 +180,9 @@ def models(config, device):
             efficiency_normalization=getattr(config, "efficiency_normalization", "mean"),
             scale_integration=getattr(config, "scale_integration", "film"),
             post_depth=getattr(config, "post_fine_layers", 0)).to(device)
+        model.deduplicate_routes = getattr(config, "deduplicate_routes", False)
+        model.single_route_ntp = getattr(config, "single_route_ntp", False)
+        model.optimize_routes = getattr(config, "optimize_routes", False)
         if compile_objective:
             model.compile_byte_objective()
         models_by_name[name] = model
@@ -204,50 +216,100 @@ def boundary_example(tokens, actions, limit=120):
     return " | ".join(groups)
 
 
-class Metrics:
-    """Accumulate byte costs per byte, native objectives per window, and gate rates per opportunity."""
+def emitted_length_histogram(actions):
+    """Device histogram of completed intervals, including duplicate routes."""
+    length = actions.size(-1)
+    positions = torch.arange(1, length + 1, device=actions.device)
+    ends = torch.where(actions, positions, 0).cummax(-1).values
+    previous = torch.nn.functional.pad(ends[..., :-1], (1, 0))
+    lengths = positions - previous
+    histogram = torch.zeros(length + 1, dtype=torch.int64, device=actions.device)
+    histogram.scatter_add_(0, lengths.flatten(), actions.to(torch.int64).flatten())
+    return histogram
 
-    def __init__(self, config):
+
+class Metrics:
+    """Accumulate detached device summaries, then transfer one packed report.
+
+    Training callers disable details unless a histogram was requested. Evaluation
+    keeps full diagnostics by default. Sparse training logs describe logged
+    batches, not averages of unlogged steps.
+    """
+
+    def __init__(self, config, *, details=True):
         self.coarse_key = "coarse_" + getattr(config, "coarse_objective", "l1")
         if getattr(config, "architecture", "gdn") in ("conv", "hybrid", "attention"):
             self.coarse_key = None
+        self.details = details
         self.bytes = self.windows = 0
-        self.byte_nll = self.coarse = self.route = 0.0
-        self.gates = []
+        self.has_ntp = False
+        self._values = None
+        self._histograms = []
+        self._gate_count = None
 
+    @torch.no_grad()
     def add(self, result, tokens):
         self.bytes += tokens.numel()
         self.windows += tokens.size(0)
-        self.byte_nll += tokens.numel() * result["byte_loss"].item()
-        if result["actions"]:
-            if self.coarse_key:
-                self.coarse += tokens.size(0) * result["coarse_loss"].item()
-            self.route += tokens.size(0) * result["route_loss"].item()
+        self.has_ntp |= "ntp_loss" in result
+        device = result["byte_loss"].device
+        def scalar(value):
+            return (value.detach().double() if isinstance(value, torch.Tensor) else
+                    torch.full((), value, device=device, dtype=torch.float64))
+        values = [scalar(result["byte_loss"]) * tokens.numel(),
+                  scalar(result["coarse_loss"]) * tokens.size(0) if self.coarse_key and result["actions"] else scalar(0.),
+                  scalar(result["route_loss"]) * tokens.size(0) if result["actions"] else scalar(0.),
+                  scalar(result.get("ntp_loss", 0.)) * tokens.numel(),
+                  scalar(result.get("unique_routes", 0))]
+        count = len(result["actions"])
+        if self._gate_count is None:
+            self._gate_count = count
+        if count != self._gate_count:
+            raise ValueError("gate count changed within a metrics accumulator")
         for i, (actions, probs, eligible) in enumerate(zip(
                 result["actions"], result["probabilities"], result["eligible"], strict=True)):
-            if i == len(self.gates):
-                self.gates.append(dict(eligible=0, emitted=0, probability_sum=0., lengths=Counter()))
-            gate = self.gates[i]
-            gate["eligible"] += eligible.sum().item()
-            gate["emitted"] += actions.sum().item()
-            gate["probability_sum"] += (probs.detach().float() * eligible).sum().item()
-            gate["lengths"].update(emitted_lengths(actions))
+            values.extend([eligible.sum().double(), actions.sum().double(),
+                           (probs.detach().float() * eligible).sum().double()])
+            if self.details:
+                histogram = emitted_length_histogram(actions)
+                if i == len(self._histograms):
+                    self._histograms.append(histogram)
+                else:
+                    previous = self._histograms[i]
+                    width = max(previous.numel(), histogram.numel())
+                    self._histograms[i] = (torch.nn.functional.pad(previous, (0, width - previous.numel())) +
+                                           torch.nn.functional.pad(histogram, (0, width - histogram.numel())))
+        packed = torch.stack(values)
+        self._values = packed if self._values is None else self._values + packed
 
     def summary(self):
-        byte_nll = self.byte_nll / self.bytes
+        if self._values is None:
+            raise ValueError("cannot summarize empty metrics")
+        # Histograms join the same transfer; only small count arrays reach Python.
+        packed = torch.cat([self._values, *(h.double() for h in self._histograms)])
+        values = packed.cpu().tolist()
+        byte_nll = values[0] / self.bytes
         metrics = dict(byte_nll=byte_nll, byte_perplexity=math.exp(byte_nll), gates=[])
-        for gate in self.gates:
-            count = gate["eligible"]
-            metrics["gates"].append(dict(
-                eligible=count, emitted=gate["emitted"],
-                emission_frequency=gate["emitted"] / count if count else None,
-                emission_probability=gate["probability_sum"] / count if count else None,
-                token_length_counts_bytes=dict(sorted(gate["lengths"].items())),
-            ))
-        if self.gates:
+        cursor = self._values.numel()
+        for i in range(self._gate_count):
+            eligible, emitted, probability = values[5+3*i:8+3*i]
+            gate = dict(eligible=int(eligible), emitted=int(emitted),
+                        emission_frequency=emitted / eligible if eligible else None,
+                        emission_probability=probability / eligible if eligible else None)
+            if self.details:
+                size = self._histograms[i].numel()
+                gate["token_length_counts_bytes"] = {length:int(count) for length, count in
+                                                     enumerate(values[cursor:cursor+size]) if count}
+                cursor += size
+            metrics["gates"].append(gate)
+        if values[4]:
+            metrics["executed_routes_per_window"] = values[4] / self.windows
+        if self.has_ntp:
+            metrics["ntp_nll"] = values[3] / self.bytes
+        if self._gate_count:
             if self.coarse_key:
-                metrics[self.coarse_key] = self.coarse / self.windows
-            metrics["route_surrogate"] = self.route / self.windows
+                metrics[self.coarse_key] = values[1] / self.windows
+            metrics["route_surrogate"] = values[2] / self.windows
         return metrics
 
 
@@ -339,12 +401,12 @@ def evaluate_models(config, instances, reference, device):
     return report
 
 
-def save_weights(out, instances):
+def save_weights(out, instances, filename="weights.pt"):
     # Publish only a complete snapshot; a concurrent evaluator sees either version.
     pending = out / "weights.pending.pt"
     try:
         torch.save({name: model.state_dict() for name, model in instances.items()}, pending)
-        pending.replace(out / "weights.pt")
+        pending.replace(out / filename)
     finally:
         pending.unlink(missing_ok=True)
 
@@ -362,6 +424,8 @@ def train(config, out, device):
             raise ValueError(f"{field} must be positive")
     if any(len(layers) > 1 for layers in config.layers_per_scale) and config.group_size < 2:
         raise ValueError("group_size must be at least two for learned boundaries")
+    if getattr(config, "log_details_every", 0) < 0:
+        raise ValueError("log details interval must be nonnegative")
     if config.group_size < 1:
         raise ValueError("group_size must be positive")
     microbatch_size = getattr(config, "microbatch_size", None)
@@ -373,8 +437,20 @@ def train(config, out, device):
     if coarse_cache is None:
         coarse_cache = 2 if use_graph else 0
     config.coarse_graph_cache = coarse_cache
+    forward_replay = getattr(config, "cuda_graph_forward", False)
+    selected_replay = getattr(config, "cuda_graph_selected", False)
+    if forward_replay and not any(len(layers) == 1 for layers in config.layers_per_scale):
+        raise ValueError("--cuda-graph-forward requires a deterministic single-scale model")
+    if selected_replay and not (use_graph and getattr(config, "single_route_ntp", False)
+                                and getattr(config, "optimize_routes", False)
+                                and any(len(layers) > 1 for layers in config.layers_per_scale)):
+        raise ValueError("--cuda-graph-selected requires hierarchy single-route NTP, optimized routes and backbone replay")
     if coarse_cache < 0:
         raise ValueError("--coarse-graph-cache must be nonnegative")
+    if any(n < 1 for n in getattr(config, "retain_checkpoint_steps", [])):
+        raise ValueError("retained checkpoint steps must be positive")
+    if getattr(config, "retain_checkpoint_every", None) is not None and config.retain_checkpoint_every < 1:
+        raise ValueError("retained checkpoint interval must be positive")
     train_bytes = open_bytes(config.data, "train")
     train_lengths = None
     drop_book_tails = getattr(config, "drop_book_tails", False)
@@ -396,6 +472,11 @@ def train(config, out, device):
         config.steps = per_epoch * config.epochs
     torch.manual_seed(config.seed)
     instances = models(config, device)
+    cpu_threads = getattr(config, "cpu_threads", None)
+    if cpu_threads is not None:
+        if cpu_threads < 1:
+            raise ValueError("CPU thread count must be positive")
+        torch.set_num_threads(cpu_threads)
     if microbatch_size and getattr(config, "lambda_emit", 0.) and any(
             len(getattr(model, "gates", ())) > 1 for model in instances.values()):
         raise ValueError("microbatching the mean-probability penalty currently requires a single gate")
@@ -421,13 +502,32 @@ def train(config, out, device):
     torch.manual_seed(config.seed + 2)
     graphs = {}
     execution_models = instances.copy()
+    execution_kwargs = {}
     batch_shape = (execution_batch, config.length)
     for name, model in instances.items():
         model.train()
         graphs[name] = {}
-        if use_graph:
-            graphs[name]["stage_backbone"] = AttentionBackboneGraphs(model, coarse_cache)
+        if forward_replay and not model.gates:
+            from experiments.region_graph import WholeModelGraphs
+            graphs[name]["whole_model"] = WholeModelGraphs(model)
+            execution_models[name] = graphs[name]["whole_model"]
+        elif use_graph:
+            graphs[name]["stage_backbone"] = AttentionBackboneGraphs(model, coarse_cache, post_replay=getattr(config, "cuda_graph_post", False), reward_replay=getattr(config, "cuda_graph_reward", False), routing_replay=getattr(config, "cuda_graph_routing", False),
+                coarse_bucket_size=getattr(config, "coarse_bucket_size", 128),
+                reward_cache=getattr(config, "reward_graph_cache", None),
+                bucket_reward_rows=getattr(config, "bucket_reward_rows", False),
+                reward_cache_gib=getattr(config, "reward_graph_cache_gib", None),
+                reward_admission_hits=getattr(config, "reward_graph_admission_hits", None),
+                coarse_admission_delay=getattr(config, "coarse_replay_delay", 0),
+                selected_replay=selected_replay and bool(model.gates))
+        execution_kwargs[name] = ({"stage_backbone": graphs[name]["stage_backbone"]}
+                                  if "stage_backbone" in graphs[name] else {})
     train_starts = list(train_lengths) if train_lengths is not None else None
+    loader = None
+    if getattr(config, "pinned_input", False):
+        from experiments.input_pipeline import PinnedWindowLoader
+        loader = PinnedWindowLoader(train_bytes, config.batch_size, config.length, device)
+    training_started = time.perf_counter()
     with (out / "training.jsonl").open("w") as log:
         for step, batch in enumerate(training_batches(config, train_bytes, rng, train_starts), 1):
             lr = cosine_lr(step, config.steps, config.lr) if config.cosine else config.lr
@@ -439,17 +539,19 @@ def train(config, out, device):
             for start in batch:
                 length = train_lengths[start] if train_lengths is not None else min(config.length, len(train_bytes) - start)
                 by_length.setdefault(length, []).append(start)
-            logging = step == 1 or step == config.steps or step % config.log_every == 0
-            metrics = {name: Metrics(config) for name in instances} if logging else {}
+            details_every = getattr(config, "log_details_every", 0)
+            details = bool(details_every and step % details_every == 0)
+            logging = step == 1 or step == config.steps or step % config.log_every == 0 or details
+            metrics = {name: Metrics(config, details=details) for name in instances} if logging else {}
             processed = {name: 0 for name in instances}
             for length, starts in by_length.items():
-                tokens = windows(train_bytes, starts, length, device)
+                tokens = loader.load(starts, length) if loader is not None else windows(train_bytes, starts, length, device)
                 for name, model in instances.items():
                     for offset in range(0, len(tokens), execution_batch):
                         part = tokens[offset:offset + execution_batch]
                         with autocast(device):
                             if part.shape == batch_shape:
-                                result = score(execution_models[name], part, config, **graphs[name])
+                                result = score(execution_models[name], part, config, **execution_kwargs[name])
                             else:
                                 result = score(model, part, config)
                         processed[name] += len(part)
@@ -458,16 +560,22 @@ def train(config, out, device):
                         if logging:
                             metrics[name].add(result, part)
                         del result
+                if loader is not None:
+                    loader.mark_consumed()
             for opt in opts.values():
                 opt.step()
             if step == 1 or step % config.checkpoint_every == 0 or step == config.steps:
                 save_weights(out, instances)
                 print(f"Saved weights.pt at step {step}", flush=True)
+            retain_every = getattr(config, "retain_checkpoint_every", None)
+            if step in getattr(config, "retain_checkpoint_steps", []) or (retain_every and step % retain_every == 0):
+                save_weights(out, instances, f"weights-step-{step}.pt")
+                print(f"Retained weights-step-{step}.pt", flush=True)
             if logging:
-                report = dict(step=step, lr=lr, gate_lr=lr * config.gate_lr_multiplier,
-                              models={n: m.summary() for n, m in metrics.items()})
-                if config.tokenizer_lr_multiplier is not None:
-                    report["tokenizer_lr"] = lr * config.tokenizer_lr_multiplier
+                report = dict(step=step, elapsed_seconds=time.perf_counter() - training_started, **learning_rate_metrics(config, lr),
+                              models={n: m.summary() for n, m in metrics.items()},
+                              replay={n: (runtime["whole_model"].stats() if "whole_model" in runtime else runtime["stage_backbone"].stats())
+                                      for n, runtime in graphs.items() if runtime})
                 row = json.dumps(report, allow_nan=False)
                 print(row, flush=True)
                 log.write(row + "\n")
@@ -478,8 +586,10 @@ def train(config, out, device):
                 save_json(out / f"evaluation-epoch-{step // per_epoch}.json", report)
                 for model in instances.values():
                     model.train()
+    if loader is not None:
+        loader.close()
     for runtime in graphs.values():
-        for key in ("stage_backbone",):
+        for key in ("stage_backbone", "whole_model"):
             if key in runtime:
                 runtime[key].clear()
     return evaluate_models(config, instances, reference, device)
@@ -496,12 +606,42 @@ def main():
         command.add_argument("--device", default="auto", choices=["auto", "cuda"])
     training.add_argument("--cuda-graph-backbone", action=argparse.BooleanOptionalAction, default=None,
                           help="replay captured attention stages on full training batches")
+    training.add_argument("--cuda-graph-forward", action="store_true",
+                          help="capture deterministic single-scale model loss forward/backward; optimizer stays outside")
+    training.add_argument("--cuda-graph-selected", action="store_true",
+                          help="replay encoder, policy preparation, selected predictor and joint loss; requires --single-route-ntp --optimize-routes")
+    training.add_argument("--cuda-graph-post", action=argparse.BooleanOptionalAction, default=False,
+                          help="include post-fusion blocks and final normalization in stage replay")
+    training.add_argument("--cpu-threads", type=int, help="CPU workers after seeded model initialization")
+    training.add_argument("--coarse-replay-delay", type=int, default=0)
+    training.add_argument("--coarse-bucket-size", type=int, default=128)
+    training.add_argument("--reward-graph-cache-gib", type=float)
+    training.add_argument("--reward-graph-cache", type=int)
+    training.add_argument("--reward-graph-admission-hits", type=int,
+                          help="recent occurrences before reward capture; omitted preserves existing admission policy")
+    training.add_argument("--bucket-reward-rows", action="store_true")
+    training.add_argument("--cuda-graph-routing", action="store_true",
+                          help="replay the original training policy objective and gate backward")
+    training.add_argument("--cuda-graph-reward", action="store_true",
+                          help="forward-only replay of packed no-grad rewards for single-route NTP")
     training.add_argument("--coarse-graph-cache", type=int,
                           help="maximum cached coarse-stage shapes (default 2 with replay; 0 disables coarse replay)")
+    training.add_argument("--deduplicate-routes", action="store_true",
+                          help="execute each unique sampled boundary mask once per window")
+    training.add_argument("--pinned-input", action="store_true",
+                          help="stage byte windows through two reusable pinned host/device buffers")
+    training.add_argument("--optimize-routes", action="store_true",
+                          help="use consolidated exact route metadata for single-route NTP")
+    training.add_argument("--single-route-ntp", action="store_true",
+                          help="differentiate byte NTP through slot zero; score all routes for RL")
+    training.add_argument("--retain-checkpoint-steps", type=int, nargs="*", default=[],
+                          help="retain diagnostic weight snapshots at these steps")
+    training.add_argument("--retain-checkpoint-every", type=int,
+                          help="retain diagnostic weight snapshots every N steps (default disabled)")
     training.add_argument("--architecture", choices=["attention"], default="attention",
                           help="only the SWA attention hierarchy is active; GDN, conv and hybrid models are archived")
     training.add_argument("--scale-integration", choices=["concat", "film"], default=None,
-                          help="coarse-to-fine integration (attention default film; conv default concat)")
+                          help="coarse-to-fine integration (default film)")
     training.add_argument("--attention-window", type=int, default=128)
     training.add_argument("--post-fine-layers", type=int, default=0,
                           help="byte-resolution blocks applied after coarse-to-fine fusion (default 0)")
@@ -512,7 +652,7 @@ def main():
                           help="learning rate for the whole fine tokenizer (embedding, fine stage, gate, pooling, fusion) "
                                "relative to the coarse stage and readout; requires --gate-lr-multiplier 1")
     training.add_argument("--count-standardized-advantage", action="store_true",
-                          help="normalize exp(efficiency Z / temperature) over positive reward advantages; replaces token penalties")
+                          help="modulate reward advantages by efficiency Z scores using the selected normalization; replaces token penalties")
     training.add_argument("--efficiency-normalization", choices=["mean", "mass", "sign-mass"], default="mean",
                           help="mean: positive mean-one; mass: positive mass; sign-mass: preserve positive and negative masses separately")
     training.add_argument("--efficiency-temperature", type=float, default=8.,
@@ -554,6 +694,8 @@ def main():
     training.add_argument("--eval-windows", type=int, default=4)
     training.add_argument("--checkpoint-every", type=int, default=250, help="replace weights.pt every N completed optimizer steps")
     training.add_argument("--log-every", type=int, default=10)
+    training.add_argument("--log-details-every", type=int, default=0,
+                          help="training token-length histogram interval; 0 disables training histograms")
     training.add_argument("--lr", type=float, default=3e-4)
     training.add_argument("--seed", type=int, default=1234)
     args = parser.parse_args()

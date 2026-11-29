@@ -8,8 +8,20 @@ from torch.nn import functional as F
 from model.emission import make_emission_gate
 from model.local_attention import ALiBiLocalAttention
 from model.pooling import ProjectedResidualAttentionPool
-from model.routed import RoutedByteModel, count_advantage_weight
+from model.routed import RoutedByteModel, count_advantage_weight, interval_offsets
 from model.scale_integration import make_scale_integration
+
+
+class _RouteMetadataTransfer:
+    """Per-model CUDA resources, rebuilt rather than copied with model weights."""
+
+    def __init__(self, device=None, host=None, event=None):
+        self.device, self.host, self.event = device, host, event
+
+    def __deepcopy__(self, memo):
+        result = type(self)()
+        memo[id(self)] = result
+        return result
 
 
 class LocalAttentionBlock(nn.Module):
@@ -89,16 +101,24 @@ class AttentionHierarchy(RoutedByteModel):
         self.gates = nn.ModuleList(make_emission_gate(dim, emission_gate, init_emit_prob) for _ in depths[1:])
         self.pooling = nn.ModuleList(pooling_factory(dim) for _ in self.gates)
         self.pool_norms = nn.ModuleList(nn.RMSNorm(dim, eps=1e-5) for _ in self.gates)
+        self.deduplicate_routes = False
+        self.single_route_ntp = False
+        self.optimize_routes = False
         self.pad_coarse = False
         self.scale_pool = None
         self.readout = nn.Linear(dim, 256, bias=False)
 
     def forward(self, tokens, group_size=8, *, actions=None, ablate_coarse=False, stage_backbone=None,
-                threshold=None):
+                threshold=None, deduplicate=None):
         """Run one scale or a hierarchy.
 
         ``threshold`` emits deterministically where the gate probability reaches
         the threshold, so a single route can be evaluated without sampling.
+        ``deduplicate`` overrides the configured exact route deduplication flag.
+        Optimized selected/upstream replay is a joint ``loss.backward()``
+        training backend. Only the joint loss remains differentiable; returned
+        component losses, logits and probabilities are detached diagnostics.
+        Partial-loss or logit-gradient probes should use the ordinary path.
         """
         if tokens.ndim != 2 or not all(tokens.shape):
             raise ValueError("expected nonempty [batch, bytes] tokens")
@@ -111,27 +131,207 @@ class AttentionHierarchy(RoutedByteModel):
         batch, length = tokens.shape
         routes = group_size if self.gates else 1
         run_stage = (lambda index, x: self.stages[index](x)) if stage_backbone is None else stage_backbone
-        fine = run_stage(0, self.embedding(tokens))[:, None]
-        features = [self.out_norm(fine)]
-        policies = []
+        encode = getattr(run_stage, 'encode', None)
+        use_encode = (encode is not None and getattr(run_stage, 'selected', None) is not None
+                      and self.optimize_routes and self.gates and routes > 1
+                      and self.single_route_ntp and self.training and torch.is_grad_enabled())
+        precomputed_logits = prepared = None
+        if use_encode:
+            fine, precomputed_logits, prepared = encode(tokens)
+        else:
+            fine = run_stage(0, self.embedding(tokens))[:, None]
+        use_dedup = self.deduplicate_routes if deduplicate is None else deduplicate
+        if self.gates and self.single_route_ntp and self.training and torch.is_grad_enabled():
+            return self._split_result(tokens, fine, routes, actions[0], run_stage,
+                                      ablate_coarse, threshold, use_dedup,
+                                      prepared=prepared, precomputed_logits=precomputed_logits)
+        if self.gates and use_dedup:
+            return self._deduplicated_result(tokens, fine, routes, actions[0], run_stage, ablate_coarse, threshold)
         if self.gates:
             available = torch.ones(batch, routes, length, dtype=torch.bool, device=tokens.device)
             endpoints = torch.arange(length, device=tokens.device).expand_as(available)
             policy, intervals, _, _ = self._emit_intervals(
                 0, fine, actions[0], available, endpoints, available, threshold=threshold)
-            policies.append(policy)
-            if intervals is None:
-                coarse = fine.new_empty(batch, routes, 0, fine.size(-1))
-            else:
-                sequence, pooled, _ = intervals
-                n = pooled.size(2)
-                # Bound compiled shapes to FlexAttention's 128-token block grid.
-                # Right padding cannot affect valid prefixes under causal attention.
-                sequence = F.pad(sequence, (0, 0, 0, (-n) % 128))
-                coarse = run_stage(1, sequence)[:, :n].unflatten(0, (batch, routes))
-            features = [self.merge(fine, coarse, policy[1], ablate_coarse)]
+            return self._hierarchy_result(tokens, fine, policy, intervals, run_stage, ablate_coarse)
+        return self._result([self.out_norm(fine)], tokens, [])
+
+    @staticmethod
+    def coarse_slots(count, byte_length, grid=128):
+        """Pad causal coarse work without extending past the full-byte grid."""
+        return min((count + grid - 1) // grid * grid, (byte_length + 127) // 128 * 128)
+
+    def _hierarchy_result(self, tokens, fine, policy, intervals, run_stage, ablate):
+        """Original full-group execution, also used when no duplicates are found."""
+        batch, routes, _ = policy[1].shape
+        if intervals is None:
+            coarse = fine.new_empty(batch, routes, 0, fine.size(-1))
+        else:
+            sequence, pooled, _ = intervals
+            n = pooled.size(2)
+            # Causal right padding bounds compiled shapes to the 128-token grid.
+            slots = self.coarse_slots(n, fine.size(2), getattr(run_stage, "coarse_bucket_size", 128))
+            sequence = F.pad(sequence, (0, 0, 0, slots - n))
+            coarse = run_stage(1, sequence)[:, :n].unflatten(0, (batch, routes))
+        fused = self.merge(fine, coarse, policy[1], ablate)
         if self.post is not None:
-            # Byte-resolution blocks run per trajectory, after the route-wise fusion.
-            fused = features[0].flatten(0, 1)
-            features = [self.post_norm(self.post(fused)).unflatten(0, (batch, routes))]
-        return self._result(features, tokens, policies)
+            fused = self._decode_post(fused.flatten(0, 1), run_stage).unflatten(0, (batch, routes))
+        return self._result([fused], tokens, [policy], routing_objective=getattr(run_stage, "routing", None))
+
+    def _decode_post(self, sequence, run_stage):
+        replay = getattr(run_stage, "post", None)
+        return replay(sequence) if replay is not None else self.post_norm(self.post(sequence))
+
+    def _deduplicated_result(self, tokens, fine, routes, actions, run_stage, ablate, threshold):
+        from model.route_dedup import unique_routes
+        batch, length = tokens.shape
+        available = torch.ones(batch, routes, length, dtype=torch.bool, device=tokens.device)
+        endpoints = torch.arange(length, device=tokens.device).expand_as(available)
+        policy, _, _, _ = self._emit_intervals(
+            0, fine, actions, available, endpoints, available, threshold=threshold, pool=False)
+        rows, masks, inverse = unique_routes(policy[1])
+        if rows is None:
+            _, intervals, _, _ = self._pack_intervals(0, fine, policy[1], endpoints, available, policy)
+            result = self._hierarchy_result(tokens, fine, policy, intervals, run_stage, ablate)
+            result["unique_routes"] = batch * routes
+            result["dedup_fallback"] = True
+            return result
+        scores, costs = self._packed_route_objective(tokens, fine, rows, masks, run_stage, ablate)
+        # Restore the original G samples AFTER cross-entropy. Autograd sums each
+        # representative's multiplicities; routing sees the unchanged LOO group.
+        scores = scores[:, 0].index_select(0, inverse).unflatten(0, (batch, routes))
+        costs = costs[:, 0].index_select(0, inverse).unflatten(0, (batch, routes))
+        result = self._result([], tokens, [policy], byte_objective=(scores, costs),
+                              routing_objective=getattr(run_stage, "routing", None))
+        result["unique_routes"] = rows.numel()
+        return result
+
+    def _packed_route_objective(self, tokens, fine, rows, masks, run_stage, ablate, *, slots=None, prepared=None, identity_rows=False):
+        """Score a packed set of routes, sharing byte projections by window."""
+        n = int(masks.sum(-1).max()) if slots is None else slots
+        if n:
+            ends = interval_offsets(masks[:, None], n)
+            pool = self.pooling[0]
+            pool_rows = None if identity_rows else rows
+            pooled = (pool(fine, ends, rows=pool_rows) if prepared is None else
+                      pool.forward_prepared(prepared, ends, rows=pool_rows))
+            pooled = self.pool_norms[0](pooled)
+            padded = self.coarse_slots(n, fine.size(2), getattr(run_stage, "coarse_bucket_size", 128))
+            sequence = F.pad(pooled[:, 0], (0, 0, 0, padded - n))
+            coarse = run_stage(1, sequence)[:, None, :n]
+        else:
+            coarse = fine.new_empty(rows.numel(), 1, 0, fine.size(-1))
+        fused = self.merge(fine if identity_rows else fine.index_select(0, rows), coarse, masks[:, None], ablate)
+        if self.post is not None:
+            fused = self._decode_post(fused[:, 0], run_stage)[:, None]
+        objective = getattr(self, "_packed_byte_objective", self._byte_objective)
+        return objective([fused], tokens if identity_rows else tokens.index_select(0, rows))
+
+    def _split_result(self, tokens, fine, routes, actions, run_stage, ablate, threshold, dedup,
+                      *, prepared=None, precomputed_logits=None):
+        """Differentiate slot zero's byte loss; retain the full group for REINFORCE.
+
+        Training logits contain only slot zero. Byte costs and reported byte_loss
+        retain the full group. Evaluation uses the ordinary full-group path.
+        """
+        from model.route_dedup import first_occurrences
+        batch, length = tokens.shape
+        available = (torch.ones(batch, 1, length, dtype=torch.bool, device=tokens.device).expand(batch, routes, length)
+                     if self.optimize_routes else
+                     torch.ones(batch, routes, length, dtype=torch.bool, device=tokens.device))
+        layout = getattr(run_stage, 'layout', None) if self.optimize_routes and precomputed_logits is not None else None
+        metadata = None
+        if layout is not None:
+            policy, first, compact, metadata = layout(precomputed_logits, available, actions, threshold, dedup)
+        else:
+            endpoints = torch.arange(length, device=tokens.device).expand_as(available)
+            policy, _, _, _ = self._emit_intervals(
+                0, fine, actions, available, endpoints, available, threshold=threshold, pool=False,
+                precomputed_logits=precomputed_logits)
+        masks = policy[1]
+        rows = torch.arange(batch, device=tokens.device)
+        pool = self.pooling[0]
+        optimized = self.optimize_routes
+        if optimized:
+            from model.route_dedup import route_layout
+            with torch.no_grad():
+                if metadata is None:
+                    first, compact, metadata = route_layout(masks, dedup)
+                if masks.is_cuda:
+                    # One reusable pinned transfer. The event precedes pooling
+                    # preparation in the stream, so preparation may run while
+                    # the host waits only for route metadata.
+                    device = masks.device
+                    cached = getattr(self, '_route_metadata_transfer', None)
+                    if cached is None or cached.device != device:
+                        cached = _RouteMetadataTransfer(
+                            device, torch.empty(3, dtype=metadata.dtype, pin_memory=True), torch.cuda.Event())
+                        self._route_metadata_transfer = cached
+                    host, event = cached.host, cached.event
+                    host.copy_(metadata, non_blocking=True)
+                    event.record(torch.cuda.current_stream(device))
+        if prepared is None:
+            preparer = getattr(run_stage, 'prepare_pool', None) if self.optimize_routes else None
+            prepared = preparer(fine) if preparer is not None else (pool.prepare(fine) if hasattr(pool, "prepare") else None)
+        # MeanPool prepares one tensor; projected pools prepare a tuple.
+        if isinstance(prepared, torch.Tensor):
+            prepared = (prepared,)
+        if optimized:
+            if masks.is_cuda:
+                event.synchronize()
+                reward_count, selected_n, reward_n = host.tolist()
+            else:
+                reward_count, selected_n, reward_n = metadata.tolist()
+            remaining = compact[:reward_count]
+            selected_replay = getattr(run_stage, 'selected', None)
+            if selected_replay is not None:
+                scores, selected_costs = selected_replay(tokens, fine, rows, masks[:, 0], ablate, prepared,
+                                                       emission_count=selected_n, identity_rows=True)
+            else:
+                scores, selected_costs = self._packed_route_objective(
+                    tokens, fine, rows, masks[:, 0], run_stage, ablate, prepared=prepared,
+                    slots=selected_n, identity_rows=True)
+        else:
+            scores, selected_costs = self._packed_route_objective(
+                tokens, fine, rows, masks[:, 0], run_stage, ablate, prepared=prepared)
+        # Slot zero is an original iid sample, preserving multiplicity-weighted
+        # sampling even when its mask has duplicates elsewhere in the group.
+        with torch.no_grad():
+            if not optimized:
+                indices = torch.arange(routes, device=tokens.device).expand(batch, -1)
+                first = first_occurrences(masks) if dedup else indices
+                remaining = ((first == indices) & (indices > 0)).flatten().nonzero().flatten()
+                table = selected_costs.new_empty(batch * routes, length)
+                table[rows * routes] = selected_costs[:, 0].detach()
+            reward_costs = None
+            if remaining.numel():
+                reward_rows = remaining // routes
+                reward_masks = masks.flatten(0, 1).index_select(0, remaining)
+                reward_prepared = None if prepared is None else tuple(x.detach() for x in prepared)
+                reward_replay = getattr(run_stage, "reward", None)
+                if reward_replay is None:
+                    _, reward_costs = self._packed_route_objective(
+                        tokens, fine.detach(), reward_rows, reward_masks, run_stage, ablate, prepared=reward_prepared,
+                        slots=reward_n if optimized else None)
+                else:
+                    options = dict(emission_count=reward_n) if optimized else {}
+                    reward_costs = reward_replay(tokens, fine.detach(), reward_rows, reward_masks, ablate, reward_prepared,
+                                                 max_rows=batch * (routes - 1), **options)
+                if not optimized:
+                    table[remaining] = reward_costs[:, 0]
+            if optimized:
+                from model.route_dedup import restore_route_costs
+                costs = restore_route_costs(selected_costs, reward_costs, first, compact)
+            else:
+                inverse = (first + rows[:, None] * routes).flatten()
+                costs = table.index_select(0, inverse).unflatten(0, (batch, routes))
+        result_builder = getattr(run_stage, 'result', None) if optimized else None
+        if result_builder is not None:
+            result = result_builder(scores, selected_costs, costs, [policy], remaining.numel() == 0)
+        else:
+            ntp_loss = selected_costs.mean()
+            result = self._result([], tokens, [policy], byte_objective=(scores, costs),
+                                  byte_loss=ntp_loss, routing_objective=getattr(run_stage, "routing", None),
+                                  skip_routing=optimized and remaining.numel() == 0)
+            result["ntp_loss"] = ntp_loss
+        result["unique_routes"] = batch + remaining.numel()
+        return result

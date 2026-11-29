@@ -11,19 +11,25 @@ class MeanPool(nn.Module):
         # Pooling factories receive the state width for parameterized alternatives.
         super().__init__()
 
-    def forward(self, hidden, ends):
+    def forward(self, hidden, ends, *, rows=None):
         """Map [B, 1 or G, T, D] states and [B, G, N+1] offsets to [B, G, N, D].
 
         Offsets start at zero. Repeated final offsets denote empty padding.
         Byte states may be shared across all G routes.
         """
-        # Scan contiguous time rows, then restore the native layout for interval gathering.
+        return self.forward_prepared((self.prepare(hidden),), ends, rows=rows)
+
+    def prepare(self, hidden):
+        """Build the shared byte prefix once before selecting route rows."""
         prefix = hidden.float().transpose(2, 3).contiguous().cumsum(-1).transpose(2, 3)
-        prefix = F.pad(prefix, (0, 0, 1, 0))
-        # Separate route gradients before reducing a shared prefix's route axis.
-        # General advanced indexing accumulates all routes into the same buffer.
+        return F.pad(prefix, (0, 0, 1, 0))
+
+    def forward_prepared(self, prepared, ends, *, rows=None):
+        prefix, = prepared
+        if rows is not None:
+            prefix = prefix.index_select(0, rows)
         prefix = prefix.expand(ends.size(0), ends.size(1), -1, -1)
-        index = ends[..., None].expand(-1, -1, -1, hidden.size(-1))
+        index = ends[..., None].expand(-1, -1, -1, prefix.size(-1))
         sums = prefix.gather(2, index).diff(dim=2)
         return sums / ends.diff(dim=2).clamp_min(1).unsqueeze(-1)
 
@@ -36,14 +42,17 @@ class ChannelWiseAttentionPool(nn.Module):
         self.attention = nn.Linear(dim, dim, bias=False)
         self.value = nn.Linear(dim, dim, bias=False)
 
-    def forward(self, hidden, ends=None):
+    def forward(self, hidden, ends=None, *, rows=None):
         if ends is None:
             # Dense groups, e.g. the aligned scale features at each byte.
             logits = self.attention(hidden)
             weights = logits.softmax(dim=-2, dtype=torch.float32 if logits.dtype in
                                     (torch.float16, torch.bfloat16) else logits.dtype)
             return (weights * self.value(hidden)).sum(dim=-2)
-        return interval_attention(self.attention(hidden), self.value(hidden), ends)
+        logits, values = self.attention(hidden), self.value(hidden)
+        if rows is not None:
+            logits, values = logits.index_select(0, rows), values.index_select(0, rows)
+        return interval_attention(logits, values, ends)
 
 
 def interval_attention(logits, values, ends):
@@ -87,8 +96,8 @@ class ResidualAttentionPool(ChannelWiseAttentionPool):
         super().__init__(dim)
         self.skip = MeanPool(dim)
 
-    def forward(self, hidden, ends):
-        return self.skip(hidden, ends) + super().forward(hidden, ends)
+    def forward(self, hidden, ends, *, rows=None):
+        return self.skip(hidden, ends, rows=rows) + super().forward(hidden, ends, rows=rows)
 
 
 class ProjectedResidualAttentionPool(nn.Module):
@@ -102,12 +111,44 @@ class ProjectedResidualAttentionPool(nn.Module):
         self.mean = MeanPool(width)
         self.eta = nn.Parameter(torch.ones(()))
 
-    def forward(self, hidden, ends):
+    def prepare(self, hidden):
         values = self.value(hidden)
-        attended = interval_attention(self.attention(values), values, ends)
-        return self.mean(values, ends) + self.eta * attended
+        return values, self.attention(values), self.mean.prepare(values)
+
+    def forward(self, hidden, ends, *, rows=None):
+        values = self.value(hidden)
+        # Preserve the original execution order for ordinary full-group callers.
+        return self.forward_prepared((values, self.attention(values), None), ends, rows=rows)
+
+    def forward_prepared(self, prepared, ends, *, rows=None):
+        values, logits, prefix = prepared
+        selected_values = values if rows is None else values.index_select(0, rows)
+        selected_logits = logits if rows is None else logits.index_select(0, rows)
+        attended = interval_attention(selected_logits, selected_values, ends)
+        mean = (self.mean(values, ends, rows=rows) if prefix is None else
+                self.mean.forward_prepared((prefix,), ends, rows=rows))
+        return mean + self.eta * attended
 
 
-POOLING_METHODS = {"mean": MeanPool, "channel-attention": ChannelWiseAttentionPool,
+class ProjectedAttentionOnlyPool(ProjectedResidualAttentionPool):
+    """Same projected channel attention, without a mean branch or mixing scalar."""
+
+    def __init__(self, dim, out_dim=None):
+        super().__init__(dim, out_dim)
+        del self.mean
+        del self.eta
+
+    def prepare(self, hidden):
+        values = self.value(hidden)
+        return values, self.attention(values)
+
+    def forward_prepared(self, prepared, ends, *, rows=None):
+        values, logits = prepared[:2]
+        if rows is not None:
+            values, logits = values.index_select(0, rows), logits.index_select(0, rows)
+        return interval_attention(logits, values, ends)
+
+
+POOLING_METHODS = {"projected-attention-only": ProjectedAttentionOnlyPool,"mean": MeanPool, "channel-attention": ChannelWiseAttentionPool,
                    "residual-attention": ResidualAttentionPool,
                    "projected-residual-attention": ProjectedResidualAttentionPool}

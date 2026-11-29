@@ -68,8 +68,13 @@ def main():
     torch.manual_seed(args.seed)
 
     data = open_bytes(config.data, config.eval_split)
-    offsets = book_windows(config.data, config.eval_split, len(data), config.length)
-    full = [s for s, length in offsets.items() if length == config.length]
+    if getattr(config, "within_book", False):
+        offsets = book_windows(config.data, config.eval_split, len(data), config.length)
+        full = [s for s, length in offsets.items() if length == config.length]
+    else:
+        full = range(0, len(data) - config.length + 1, config.length)
+    if args.windows < 1 or args.batch < 1 or not len(full):
+        raise ValueError("positive windows/batch and at least one full validation window are required")
     rng = np.random.default_rng(args.seed)
     chosen = rng.choice(full, size=min(args.windows, len(full)), replace=False)
 
@@ -85,6 +90,7 @@ def main():
     total_positions = 0
     patches = []
     emission_count = 0
+    classified_emissions = 0
     passages = []
     with torch.no_grad():
         for start in range(0, len(chosen), args.batch):
@@ -99,6 +105,7 @@ def main():
             previous = raw[:, :-1].astype(np.int16)
             following = raw[:, 1:].astype(np.int16)
             marked = actions[..., :-1]
+            classified_emissions += int(marked.sum())
             letters = lambda x: ((x >= 48) & (x <= 57)) | ((x >= 65) & (x <= 90)) | ((x >= 97) & (x <= 122))
             spaces = lambda x: np.isin(x, np.frombuffer(b" \t\n\r\v\f", dtype=np.uint8))
             pw, fw = letters(previous), letters(following)
@@ -117,11 +124,13 @@ def main():
                 patches.append(interval)
                 emission_count += interval.size
 
-    total = sum(emitted.values())
+    total = classified_emissions
     summary = dict(
         run=str(run), windows=len(chosen), routes=len(chosen) * config.group_size,
         emissions=emission_count,
-        rate=emission_count / total_positions,
+        classified_emissions=classified_emissions,
+        eligible_positions=total_positions,
+        rate=classified_emissions / total_positions if total_positions else 0.,
         categories={key: dict(observed=emitted[key], chance_positions=chance[key],
                               observed_rate=emitted[key] / total if total else 0.,
                               chance_rate=chance[key] / positions if positions else 0.,
@@ -130,9 +139,10 @@ def main():
                     for key in emitted},
         passage=passages[0] if passages else None,
     )
-    lengths = np.concatenate(patches)
-    summary["patch_bytes"] = dict(mean=float(lengths.mean()), median=float(np.median(lengths)),
-                                  p90=float(np.quantile(lengths, .9)), one_byte=float(np.mean(lengths == 1)))
+    lengths = np.concatenate(patches) if patches else np.empty(0)
+    summary["patch_bytes"] = (dict(mean=float(lengths.mean()), median=float(np.median(lengths)),
+                                   p90=float(np.quantile(lengths, .9)), one_byte=float(np.mean(lengths == 1)))
+                              if lengths.size else dict(mean=None, median=None, p90=None, one_byte=None))
     print(json.dumps(summary, indent=2))
     print("\nmarked passage:\n" + (summary["passage"] or ""))
     out = run / "emission-placement.json"

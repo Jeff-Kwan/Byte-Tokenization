@@ -1,6 +1,8 @@
+from argparse import Namespace
+
 import torch
 
-from experiments.experiment import cosine_lr, make_optimizer, set_learning_rate
+from experiments.experiment import cosine_lr, learning_rate_metrics, make_optimizer, set_learning_rate
 
 
 def test_gate_learning_rate_default_override_and_cosine():
@@ -19,6 +21,8 @@ def test_gate_learning_rate_default_override_and_cosine():
             set_learning_rate(optimizer, lr)
             assert main['lr'] == lr
             assert gate['lr'] == lr * ratio
+            logged = learning_rate_metrics(Namespace(gate_lr_multiplier=ratio), lr)
+            assert logged == dict(lr=main['lr'], gate_lr=gate['lr'])
         for p in model.parameters():
             p.data.fill_(1.)
             p.grad = torch.ones_like(p)
@@ -46,6 +50,8 @@ def test_tokenizer_learning_rate_group_covers_fine_encoder():
         set_learning_rate(optimizer, lr)
         assert main['lr'] == lr
         assert tokenizer['lr'] == lr * .25
+        logged = learning_rate_metrics(Namespace(gate_lr_multiplier=1., tokenizer_lr_multiplier=.25), lr)
+        assert logged == dict(lr=main['lr'], gate_lr=tokenizer['lr'], tokenizer_lr=tokenizer['lr'])
     for bad_multiplier, bad_gate in ((0., 1.), (-.1, 1.), (.25, .1)):
         with pytest.raises(ValueError):
             make_optimizer(model, 1e-3, bad_gate, bad_multiplier)

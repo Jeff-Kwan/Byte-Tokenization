@@ -1,47 +1,72 @@
-# SWA hierarchy execution optimizations
+# SWA execution optimizations
 
-## Compiled local attention
+## Current execution options
 
-`model/local_attention.py` compiles FlexAttention and the RoPE rotation with `dynamic=True`; one graph serves every sequence length. Coarse lengths drift with the sampled emission policy, so static graphs (one per shape) eventually exhaust dynamo's recompile limit, which `fullgraph=True` turns into an aborting error. Dynamic compilation also donates the backward's saved buffers, so callers must not use `retain_graph=True`; training calls `backward()` once per update.
+All options preserve the requested batch, trajectory count, model architecture and AdamW algorithm. Existing training presets remain unchanged unless their documented experiment explicitly enables an option.
 
-Measured on the mixer alone (ALiBi, window 128, width 64, two heads, batch 8, forward and backward, lengths 1,024–8,192 in one pass): the first pass cost 36.4 s of one-time compilation, then every length ran in **3.9–4.9 ms** at **0.30 GiB** peak. The eager FlexAttention reference path is not a realistic no-compile alternative: 72–213 ms per call and 29.8 GiB at 8,192. Sixteen hierarchy lengths plus six separately constructed mixers compiled three attention graphs in total. Records: `runs/profile-swa-varying-shapes/`. Tests raise dynamo's compile budget for their many in-process models ([conftest](../tests/conftest.py)); a training process keeps the default.
+- `--pinned-input`: two reusable pinned uint8 host buffers and device conversion buffers, with events protecting host reads and device consumers. Window contents and order match ordinary loading.
+- `--log-every 100 --log-details-every 0`: sparse training scalar summaries packed into one transfer. Optional interval histograms run on GPU and count all original trajectories, including duplicates. Sparse logs describe the logged batch, not interval averages. Validation retains full diagnostics and checkpoint scheduling is unchanged.
+- `--deduplicate-routes`: sample all G masks, compare complete masks exactly within each window, run each representative once, then restore original G costs and multiplicities. The full-group NTP path falls back to ordinary execution when all routes are unique. Floating-point accumulation can differ. Generic default is off; WikiText presets enable it, while standard PG19 presets retain their prior policy. The requested PG19 fast diagnostic run explicitly enabled it.
+- `--single-route-ntp`: backpropagate byte NTP through original slot zero, score remaining unique routes without gradients, and use the original G samples for RL. This deliberately changes the stochastic byte-gradient estimator from full-group NTP; it is not an execution-equivalence claim against full-group training. Execution comparisons below use this same estimator in both hierarchy arms.
+- `--optimize-routes`: consolidate exact representatives and three execution capacities into one small pinned transfer/host wait, overlap pooling preparation, remove selected identity gathers, and restore G8 costs with a fused Triton copy. Reward row count does not specialize that kernel. Shared Bernoulli-variance work is computed once per window, then expanded before the original G8 reductions; action-dependent counts remain per route.
 
-## Full-stage replay
+## Compilation and replay safety
 
-`AttentionBackboneGraphs` replays whole captured fine and coarse stages, including each captured shape's block masks and graph pool. The cache is **bounded and non-evicting**: a shape admitted at its second occurrence keeps its graph for the run, and once the cache is full any further shape runs on the ordinary compiled path. Coarse replay holds two shapes by default; `--coarse-graph-cache 0` keeps only fine-stage replay and `--no-cuda-graph-backbone` disables both. `clear()` synchronizes before releasing pools.
+Local FlexAttention and RoPE compile with `dynamic=True`, avoiding the earlier per-length specialization exhaustion. This compiler strategy is distinct from CUDA graph replay. Compiled backward donates saved buffers: use one backward per forward rather than `retain_graph=True`.
 
-Eviction was the likely source of a real failure and was removed. `make_graphed_callables` retains reference cycles on this torch build, so a graph deleted from the cache stays alive until a cyclic collection; destroying it then frees a private graph pool that queued kernels may still reference. PG19 hierarchy runs died with `CUDA error: an illegal memory access` after 500–32,000 updates with a two-shape evicting cache, while a GC-disabled run survived longer but leaked 22.7 GiB of pools until OOM; the causal chain is supported by those experiments but was not proven kernel-by-kernel. The bounded non-evicting cache removes graph destruction during training and is bounded in *count*, not bytes: admitted shapes keep their pools even after the policy drifts away from them, so coarse replay can effectively stop after the first few hundred steps. `--coarse-graph-cache 0` (fixed-shape fine replay only) avoids coarse pools altogether; the tradeoff is that uncached shapes run the ordinary compiled path.
+Training forward/backward CUDA graph caches are **bounded and non-evicting**. Each admitted shape retains its callable, private pool and referenced attention masks until an explicit synchronized clear. Unadmitted shapes use ordinary compiled execution. Thus changing coarse shapes does not destroy or recycle live training graphs. The prior illegal-memory-access history concerned evicting training graphs and delayed cyclic destruction; it is not evidence that fixed-shape replay or retained graphs require a 32k-step qualification run. Normal garbage collection remains enabled.
 
-| Workload | Replay off | Replay on | Reserved, off → on |
-|---|---:|---:|---:|
-| WikiText 2,048; baseline `[2]`, B32 | 15.5 ms | **7.2 ms** | 0.55 → 0.69 GiB |
-| WikiText 2,048; hierarchy `[1,1]`, B32, G8 | 56.5 ms | **29.8 ms** | 2.88 → 3.55 GiB |
-| PG19 32,768; baseline `[2]` (profiled), B8 | 21.6 ms | **10.1 ms** | 1.85 → 2.31 GiB |
-| PG19 32,768; hierarchy `[1,1]`, B8, microbatch 4, G8 | 135.1 ms | **48.6 ms** | 4.51 → 5.22 GiB |
+The optimized regions are:
 
-Profiles come from [profile_attention_replay.py](../experiments/profile_attention_replay.py) and live under `runs/profile-swa-replay/`. They were taken with fixed masks and the earlier evicting cache, so absolute timings may move slightly; the replay speedup holds for cached shapes.
+- `--cuda-graph-forward`: complete deterministic single-scale loss forward/backward.
+- `--cuda-graph-selected`, with backbone replay, optimized routes and single-route NTP: shared encoder/gate, separate pooling preparation, selected downstream predictor, policy layout, and joint-result calculation. Regions replace their inner stage replay rather than nesting graphed autograd calls.
+- Policy layout draws the original full-group random tensor **outside** capture; capture warmup consumes no training randomness. Probabilities, masking and exact route layout run inside replay. Dynamic bucket selection and the one metadata wait remain outside.
+- Selected downstream shapes are bucketed by `--coarse-bucket-size`. Causal right padding and dummy reward rows never enter retained predictions or G8 normalization.
 
-## Inference throughput
+Pooling preparation stays a separate autograd node. Zero-emission selected graphs omit unused prepared inputs, preserving `grad=None` for unused pooling/coarse parameters. Identical-route RL keeps connected zero gate gradients so AdamW momentum and decay behave correctly.
 
-`experiments/profile_attention_inference.py` measures forward-only prefill and autoregressive generation for a baseline and a hierarchy checkpoint, using the deterministic 0.5 gate threshold for the hierarchy. Measured on PG19 (31 GiB RTX 5090, bf16, compiled readout):
+Forward-only reward replay has a separate, budgeted cache. It may evict after synchronizing outstanding work; returned rewards have already been restored into independently owned group costs. Shared input buffers are reference-counted. `--reward-graph-cache`, `--reward-graph-cache-gib`, and `--reward-graph-admission-hits` control count, private-pool bytes and recent-frequency admission. Omitted admission retains the earlier policy. The reward budget is not a bound on total retained model/graph memory or transient capture peaks.
 
-| Measurement | Baseline `[4]` | Hierarchy `[2,2]` |
-|---|---:|---:|
-| Prefill, batch 8 × 32,768 bytes | 6.1 ms (**43.1 MB/s**) | 9.6 ms (**27.3 MB/s**) |
-| Decode, ~1 KB prefix, 128-byte buckets | 6.2 ms/byte (**~161 B/s**) | 9.9 ms/byte (**~101 B/s**) |
+Only joint `result['loss']` is differentiable through the compact optimized training backend. Component losses, logits, reward costs and probabilities are detached diagnostic side buffers. Loss-only/cost-only captured outputs avoid allocating and copying unused gradients, including 128 MiB of byte logits per PG19 step. Ordinary model, evaluation and probe APIs retain their normal outputs. Complete backward before the next forward reuses buffers; clone diagnostics retained across steps.
 
-Generation recomputes the whole prefix for every byte (no KV cache), so throughput falls with prefix length; the prefill figure is the realistic batch path. Decoding without bucketing triggers multi-second recompilations whenever a new length or stride reaches the compiled readout/FlexAttention paths — observed for both models (baseline 7.5 s at one bucket transition; hierarchy 2.3–2.6 s in a short unbucketed loop). Bucketing to 128-byte lengths amortizes those, but production decoding needs per-bucket mask caching and an incremental decode cache; the figures above are therefore recompute-prefix lower bounds on steady-state decode speed, and the apparent >1000× gap from naive decoding is compile churn rather than model compute. Records: `runs/profile-inference/`.
+No long soak was run. Existing non-evicting lifetime safeguards, fallback/return-to-cache tests and exact-configuration preflights are the current basis for adoption. Revisit lifetime stress when changing eviction, ownership or overlapping-forward behavior, rather than treating every replay addition as a new 32k-step gate.
 
-## Microbatching
+## Measured PG19 results
 
-`--microbatch-size` splits windows into forward/backward chunks that keep all trajectories together and take one optimizer step per batch. Each chunk's loss is weighted by its fraction of the batch, and accumulated gradients are cloned before the next chunk because replay buffers can overwrite returned gradient views. Partial batches and validation use eager stages. [backward_microbatch](../experiments/microbatch.py) · [test](../tests/test_microbatch.py)
+RTX 5090, width64/head2/window128, bf16, B8/L32768; hierarchy G8 with single-route NTP and exact deduplication in both arms. Real training windows, forward/backward/AdamW, actual sampling, logging and rolling checkpoints every250 steps are included. Performance uses frozen checkpoints and LR0 while optimizer moments/counters update. Two500-step windows follow warmup: baseline320 steps, final hierarchy1200. Profiling is separate. NVML is sampled every50ms over each measured window; GPU activity is not SM/tensor-core occupancy. CUDA-event intervals include idle gaps.
 
-## PG19 batch and emission profiling
+| Model | Control mean ms | Optimized mean ms | Speedup | Optimized GPU activity, two windows | Optimized peak allocated / reserved GiB |
+|---|---:|---:|---:|---:|---:|
+| SWA `[4]` | 15.94 | 15.24 | 1.05× | 99.73% / 98.96% | 0.14 / 3.04 |
+| Hierarchy `[2,2]` | 50.92 | 18.55 | 2.74× | 95.57% / 95.21% | 5.96 / 22.76 |
 
-Measured with `profile-attention-pg19.sh` at 32,768 bytes, batch 8, eight routes, replay on, doubled depths, random tokens and fixed masks: baseline `[4]` full batch 16.7 ms (0.92 GiB allocated / 3.31 reserved); hierarchy `[2,2]` full batch with sampled masks 55.8 ms (6.45 / 11.75); hierarchy at 100 % emission 117.2 ms (9.65 / 22.65, 7.9 GiB free) and microbatch 4 at 100 % emission 118.6 ms (5.23 / 11.42). Full batch fits both sampled and worst-case emission, and microbatching is not faster at this size. A sampled microbatch-4 measurement of 130.8 ms exceeded its own full-emission counterpart and is treated as an outlier. Masks are fixed per measurement; training resamples boundaries, so coarse graph shapes vary and can pay capture costs beyond these numbers. Records: `runs/profile-attention-pg19/`.
+Controls use ordinary window loading and legacy logs every10 steps. With pinned input and scalar logs every100, stage-replay baseline measures15.40ms; most baseline benefit comes from input/logging. Hierarchy with those same input/logging controls measures49.77ms, so broader replay/routing account for most hierarchy savings. Hierarchy control reserves at most10.37GiB; broader cache coverage costs memory. The optimized hierarchy uses selected-cache capacity4, coarse buckets4096, reward-cache capacity16, reward-pool budget16GiB and admission after2 recent occurrences.
 
-## Learning-rate groups
+Baseline timing predates the final compact diagnostic-output cleanup; final baseline code was subsequently gradient/optimizer verified. Startup can exceed timed retained memory: baseline nonzero-LR preflight peaked5.70GiB reserved. Final hierarchy nonzero-LR preflight, with warmed replay at emission probabilities .25, .999 and1.0, passed without OOM and peaked17.89GiB reserved. Its retained cache mix differs from the settled-policy benchmark; this does not assert that every possible cache combination was simultaneously warmed.
 
-`--gate-lr-multiplier` (default 0.1) trains emission-gate parameters at a fraction of the model rate. `--tokenizer-lr-multiplier M` instead slows the whole tokenizer group (fine embedding, fine stage, gate, pooling with its normalization, and fusion) to `M` times the coarse stage and readout rate; it includes the gate, so the gate multiplier must be 1. Both apply under constant and cosine schedules and are recorded in `config.json` and the training log.
+The final hierarchy profile has about39.85 ordinary kernel launches and9.7 graph launches per step, versus160.65 ordinary launches in the earlier partial implementation. Remaining gaps include rare uncached-shape fallback, graph input/gradient copies, dynamic sizing and unchanged eager AdamW (16 ordinary launches/step). Two of20 profiled steps accounted for roughly half the ordinary forward launches; profiler durations are not production timings.
 
-WikiText attention presets default to constant LR 1e-3; the PG19 queue trains two epochs with cosine decay from 1e-3. Presets default to sign-aware efficiency modulation at temperature 8. The one-epoch WikiText comparisons below were run at temperature 4 (undertrained; indicative only): gate 0.1× PPL 4.91, emission 52 %; tokenizer 0.25× PPL 6.08, emission 41 % (still descending at epoch end); uniform 1e-3 PPL 5.78, emission 32 % (converged). Records: `runs/wikitext-swa-*`.
+Artifacts/configurations/source hashes: `runs/profile-optimized-pg19/`, especially `baseline-optimized.json`, `hierarchy-final-compact.json`, warmed controls, and `source-compact-final/`. Extra route-count sweeps were stopped; no long soak or subsequent full training run was launched.
+
+## Gradient and optimizer verification
+
+Functional tests cover original G8 multiplicities, unequal duplicates, all unique/identical, all-off/all-emit, unfinished suffixes, optional post-fusion blocks, buffer reuse, RNG consumption, fallback/return-to-cache, and detached diagnostics. Float32 comparisons check losses, gradients and successive AdamW parameters/moments. CUDA bf16 tests exercise complete replay and optimizer steps, including prior nonzero momentum and renewed diversity.
+
+Full-size verification uses separate processes and identical pre-update states, five mask cases ×four updates, actual LR1e-3 and controlled nonzero AdamW momentum. Existing tolerances were not relaxed.
+
+| Model / backend | Result | Maximum gradient relative L2 | Maximum parameter absolute difference | Maximum moment relative L2, first / second |
+|---|---|---:|---:|---:|
+| SWA `[4]`, ordinary backend policy | Pass | 1.69e-7 | 1.19e-7 | 7.70e-8 / 2.71e-8 |
+| Hierarchy `[2,2]`, strict deterministic verification | Pass | 2.21e-4 | 2.71e-6 | 9.71e-6 / 8.35e-7 |
+
+Gradient absence, optimizer counters and parameter groups match. The independent deterministic hierarchy reference repeat is bitwise exact. Strict verification sets `CUBLAS_WORKSPACE_CONFIG=:4096:8` and `torch.use_deterministic_algorithms(True, warn_only=False)`; performance measurements use the ordinary backend policy.
+
+Ordinary bf16 hierarchy verification exceeded some inherited elementwise gradient tolerances even for an independent repeat of the reference. Maximum global gradient differences were0.273% for reference repetition and0.268% for optimized execution; costs and scalar losses were bitwise identical. Those failed reports remain recorded as numerical controls, not relabeled passes. Deterministic verification separates that variability from implementation differences; neither matched-state test establishes bitwise long-run training trajectories.
+
+Routing centering now subtracts original route zero before the group mean, making identical rewards exactly zero. The previous formula could create artificial residual advantages that AdamW amplified. Both current control and optimized paths use the corrected reference. Earlier trained weights and measured PPL remain historical results; the bug's training-trajectory effect is unknown. See `METHOD.md`.
+
+## Other retained controls
+
+`--microbatch-size` is opt-in: chunks retain full trajectory groups and take one batch-level optimizer step; clone accumulated gradients before replay buffer reuse. No microbatching was used in the results above.
+
+`--gate-lr-multiplier` defaults to0.1; `--tokenizer-lr-multiplier` instead scales the fine encoder/gate/pooling/fusion group and requires gate multiplier1. PG19 diagnostic comparisons here use uniform learning rates. Learning-rate groups are saved in configuration and logs. Standard presets, diagnostic checkpoint retention and model architecture are independent of execution options.

@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 integration="${SCALE_INTEGRATION:-film}"
 normalization="${EFFICIENCY_NORMALIZATION:-sign-mass}"
 lr="${LR:-1e-3}"
-output="${1:-runs/wikitext-attention-64-w128-$normalization-t4-$integration-constant}"
+output="${1:-runs/wikitext-attention-64-w128-$normalization-t8-$integration-constant}"
 layout_selection="${MODEL_LAYOUT:-both}"
 case "$layout_selection" in
   baseline) layouts=(baseline) ;;
@@ -23,10 +23,11 @@ for layout in "${layouts[@]}"; do
     --pooling projected-residual-attention --emission-gate mlp --init-emit-prob 0.5 \
     --routing-decay 0.95 --gate-lr-multiplier 0.1 \
     --count-standardized-advantage --efficiency-normalization "$normalization" --efficiency-temperature 8 \
-    --lambda-count-advantage 0 --lambda-emit 0 --lambda-coarse 0 \
+    --lambda-count-advantage 0 --lambda-emit 0 \
     --length 2048 --batch-size 32 --group-size 8 --epochs 1 --lr "$lr" \
     --seed 1234 --compile --cuda-graph-backbone --coarse-graph-cache 2 \
     --full-validation --checkpoint-every 250 --output "$run")
+  if [[ "$layout" == hierarchy ]]; then command+=(--deduplicate-routes); fi
   if [[ "${DRY_RUN:-0}" == 1 ]]; then
     printf '%q ' "${command[@]}"
     printf '\n'

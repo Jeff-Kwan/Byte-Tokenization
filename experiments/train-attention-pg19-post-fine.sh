@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Match the completed PG19 T8 uniform-LR run, with [1,2] + one post-FiLM byte block.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+output="${1:-runs/pg19-t8/hier-1-2-post1-uniform-t8}"
+command=(.venv/bin/python -u -m experiments.experiment train \
+  --architecture attention --scale-integration film --layers-per-scale 1 2 \
+  --post-fine-layers 1 --gate-lr-multiplier 1 \
+  --width 64 --head-dim 32 --attention-window 128 --mlp-ratio 4 \
+  --pooling projected-residual-attention --emission-gate mlp --init-emit-prob 0.25 \
+  --routing-decay 0.999 \
+  --count-standardized-advantage --efficiency-normalization sign-mass --efficiency-temperature 8 \
+  --lambda-count-advantage 0 --lambda-emit 0 \
+  --data data/pg19/bytes --within-book --drop-book-tails \
+  --length 32768 --batch-size 8 --group-size 8 \
+  --epochs 2 --cosine --lr 1e-3 \
+  --seed 1234 --compile --cuda-graph-backbone --coarse-graph-cache 2 \
+  --full-validation --checkpoint-every 250 --output "$output")
+if [[ "${DRY_RUN:-0}" == 1 ]]; then
+  printf '%q ' "${command[@]}"
+  printf '\n'
+else
+  mkdir -p "$output"
+  "${command[@]}" > "$output/console.log" 2>&1
+fi
