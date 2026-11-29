@@ -1,9 +1,10 @@
 """Gate confidence and counterfactual emission policies on a trained hierarchy.
 
-Evaluates the same validation windows under three policies: the learned sampled
+Evaluates the same validation windows under six policies: the learned sampled
 gate, rate-matched random boundaries (Bernoulli at each window's mean gate
-probability), and a deterministic 0.5 threshold. Also reports the gate
-probability distribution.
+probability), a deterministic 0.5 threshold, all-emit, no-emit, and the
+threshold policy with the coarse context ablated. The gate probability
+distribution is reported with each result.
 """
 import argparse
 import json
@@ -15,7 +16,11 @@ import torch
 from experiments.experiment import autocast, book_windows, models, open_bytes, windows
 
 
-def evaluate(model, config, data, starts, lengths, mode, seed):
+POLICIES = ("learned", "random", "threshold", "all_on", "all_off", "ablate")
+
+
+def evaluate(model, data, starts, lengths, mode, seed):
+    """Byte loss under one emission policy, accumulated over validation windows."""
     device = next(model.parameters()).device
     rng = torch.Generator(device=device).manual_seed(seed)
     total_nll = 0.0
@@ -35,19 +40,15 @@ def evaluate(model, config, data, starts, lengths, mode, seed):
                 positions += tokens.size(0) * 8 * length
             else:
                 if mode == "random":
-                    rate = probability.mean()
-                    masks = torch.rand_like(probability) < rate
-                elif mode == "threshold":
+                    masks = torch.rand_like(probability) < probability.mean()
+                elif mode in ("threshold", "ablate"):
                     masks = probability >= .5
                 elif mode == "all_on":
                     masks = torch.ones_like(probability, dtype=torch.bool)
                 else:
                     masks = torch.zeros_like(probability, dtype=torch.bool)
                 actions = masks.expand(-1, 2, -1).contiguous()
-                kwargs = {"ablate_coarse": True} if mode == "ablate" else {}
-                if mode == "ablate":
-                    actions = (probability >= .5).expand(-1, 2, -1).contiguous()
-                result = model(tokens, 2, actions=(actions,), **kwargs)
+                result = model(tokens, 2, actions=(actions,), ablate_coarse=mode == "ablate")
                 emitted += int(actions[:, 0].sum().item())
                 positions += tokens.size(0) * length
             total_nll += result["byte_loss"].item() * tokens.numel()
@@ -81,8 +82,8 @@ def main():
     model.eval()
 
     report = {}
-    for mode in ("learned", "random", "threshold", "all_on", "all_off", "ablate"):
-        result = evaluate(model, config, data, starts, lengths, mode, args.seed)
+    for mode in POLICIES:
+        result = evaluate(model, data, starts, lengths, mode, args.seed)
         probs = result.pop("probabilities")
         result["gate"] = dict(
             mean=float(probs.mean()), std=float(probs.std()),

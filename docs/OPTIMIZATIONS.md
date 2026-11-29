@@ -21,6 +21,17 @@ Eviction was the likely source of a real failure and was removed. `make_graphed_
 
 Profiles come from [profile_attention_replay.py](../experiments/profile_attention_replay.py) and live under `runs/profile-swa-replay/`. They were taken with fixed masks and the earlier evicting cache, so absolute timings may move slightly; the replay speedup holds for cached shapes.
 
+## Inference throughput
+
+`experiments/profile_attention_inference.py` measures forward-only prefill and autoregressive generation for a baseline and a hierarchy checkpoint, using the deterministic 0.5 gate threshold for the hierarchy. Measured on PG19 (31 GiB RTX 5090, bf16, compiled readout):
+
+| Measurement | Baseline `[4]` | Hierarchy `[2,2]` |
+|---|---:|---:|
+| Prefill, batch 8 × 32,768 bytes | 6.1 ms (**43.1 MB/s**) | 9.6 ms (**27.3 MB/s**) |
+| Decode, ~1 KB prefix, 128-byte buckets | 6.2 ms/byte (**~161 B/s**) | 9.9 ms/byte (**~101 B/s**) |
+
+Generation recomputes the whole prefix for every byte (no KV cache), so throughput falls with prefix length; the prefill figure is the realistic batch path. Decoding without bucketing triggers multi-second recompilations whenever a new length or stride reaches the compiled readout/FlexAttention paths — observed for both models (baseline 7.5 s at one bucket transition; hierarchy 2.3–2.6 s in a short unbucketed loop). Bucketing to 128-byte lengths amortizes those, but production decoding needs per-bucket mask caching and an incremental decode cache; the figures above are therefore recompute-prefix lower bounds on steady-state decode speed, and the apparent >1000× gap from naive decoding is compile churn rather than model compute. Records: `runs/profile-inference/`.
+
 ## Microbatching
 
 `--microbatch-size` splits windows into forward/backward chunks that keep all trajectories together and take one optimizer step per batch. Each chunk's loss is weighted by its fraction of the batch, and accumulated gradients are cloned before the next chunk because replay buffers can overwrite returned gradient views. Partial batches and validation use eager stages. [backward_microbatch](../experiments/microbatch.py) · [test](../tests/test_microbatch.py)

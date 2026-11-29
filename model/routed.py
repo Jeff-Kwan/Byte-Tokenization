@@ -230,6 +230,8 @@ class RoutedByteModel(nn.Module):
         byte = costs.mean()
         total = self.lambda_byte * byte
         route = byte.new_zeros(())
+        # A single route (deterministic inference) has no peer baseline, so the
+        # routing surrogate is skipped rather than computed over one sample.
         if policies and costs.size(1) > 1:
             prediction_advantage = (None if self.token_count_normalizer is not None else
                                     _prediction_advantage(costs, self.routing_decay))

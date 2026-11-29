@@ -7,7 +7,6 @@ rate-matched chance control. Also prints a marked passage with `|` boundaries.
 """
 import argparse
 import json
-import math
 from pathlib import Path
 
 import numpy as np
@@ -84,7 +83,8 @@ def main():
     chance = {key: 0 for key in emitted}
     positions = 0
     total_positions = 0
-    lengths = []
+    patches = []
+    emission_count = 0
     passages = []
     with torch.no_grad():
         for start in range(0, len(chosen), args.batch):
@@ -112,13 +112,16 @@ def main():
             positions += batches * (config.length - 1)
             total_positions += batches * routes * (config.length - 1)
             ends = [np.flatnonzero(row) + 1 for route in actions for row in route]
-            lengths.extend(np.diff(ends[i], prepend=0).tolist() for i in range(len(ends)))
+            for indices in ends:
+                interval = np.diff(indices, prepend=0)
+                patches.append(interval)
+                emission_count += interval.size
 
     total = sum(emitted.values())
     summary = dict(
         run=str(run), windows=len(chosen), routes=len(chosen) * config.group_size,
-        emissions=int(sum(len(x) for x in lengths)),
-        rate=float(sum(len(x) for x in lengths)) / total_positions,
+        emissions=emission_count,
+        rate=emission_count / total_positions,
         categories={key: dict(observed=emitted[key], chance_positions=chance[key],
                               observed_rate=emitted[key] / total if total else 0.,
                               chance_rate=chance[key] / positions if positions else 0.,
@@ -127,9 +130,9 @@ def main():
                     for key in emitted},
         passage=passages[0] if passages else None,
     )
-    lengths = [value for group in lengths for value in group]
-    summary["patch_bytes"] = dict(mean=float(np.mean(lengths)), median=float(np.median(lengths)),
-                                  p90=float(np.quantile(lengths, .9)), one_byte=float(np.mean(np.array(lengths) == 1)))
+    lengths = np.concatenate(patches)
+    summary["patch_bytes"] = dict(mean=float(lengths.mean()), median=float(np.median(lengths)),
+                                  p90=float(np.quantile(lengths, .9)), one_byte=float(np.mean(lengths == 1)))
     print(json.dumps(summary, indent=2))
     print("\nmarked passage:\n" + (summary["passage"] or ""))
     out = run / "emission-placement.json"

@@ -30,7 +30,7 @@ Both directories are excluded from Git.
 
 ## Model
 
-`AttentionHierarchy` supports one scale (a plain byte model) or two scales (fine plus coarse). Defaults: width 64, two heads of 32 dimensions, ALiBi window 128, MLP ratio 4, pre-norm blocks, MLP emission gate, projected residual channel-attention pooling, FiLM fusion, and a bias-free linear byte readout. `--post-fine-layers N` adds N byte-resolution blocks after fusion, so fine compute can sit on both sides of the coarse stage. Routing uses a leave-one-out REINFORCE surrogate over future byte costs; the canonical setting is sign-aware efficiency modulation at temperature 8. [docs/METHOD.md](docs/METHOD.md) gives the equations.
+`AttentionHierarchy` supports one scale (a plain byte model) or two scales (fine plus coarse). Defaults: width 64, two heads of 32 dimensions, ALiBi window 128, MLP ratio 4, pre-norm blocks, MLP emission gate, projected residual channel-attention pooling, FiLM fusion, and a bias-free linear byte readout. `--post-fine-layers N` adds N byte-resolution blocks after fusion, so fine compute can sit on both sides of the coarse stage. Routing uses a leave-one-out REINFORCE surrogate over future byte costs; the canonical setting is sign-aware efficiency modulation at temperature 8. For inference, `forward(tokens, 1, threshold=0.5)` emits deterministically where the gate probability reaches the threshold (a single route, without sampling or the routing loss); on a saturated gate this equals sampled decoding. [docs/METHOD.md](docs/METHOD.md) gives the equations.
 
 ## Training
 
@@ -72,6 +72,7 @@ Both directories are excluded from Git.
 - `bash experiments/profile-attention-pg19.sh` measures baseline and hierarchy at PG19 shapes across microbatches, sampled versus 100 % emission, and replay on/off, reporting time, VRAM, and explicit OOM. Results go to `runs/profile-attention-pg19/`.
 - `python -m experiments.profile_attention_pg19 --help` exposes a single configuration.
 - `python -m experiments.probe_emission_policy --run RUN` reports gate-probability confidence and compares learned, rate-matched random, threshold-0.5, all-emit and all-off policies.
+- `python -m experiments.profile_attention_inference --baseline RUN --hierarchy RUN` measures prefill throughput and autoregressive generation (naive and 128-byte-bucketed), including bytes/s per model.
 - `python -m experiments.analyze_emissions --run RUN` samples validation routes and reports where boundaries land — word ends/starts, inside words, after whitespace/punctuation — against a rate-matched chance control, plus patch-length statistics and a marked passage; it writes `emission-placement.json` under the run.
 
 Measured execution choices and tradeoffs are in [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md).

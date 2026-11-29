@@ -95,6 +95,11 @@ class AttentionHierarchy(RoutedByteModel):
 
     def forward(self, tokens, group_size=8, *, actions=None, ablate_coarse=False, stage_backbone=None,
                 threshold=None):
+        """Run one scale or a hierarchy.
+
+        ``threshold`` emits deterministically where the gate probability reaches
+        the threshold, so a single route can be evaluated without sampling.
+        """
         if tokens.ndim != 2 or not all(tokens.shape):
             raise ValueError("expected nonempty [batch, bytes] tokens")
         actions = (None,) * len(self.gates) if actions is None else actions
