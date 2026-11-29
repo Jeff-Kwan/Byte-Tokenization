@@ -93,12 +93,13 @@ class AttentionHierarchy(RoutedByteModel):
         self.scale_pool = None
         self.readout = nn.Linear(dim, 256, bias=False)
 
-    def forward(self, tokens, group_size=8, *, actions=None, ablate_coarse=False, stage_backbone=None):
+    def forward(self, tokens, group_size=8, *, actions=None, ablate_coarse=False, stage_backbone=None,
+                threshold=None):
         if tokens.ndim != 2 or not all(tokens.shape):
             raise ValueError("expected nonempty [batch, bytes] tokens")
-        if self.gates and group_size < 2:
-            raise ValueError("group REINFORCE requires at least two trajectories")
         actions = (None,) * len(self.gates) if actions is None else actions
+        if self.gates and group_size < 2 and all(action is None for action in actions) and threshold is None:
+            raise ValueError("group REINFORCE requires at least two trajectories")
         if len(actions) != len(self.gates):
             raise ValueError("supply one replay mask per gate")
         tokens = tokens.long()
@@ -112,7 +113,7 @@ class AttentionHierarchy(RoutedByteModel):
             available = torch.ones(batch, routes, length, dtype=torch.bool, device=tokens.device)
             endpoints = torch.arange(length, device=tokens.device).expand_as(available)
             policy, intervals, _, _ = self._emit_intervals(
-                0, fine, actions[0], available, endpoints, available)
+                0, fine, actions[0], available, endpoints, available, threshold=threshold)
             policies.append(policy)
             if intervals is None:
                 coarse = fine.new_empty(batch, routes, 0, fine.size(-1))

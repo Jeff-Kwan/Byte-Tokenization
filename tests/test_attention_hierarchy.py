@@ -61,3 +61,17 @@ def test_post_fusion_blocks_keep_causal_byte_logits():
         changed[:, 80:] = (changed[:, 80:] + 31) % 256
         future = model(changed, 2, actions=(mask,))
         torch.testing.assert_close(result["logits"][:, :, :80], future["logits"][:, :, :80])
+
+
+def test_threshold_emission_matches_known_masks():
+    torch.manual_seed(7)
+    model = AttentionHierarchy((1, 2)).cuda().eval()
+    tokens = torch.randint(256, (2, 96), device="cuda")
+    with torch.no_grad():
+        fine = model.stages[0](model.embedding(tokens))[:, None]
+        probability = model.gates[0](fine).squeeze(-1).float().sigmoid()
+        masks = probability >= .5
+        emitted = model(tokens, 1, threshold=.5)
+        replayed = model(tokens, 1, actions=(masks,))
+    torch.testing.assert_close(emitted["logits"], replayed["logits"])
+    torch.testing.assert_close(emitted["actions"][0].float(), masks.float())

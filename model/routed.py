@@ -186,13 +186,16 @@ class RoutedByteModel(nn.Module):
         """Keep sampling, packing and the data-dependent token count in eager execution."""
         self._emit_intervals = torch.compiler.disable(self._emit_intervals)
 
-    def _emit_intervals(self, level, hidden, known, available, endpoints, native_valid):
+    def _emit_intervals(self, level, hidden, known, available, endpoints, native_valid, threshold=None):
         """Sample one gate, align its policy to raw bytes, and pack its completed intervals."""
         if known is not None and (known.shape != available.shape or known.dtype != torch.bool):
             raise ValueError("boundary masks must be boolean [batch, group, bytes]")
         logits = self.gates[level](hidden).squeeze(-1).float().expand_as(native_valid)
         if known is None:
-            emit = torch.rand_like(logits) < logits.detach().sigmoid()
+            if threshold is None:
+                emit = torch.rand_like(logits) < logits.detach().sigmoid()
+            else:
+                emit = logits.detach().sigmoid() >= threshold
         else:
             emit = known.gather(2, endpoints)
         emit = emit & native_valid
@@ -227,7 +230,7 @@ class RoutedByteModel(nn.Module):
         byte = costs.mean()
         total = self.lambda_byte * byte
         route = byte.new_zeros(())
-        if policies:
+        if policies and costs.size(1) > 1:
             prediction_advantage = (None if self.token_count_normalizer is not None else
                                     _prediction_advantage(costs, self.routing_decay))
             route = sum(routing_loss(costs, *policy, routing_decay=self.routing_decay,
