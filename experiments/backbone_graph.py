@@ -82,12 +82,22 @@ class CoarseBackboneGraphs:
 class AttentionBackboneGraphs(CoarseBackboneGraphs):
     """Replay complete SWA blocks; retain each captured shape's attention masks.
 
-    The model handles coarse 128-token padding. Byte replay remains enabled
-    when max_shapes=0 disables coarse replay. Each shape owns its graph pool.
+    The cache is bounded and non-evicting. Shapes admitted to the cache keep
+    their CUDA graph for the whole run, so no captured graph is destroyed while
+    training is in flight. Once the cache is full, further shapes run on the
+    ordinary compiled path. Destroying a graphed callable is unsafe here:
+    ``make_graphed_callables`` retains reference cycles, so unreachable graphs
+    are only reclaimed by the cyclic collector, which can run during capture or
+    replay and free a private graph pool out from under queued kernels.
     """
 
     def __init__(self, model, max_shapes=2):
         super().__init__(model, max_shapes=max_shapes, convolutional=True)
+
+    def clear(self):
+        """Release graph pools only after every queued kernel has completed."""
+        torch.cuda.synchronize()
+        super().clear()
 
     def __call__(self, scale_index, sequence):
         from model.local_attention import LocalAttention
@@ -104,21 +114,17 @@ class AttentionBackboneGraphs(CoarseBackboneGraphs):
         recent.append(key)
         if key in graphs:
             return graphs[key](sequence)
-        if seen:
-            stale = next((shape for shape in graphs if shape not in recent), None)
-            if len(graphs) >= limit and stale is not None:
-                del graphs[stale]
-                gc.collect()
-            if len(graphs) < limit:
-                resources = []
-                for module in scale.modules():
-                    if isinstance(module, LocalAttention):
-                        module.prepare(sequence.size(1), sequence.device)
-                        resources.append((module.block_mask, module.rope_cos, module.rope_sin))
-                replay = _capture_stage(scale, sequence, convolutional=True)
-                # Later shape preparation replaces module.block_mask. Keep the
-                # captured masks alive for as long as their graph can replay.
-                replay.attention_resources = resources
-                graphs[key] = replay
-                return replay(sequence)
+        if seen and len(graphs) < limit:
+            resources = []
+            for module in scale.modules():
+                if isinstance(module, LocalAttention):
+                    module.prepare(sequence.size(1), sequence.device)
+                    resources.append((module.block_mask, module.rope_cos, module.rope_sin))
+            replay = _capture_stage(scale, sequence, convolutional=True)
+            # Later shape preparation replaces module.block_mask. Keep the
+            # captured masks alive for as long as their graph can replay.
+            replay.attention_resources = resources
+            graphs[key] = replay
+            return replay(sequence)
+        # Cache full or shape not yet recurring: ordinary compiled attention.
         return scale(sequence)

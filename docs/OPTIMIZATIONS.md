@@ -8,7 +8,9 @@ Measured on the mixer alone (ALiBi, window 128, width 64, two heads, batch 8, fo
 
 ## Full-stage replay
 
-`AttentionBackboneGraphs` replays whole captured fine and coarse stages, including each captured shape's block masks and graph pool. Coarse replay holds two shapes by default; `--coarse-graph-cache 0` keeps only fine-stage replay and `--no-cuda-graph-backbone` disables both.
+`AttentionBackboneGraphs` replays whole captured fine and coarse stages, including each captured shape's block masks and graph pool. The cache is **bounded and non-evicting**: a shape admitted at its second occurrence keeps its graph for the run, and once the cache is full any further shape runs on the ordinary compiled path. Coarse replay holds two shapes by default; `--coarse-graph-cache 0` keeps only fine-stage replay and `--no-cuda-graph-backbone` disables both. `clear()` synchronizes before releasing pools.
+
+Eviction was the likely source of a real failure and was removed. `make_graphed_callables` retains reference cycles on this torch build, so a graph deleted from the cache stays alive until a cyclic collection; destroying it then frees a private graph pool that queued kernels may still reference. PG19 hierarchy runs died with `CUDA error: an illegal memory access` after 500–32,000 updates with a two-shape evicting cache, while a GC-disabled run survived longer but leaked 22.7 GiB of pools until OOM; the causal chain is supported by those experiments but was not proven kernel-by-kernel. The bounded non-evicting cache removes graph destruction during training and is bounded in *count*, not bytes: admitted shapes keep their pools even after the policy drifts away from them, so coarse replay can effectively stop after the first few hundred steps. `--coarse-graph-cache 0` (fixed-shape fine replay only) avoids coarse pools altogether; the tradeoff is that uncached shapes run the ordinary compiled path.
 
 | Workload | Replay off | Replay on | Reserved, off → on |
 |---|---:|---:|---:|
@@ -17,7 +19,7 @@ Measured on the mixer alone (ALiBi, window 128, width 64, two heads, batch 8, fo
 | PG19 32,768; baseline `[2]` (profiled), B8 | 21.6 ms | **10.1 ms** | 1.85 → 2.31 GiB |
 | PG19 32,768; hierarchy `[1,1]`, B8, microbatch 4, G8 | 135.1 ms | **48.6 ms** | 4.51 → 5.22 GiB |
 
-Profiles come from [profile_attention_replay.py](../experiments/profile_attention_replay.py) and live under `runs/profile-swa-replay/`. They were taken before dynamic-shape compilation was enabled, so absolute timings may move slightly; the replay comparison is the relevant signal.
+Profiles come from [profile_attention_replay.py](../experiments/profile_attention_replay.py) and live under `runs/profile-swa-replay/`. They were taken with fixed masks and the earlier evicting cache, so absolute timings may move slightly; the replay speedup holds for cached shapes.
 
 ## Microbatching
 

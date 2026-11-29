@@ -33,3 +33,40 @@ def test_attention_replay_changed_shapes_and_updated_weights():
     assert len(graphs._graphs[1]) == 2
     assert all(len(g.attention_resources) == 1 for g in graphs._graphs[1].values())
     graphs.clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay")
+def test_replay_cache_is_bounded_and_never_evicts():
+    torch.manual_seed(0)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.stages = torch.nn.ModuleList([torch.nn.Linear(8, 8)])
+
+    model = Model().cuda()
+    graphs = AttentionBackboneGraphs(model, 1)
+    first = torch.randn(2, 16, 8, device="cuda", requires_grad=True)
+    second = torch.randn(2, 24, 8, device="cuda", requires_grad=True)
+
+    def step(x):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            out = graphs(0, x)
+        out.sum().backward()
+        return out
+
+    step(first)
+    step(first)
+    cached = list(graphs._graphs[0])
+    assert len(cached) == 1
+    # A second shape recurs while the cache is full: fall back to the compiled
+    # path and keep the first graph instead of evicting it.
+    step(second)
+    out = step(second)
+    assert out.shape == (2, 24, 8)
+    assert list(graphs._graphs[0]) == cached
+    # The original shape still replays from its kept graph.
+    step(first)
+    assert list(graphs._graphs[0]) == cached
+    graphs.clear()
+    assert len(graphs._graphs[0]) == 0

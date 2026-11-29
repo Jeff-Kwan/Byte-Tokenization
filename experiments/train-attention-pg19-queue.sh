@@ -5,7 +5,7 @@
 #   3 hierarchy [2,2], fine/tokenizer group at 0.5x
 #   4 hierarchy [2,2], gate at 0.1x
 #   5 hierarchy [1,2] with one byte block after fusion, uniform LR
-set -euo pipefail
+set -uo pipefail
 cd "$(dirname "$0")/.."
 lr="${LR:-1e-3}"
 epochs="${EPOCHS:-2}"
@@ -13,6 +13,7 @@ normalization="${EFFICIENCY_NORMALIZATION:-sign-mass}"
 microbatch="${MICROBATCH:-8}"
 output="${1:-runs/pg19-2ep}"
 selection="${MODELS:-all}"
+failed=()
 queue=(
   "baseline-4|4|0|1|"
   "hier-2-2-uniform|2 2|0|1|"
@@ -48,6 +49,17 @@ for entry in "${queue[@]}"; do
   else
     mkdir -p "$run"
     echo "== $label -> $run"
-    "${command[@]}" > "$run/console.log" 2>&1
+    started=$SECONDS
+    if "${command[@]}" > "$run/console.log" 2>&1; then
+      echo "== $label finished in $((SECONDS - started))s"
+    else
+      failed+=("$label")
+      echo "!! $label failed after $((SECONDS - started))s; continuing (see $run/console.log)" >&2
+    fi
   fi
 done
+if (( ${#failed[@]} )); then
+  echo "Queue finished with failures: ${failed[*]}" >&2
+  exit 1
+fi
+echo "Queue finished: all runs completed"
