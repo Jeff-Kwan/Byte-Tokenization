@@ -22,7 +22,7 @@ for layout in "${layouts[@]}"; do
     --width 64 --head-dim 32 --attention-window 128 --mlp-ratio 4 \
     --pooling projected-residual-attention --emission-gate mlp --init-emit-prob 0.5 \
     --routing-decay 0.95 --gate-lr-multiplier 0.1 \
-    --count-standardized-advantage --efficiency-normalization "$normalization" --efficiency-temperature 4 \
+    --count-standardized-advantage --efficiency-normalization "$normalization" --efficiency-temperature 8 \
     --lambda-count-advantage 0 --lambda-emit 0 --lambda-coarse 0 \
     --length 2048 --batch-size 32 --group-size 8 --epochs 1 --lr "$lr" \
     --seed 1234 --compile --cuda-graph-backbone --coarse-graph-cache 2 \

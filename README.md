@@ -30,7 +30,7 @@ Both directories are excluded from Git.
 
 ## Model
 
-`AttentionHierarchy` supports one scale (a plain byte model) or two scales (fine plus coarse). Defaults: width 64, two heads of 32 dimensions, ALiBi window 128, MLP ratio 4, pre-norm blocks, MLP emission gate, projected residual channel-attention pooling, FiLM fusion, and a bias-free linear byte readout. `--post-fine-layers N` adds N byte-resolution blocks after fusion, so fine compute can sit on both sides of the coarse stage. Routing uses a leave-one-out REINFORCE surrogate over future byte costs; the canonical setting is sign-aware efficiency modulation at temperature 4. [docs/METHOD.md](docs/METHOD.md) gives the equations.
+`AttentionHierarchy` supports one scale (a plain byte model) or two scales (fine plus coarse). Defaults: width 64, two heads of 32 dimensions, ALiBi window 128, MLP ratio 4, pre-norm blocks, MLP emission gate, projected residual channel-attention pooling, FiLM fusion, and a bias-free linear byte readout. `--post-fine-layers N` adds N byte-resolution blocks after fusion, so fine compute can sit on both sides of the coarse stage. Routing uses a leave-one-out REINFORCE surrogate over future byte costs; the canonical setting is sign-aware efficiency modulation at temperature 8. [docs/METHOD.md](docs/METHOD.md) gives the equations.
 
 ## Training
 
@@ -43,8 +43,8 @@ Both directories are excluded from Git.
 
 ### Attention presets
 
-- **WikiText**: `bash experiments/train-attention-wikitext.sh [output]` trains baseline `[2]` and hierarchy `[1,1]` on 2,048-byte windows, batch 32, eight trajectories, constant LR 1e-3, FiLM, sign-aware efficiency modulation at T=4, initial emission 0.5, discount 0.95, full validation, and stage replay. `MODEL_LAYOUT`, `SCALE_INTEGRATION`, `EFFICIENCY_NORMALIZATION`, `LR`, and `DRY_RUN` are supported.
-- **PG19**: `bash experiments/train-attention-pg19.sh [output]` trains `[2]` and `[1,1]` on within-book 32,768-byte windows, batch 8, eight trajectories, initial emission 0.25, discount 0.999, sign-aware efficiency modulation at T=4, two epochs with cosine decay from LR 1e-3, full batch with stage replay, and full validation.
+- **WikiText**: `bash experiments/train-attention-wikitext.sh [output]` trains baseline `[2]` and hierarchy `[1,1]` on 2,048-byte windows, batch 32, eight trajectories, constant LR 1e-3, FiLM, sign-aware efficiency modulation at T=8, initial emission 0.5, discount 0.95, full validation, and stage replay. `MODEL_LAYOUT`, `SCALE_INTEGRATION`, `EFFICIENCY_NORMALIZATION`, `LR`, and `DRY_RUN` are supported.
+- **PG19**: `bash experiments/train-attention-pg19.sh [output]` trains `[2]` and `[1,1]` on within-book 32,768-byte windows, batch 8, eight trajectories, initial emission 0.25, discount 0.999, sign-aware efficiency modulation at T=8, two epochs with cosine decay from LR 1e-3, full batch with stage replay, and full validation.
 - **PG19 doubled depths**: `bash experiments/train-attention-pg19-deep.sh [output]` is the same configuration with baseline `[4]` and hierarchy `[2,2]`.
 - **PG19 five-model queue**: `bash experiments/train-attention-pg19-queue.sh [root]` runs the two-epoch comparison under `runs/pg19-2ep/`:
 
@@ -71,6 +71,7 @@ Both directories are excluded from Git.
 - `python -m experiments.profile_attention_replay --dataset pg19 --layout hierarchy --replay` measures full optimizer steps with and without stage replay.
 - `bash experiments/profile-attention-pg19.sh` measures baseline and hierarchy at PG19 shapes across microbatches, sampled versus 100 % emission, and replay on/off, reporting time, VRAM, and explicit OOM. Results go to `runs/profile-attention-pg19/`.
 - `python -m experiments.profile_attention_pg19 --help` exposes a single configuration.
+- `python -m experiments.analyze_emissions --run RUN` samples validation routes and reports where boundaries land — word ends/starts, inside words, after whitespace/punctuation — against a rate-matched chance control, plus patch-length statistics and a marked passage; it writes `emission-placement.json` under the run.
 
 Measured execution choices and tradeoffs are in [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md).
 

@@ -42,7 +42,7 @@ class AttentionHierarchy(RoutedByteModel):
                  init_emit_prob=.5, routing_decay=.95, lambda_byte=1., lambda_route=1.,
                  lambda_count_advantage=None, lambda_emit=0., token_count_penalty=False,
                  count_modulated_advantage=False, count_horizon_prior=False,
-                 count_standardized_advantage=True, efficiency_temperature=4.,
+                 count_standardized_advantage=True, efficiency_temperature=8.,
                  efficiency_normalization="sign-mass", scale_integration="film", post_depth=0):
         super().__init__()
         if not depths or len(depths) > 2 or any(type(n) is not int or n < 1 for n in depths):

@@ -47,6 +47,10 @@ Defaults: 32 books, 16 pairs per book, 4,096-byte follow-up, at least 1,024 prec
 - **Readout weight inspection:** compare norms of fine/coarse blocks of a concat head. Norms alone do not establish contribution because feature statistics differ. For FiLM, inspect scale/shift outputs and use ablations; there are no equivalent concat blocks.
 - **Generation versus ground truth:** continue a held-out prompt with frozen weights and compare the same continuation span to the data. Record sampling settings; an anecdotal continuation is not a perplexity estimate.
 
+## Emission placement
+
+`python -m experiments.analyze_emissions --run RUN_DIRECTORY [--windows N]` samples validation routes and classifies each boundary by the bytes around it: word end (word byte then non-word), word start (non-word then word), inside a word, after whitespace, before whitespace, before a newline, and after punctuation. For each category it reports the observed share of emissions, the share of eligible positions (chance under uniform placement at the same rate), and the lift. It also reports patch-length statistics and a marked passage with `|` boundaries, writing `emission-placement.json` in the run directory. The chance control matters: at these emission rates most bytes sit inside words by default, so observed shares alone do not show alignment.
+
 ## Runtime and memory
 
 Measure complete forward/backward/optimizer updates, separating first-use compilation/capture from warm execution. Report context, batch, trajectories, explicitly configured microbatching, precision, compiler/replay settings, emission rate, allocated/reserved VRAM, and whether graph caches are retained. Test 100% emission with warmed replay before large new training configurations. Never silently alter the requested batch configuration.

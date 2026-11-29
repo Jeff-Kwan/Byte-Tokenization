@@ -35,7 +35,7 @@ def parse_args():
     p.add_argument("--init-emit-prob", type=float, default=.25)
     p.add_argument("--routing-decay", type=float, default=.999)
     p.add_argument("--efficiency-normalization", choices=["mean", "mass", "sign-mass"], default="sign-mass")
-    p.add_argument("--efficiency-temperature", type=float, default=4.)
+    p.add_argument("--efficiency-temperature", type=float, default=8.)
     p.add_argument("--width", type=int, default=64)
     p.add_argument("--head-dim", type=int, default=32)
     p.add_argument("--window", type=int, default=128)

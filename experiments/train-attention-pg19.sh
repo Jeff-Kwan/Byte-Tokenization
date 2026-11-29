@@ -25,7 +25,7 @@ for layout in "${layouts[@]}"; do
     --width 64 --head-dim 32 --attention-window 128 --mlp-ratio 4 \
     --pooling projected-residual-attention --emission-gate mlp --init-emit-prob 0.25 \
     --routing-decay 0.999 --gate-lr-multiplier 0.1 \
-    --count-standardized-advantage --efficiency-normalization "$normalization" --efficiency-temperature 4 \
+    --count-standardized-advantage --efficiency-normalization "$normalization" --efficiency-temperature 8 \
     --lambda-count-advantage 0 --lambda-emit 0 --lambda-coarse 0 \
     --data data/pg19/bytes --within-book --drop-book-tails \
     --length 32768 --batch-size 8 "${execution[@]}" --group-size 8 --epochs 1 --lr "$lr" \
