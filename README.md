@@ -71,6 +71,7 @@ Both directories are excluded from Git.
 - `python -m experiments.profile_attention_replay --dataset pg19 --layout hierarchy --replay` measures full optimizer steps with and without stage replay.
 - `bash experiments/profile-attention-pg19.sh` measures baseline and hierarchy at PG19 shapes across microbatches, sampled versus 100 % emission, and replay on/off, reporting time, VRAM, and explicit OOM. Results go to `runs/profile-attention-pg19/`.
 - `python -m experiments.profile_attention_pg19 --help` exposes a single configuration.
+- `python -m experiments.probe_emission_policy --run RUN` reports gate-probability confidence and compares learned, rate-matched random, threshold-0.5, all-emit and all-off policies.
 - `python -m experiments.analyze_emissions --run RUN` samples validation routes and reports where boundaries land — word ends/starts, inside words, after whitespace/punctuation — against a rate-matched chance control, plus patch-length statistics and a marked passage; it writes `emission-placement.json` under the run.
 
 Measured execution choices and tradeoffs are in [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md).

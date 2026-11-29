@@ -51,6 +51,10 @@ Defaults: 32 books, 16 pairs per book, 4,096-byte follow-up, at least 1,024 prec
 
 `python -m experiments.analyze_emissions --run RUN_DIRECTORY [--windows N]` samples validation routes and classifies each boundary by the bytes around it: word end (word byte then non-word), word start (non-word then word), inside a word, after whitespace, before whitespace, before a newline, and after punctuation. For each category it reports the observed share of emissions, the share of eligible positions (chance under uniform placement at the same rate), and the lift. It also reports patch-length statistics and a marked passage with `|` boundaries, writing `emission-placement.json` in the run directory. The chance control matters: at these emission rates most bytes sit inside words by default, so observed shares alone do not show alignment.
 
+## Policy counterfactuals and gate confidence
+
+`python -m experiments.probe_emission_policy --run RUN_DIRECTORY [--windows N]` reports the gate probability distribution (mean, std, quantiles, mass above 0.5/0.9 and below 0.1) and evaluates the same validation windows under: the learned sampled gate, rate-matched random boundaries (each window's mean gate probability at random positions), a deterministic 0.5 threshold, all-emit, and all-off. It writes `emission-policy-probe.json`. Threshold decisions coincide with sampled ones once the gate saturates near 0/1; the random control isolates whether placement matters beyond the emission rate, and the all-off/ablated cases measure reliance on coarse context.
+
 ## Runtime and memory
 
 Measure complete forward/backward/optimizer updates, separating first-use compilation/capture from warm execution. Report context, batch, trajectories, explicitly configured microbatching, precision, compiler/replay settings, emission rate, allocated/reserved VRAM, and whether graph caches are retained. Test 100% emission with warmed replay before large new training configurations. Never silently alter the requested batch configuration.
