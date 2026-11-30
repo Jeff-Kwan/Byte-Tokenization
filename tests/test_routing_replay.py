@@ -64,11 +64,18 @@ def test_reward_graph_budget_rejects_oversized_pool():
     assert not replay.shared_inputs
     assert replay.too_large
     assert replay.captures == 1
+    # This key can return after cooldown if memory constraints change.
+    replay.byte_budget=2**30
+    replay.calls+=64
+    with torch.no_grad(), torch.autocast('cuda', dtype=torch.bfloat16):
+        actual=replay(tokens,fine,rows,masks,False,prepared,max_rows=14)
+    torch.testing.assert_close(actual,expected,atol=2e-4,rtol=2e-3)
+    assert replay.captures==2 and replay.graphs
 
 
 def test_reward_budget_protects_frequent_shapes():
     from experiments.backbone_graph import RewardGraphs
-    replay = RewardGraphs(None, 16, bucket_rows=True, cache_gib=1.)
+    replay = RewardGraphs(torch.nn.Linear(1, 1).cuda(), 16, bucket_rows=True, cache_gib=1.)
     common, candidate = ('common',), ('rare',)
     replay.graphs[common] = None
     replay.pool_bytes[common] = int(.8 * 2**30)

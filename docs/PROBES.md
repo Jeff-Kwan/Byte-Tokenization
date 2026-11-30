@@ -89,13 +89,11 @@ Primitive benchmarks of dense convolution, the depthwise conv block and the vend
 
 Only the commands identified above are reusable probe entry points. Other reports came from temporary analysis code; use their saved metadata and raw measurements when reproducing them. Keep this catalog updated as probes become reusable.
 
-
 ## Mean residual versus attention pooling
 
 `python -m experiments.probe_pooling_contribution --run RUN [--windows 32]` measures the projected mean and eta-weighted channel-attention vectors on valid completed patches, excluding padding and separating single-byte/multi-byte patches. It reports average vector norms, per-patch norm ratios, cosine similarity, and the change in L2-normalized direction when removing the mean. These are descriptive vector statistics, not additive attribution percentages.
 
 The same sampled boundaries are replayed for full pooling, attention-only (mean zeroed), and mean-only (eta zeroed), keeping all normalizations and downstream weights fixed. Saved window losses allow paired comparisons; no independence-based confidence interval is reported. Removing a branch from a coadapted checkpoint does not establish whether a model trained without that branch would improve. Reports and selected window offsets are saved as `pooling-contribution.json` under each run. The entry point currently expects within-book validation offsets and projected residual attention pooling, matching the PG19 checkpoints.
-
 
 PG19 checkpoint measurements (32 matched full validation windows, seed 1234, G8; `[2,2]` completed versus `[1,2]+[1]` step 36,750): mean/eta-attention norm ratio averaged over multi-byte patches was 4.54% versus 14.92%, with mean/attention cosine 0.524 versus 0.761. Full → no-mean PPL was 4.084 → 4.093 (+0.22%) versus 4.141 → 4.286 (+3.51%). Mean-only PPL was 7.271 versus 13.042. Single-byte checks confirmed cosine ≈1 and norm ratio ≈1/eta; after normalization their mean branch mostly changes scale. These results support a small mean correction in the completed model and a larger learned dependence in the early-stopped model, not a conclusion about training without the mean branch.
 
@@ -106,3 +104,74 @@ PG19 checkpoint measurements (32 matched full validation windows, seed 1234, G8;
 For the PG19 `[2,2]` reference, the first three measured batches give overall RMS ratios of 1.000% at initialization and 0.579% after training. Repeated-route controls give 0.048% and 0.550%, respectively. Average route/group-mean cosines are 0.999950 and 0.999983. The trained policy averages 2.04 distinct masks/window over these 24 windows, with some windows retaining all eight. Results are stored in `runs/profile-single-route-ntp/gradient-initial.json` and `gradient-trained.json`.
 
 The completed PG19 fast diagnostic study is recorded under `runs/pg19-t8/hier-2-2-uniform-t8-fast-diagnostic/checkpoint-analysis/`: `report/FINDINGS.md` contains interpreted results, `sampling.json` records checkpoint selection, and `ANALYSIS_PLAN.md` preserves the original investigation protocol.
+
+## Matched-window PG19 gate amplification
+
+`experiments.probe_gate_amplification` compares seeded initialization and saved checkpoints using the same32 validation windows of32768 bytes (timeline manifest), bf16 forward and float32 norm/dot decomposition. It runs only the fine encoder and gate; no policy sampling or fitting. Results: `runs/gate-amplification/comparison.json`, including checkpoint/config hashes.
+
+| Checkpoint | Fine norm | After gate RMSNorm | MLP preactivation norm | SiLU hidden norm | Output weight norm | Mean absolute logit | Confident positions |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Original `[2,2]` |23.40|8.07|19.68|15.57|7.75|74.98|99.9941%|
+| Early-stopped `[1,2]+[1]` |15.01|7.64|33.82|25.27|4.00|70.72|99.9994%|
+| Fast `[2,2]` |23.35|8.17|22.44|17.61|7.30|72.83|99.9973%|
+
+Confidence means probability below.01 or above.99. Initialization has normalized norm8, SiLU hidden norm about2.48, zero output weights and bias−1.099. Trained output biases stay between−.73 and−.71; absolute mean head dot products are74.52/70.67/72.44, so bias does not explain saturation. Input matrix Frobenius norms grow from4.67 to16.21/13.30/16.49. All three amplify normalized features inside the gate MLP. The post-fusion model has larger hidden activations and smaller final weights; it reaches similar logit magnitude through a different balance. These endpoint measurements do not establish the early trajectory of the original/post-fusion runs or isolate a causal effect of architecture: the post-fusion checkpoint was early-stopped, and training objectives differ across runs.
+
+## K=4 soft-normalized MLP diagnostic, matched steps
+The K=4 fast `[2,2]` run completed1000 updates without OOM in81.21s, followed by full validation. B8/L32768/G8, bf16, seed1234 and constantLR1e-3 match the completed linear diagnostic. Historical MLP checkpoints use the earlier execution/centering and long cosine schedule, so they are descriptive controls, not a fully isolated head-only ablation. All rows below use the same32 validation windows of32768 bytes.
+| Gate | Step | Mean absolute logit | Emission probability | Bias | Positions p<.01 or p>.99 |
+|---|---:|---:|---:|---:|---:|
+|mlp|500|17.146|20.19%|-1.111|99.475%|
+|mlp|1000|19.490|20.16%|-1.107|99.915%|
+|linear|500|9.928|48.82%|-1.092|99.251%|
+|linear|1000|12.417|48.86%|-1.111|99.765%|
+|mlp-softnorm|500|2.512|59.07%|-0.736|0.000%|
+|mlp-softnorm|1000|3.396|63.70%|-0.212|0.000%|
+
+At step1000, softnorm raw/effective output-weight norms are7.154/3.491 and the head input norm is1.0. Fine-state norm is10.05 (MLP9.39, linear14.06). Softnorm pairwise Bernoulli disagreement is6.385%, versus0.04795% linear and0.01069% MLP. The constraint suppresses extreme saturation at these endpoints, while the bias moves toward zero and emission rises; longer-run bias escape is not ruled out. Raw results/config and checkpoint hashes: `runs/gate-amplification/mlp-linear-softnorm-matched.json`. Reproduce with `experiments.compare_gate_checkpoints`.
+
+## Centered unit-normalized K=4 gate
+
+Replaced post-SiLU L2 normalization with channel-mean subtraction followed by L2 normalization; no LayerNorm-only training was launched. The same1000-step fast PG19 configuration completed without OOM in78.48s and full validation finished. Matched32-window measurements:
+
+| Step | Mean absolute logit | Emission probability | Bias | Confident positions |
+|---|---:|---:|---:|---:|
+|500|2.490|63.34%|-0.733|0.00%|
+|1000|3.386|67.88%|-0.190|0.00%|
+
+At1000 steps, effective weight norm3.491, head input norm1, and pairwise disagreement6.541% closely match uncentered K=4 (3.491,1,6.385%). Centering changes emission placement/rate but does not materially change saturation in this single-seed short diagnostic. Raw measurements and hashes: `runs/gate-amplification/centered-softnorm-matched.json`.
+
+## Centered unit normalization without a weight cap
+
+`mlp-centered` retains the same centered post-SiLU L2 normalization and replaces the soft-bounded head with an ordinary linear projection. The same1000-step diagnostic completed without OOM in83.13s and full validation finished. All measurements use the matched32 validation windows.
+
+| Step | Mean absolute logit | Output weight norm | Bias | Emission probability | Confident positions |
+|---|---:|---:|---:|---:|---:|
+|500|4.039|4.388|-0.766|61.59%|35.870%|
+|1000|6.539|6.761|-0.525|62.97%|99.956%|
+
+Head input norm stays1, but the uncapped projection grows to6.76 and restores>99% confidence on99.956% of positions by step1000. Pairwise disagreement remains0.322%, versus6.541% for centered K=4 and0.01069% for the original MLP. Thus activation normalization alone does not prevent high confidence; it still yields less extreme sampling determinism than the historical MLP. Step1000 logged training byte NLL is1.90894 (centered K=4:1.95732; linear:1.88719). These losses are individual training batches, not validation or interval averages. Measurements/hashes: `runs/gate-amplification/centered-uncapped-matched.json`.
+
+## Attention-only PG19 MLP diagnostic
+
+Seed 5678, original MLP gate, fast [2,2], B8/L32768/G8, constant LR .001, 1000 steps. Replacing projected residual attention with projected attention-only pooling completed in 77.32 seconds; full-validation PPL 7.15434 and emission rate 29.89%. On the same 16 validation windows, after-whitespace lift 3.171x and inside-word lift 0.5298x (residual-pooling control: 4.532x and .0434x). These single-seed short runs change pooling only; attention-only retains lexical alignment but changes placement and emission rate. Artifacts: `runs/pg19-t8/hier-2-2-mlp-attention-only-seed5678-fast-1000/`.
+
+## Post-fusion attention-only diagnostic
+
+Seed 5678, [1,2]+[1], original MLP gate and attention-only pooling, otherwise matching the preceding 1000-step PG19 diagnostic. Training completed in 103.24 seconds without OOM. Full-validation PPL 6.91816 and emission rate 44.55% versus 7.15434 and 29.89% for [2,2]. Same 16-window boundary probe: after-space lift 2.1975x, inside-word lift 0.7709x. Architecture changes seeded RNG consumption, so this is not a shared-weight controlled comparison; higher emission also changes compute. Artifacts: `runs/pg19-t8/hier-1-2-post1-mlp-attention-only-seed5678-fast-1000/`.
+
+## PG19 group-size and efficiency-temperature diagnostic
+
+Default [2,2], original MLP gate, projected mean-plus-attention pooling, B8/L32768, seed 5678, fast single-route NTP with deduplication, constant LR .001, 1000 steps. Full-validation endpoints; runtime is logged training elapsed time including startup, excluding validation. Single-seed results do not distinguish stable regimes from seed-dependent early optimization.
+
+| G | T | Validation PPL | Emission rate | Training seconds |
+|---|---|---|---|---|
+| 5 | 1 | 8.2810 | 0.253% | 44.54 |
+| 5 | 2 | 8.2343 | 0.421% | 47.10 |
+| 5 | 4 | 7.6882 | 19.106% | 61.45 |
+| 5 | 8 | 6.3692 | 48.575% | 62.74 |
+| 8 | 4 | 7.8233 | 19.270% | 72.94 |
+| 8 | 8 | 7.6633 | 20.146% | 76.39 |
+## Six-layer hierarchy boundary comparison
+
+`experiments.compare_emission_boundaries` measures all hierarchy gates on the same 16 full within-book validation windows (seed1234, L32768, G5). Completed checkpoints for [2,4], [2,2]+[2], [1,3]+[2] and the last saved early-stopped multiscale checkpoint are compared. Reports contain checkpoint hashes, selected offsets, raw-byte rates, eligible-parent rates, category shares/lifts, completed-patch byte histograms, and marked text; figure/report are in `runs/pg19-six-layer-boundaries/`. Categories overlap and use ASCII word/whitespace definitions. Lifts use uniform raw-byte placement as chance, including the second gate; that gate is constrained to first-gate boundaries, so its lift does not isolate additional lexical preference beyond its parent policy. Patch lengths exclude unfinished suffixes, which matters especially for sparse gates. Probe-subset rates differ from full validation; the multiscale checkpoint is early-stopped, not a matched-duration comparison.

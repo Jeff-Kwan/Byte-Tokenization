@@ -6,3 +6,5 @@
 - **SWA width and sequence length:** sweep channel widths and sequence lengths under a fixed compute budget. Motivated by sequence lengths 32, 64, and 128 having approximately the same measured cost; check whether that budget can buy more capacity or context.
 - **Cross-attention for pooling and token fusion — low priority:** explore cross-attention alternatives. Details to be elaborated later.
 - **Fine skip-connection gradients — random thought:** detach byte NTP gradients flowing back into the fine encoder through its skip connection to fusion. Probably more relevant when combined with post-fusion layers.
+
+- **MLP gate and lexical tokenization:** why does the MLP head seem to retain lexical tokenization? Check early predictive preferences, selective suppression by efficiency modulation, and generalization through the gate features. The 1,000-step seed-5678 replication also preferred whitespace boundaries; distinguish repeated behavior from a causal explanation.

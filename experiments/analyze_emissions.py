@@ -18,6 +18,8 @@ from experiments.experiment import autocast, book_windows, models, open_bytes, w
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run", required=True)
+    p.add_argument("--checkpoint", help="Explicit checkpoint; defaults to RUN/weights.pt")
+    p.add_argument("--output", help="Report path; defaults to RUN/emission-placement.json")
     p.add_argument("--windows", type=int, default=16)
     p.add_argument("--batch", type=int, default=4)
     p.add_argument("--passage", type=int, default=256)
@@ -79,7 +81,7 @@ def main():
     chosen = rng.choice(full, size=min(args.windows, len(full)), replace=False)
 
     model = models(config, device)["-".join(map(str, config.layers_per_scale[0]))]
-    model.load_state_dict(torch.load(run / "weights.pt", map_location=device, weights_only=True)[
+    model.load_state_dict(torch.load(Path(args.checkpoint) if args.checkpoint else run / "weights.pt", map_location=device, weights_only=True)[
         "-".join(map(str, config.layers_per_scale[0]))])
     model.eval()
 
@@ -126,7 +128,7 @@ def main():
 
     total = classified_emissions
     summary = dict(
-        run=str(run), windows=len(chosen), routes=len(chosen) * config.group_size,
+        run=str(run), checkpoint=str(Path(args.checkpoint) if args.checkpoint else run / "weights.pt"), seed=args.seed, window_offsets=chosen.tolist(), windows=len(chosen), routes=len(chosen) * config.group_size,
         emissions=emission_count,
         classified_emissions=classified_emissions,
         eligible_positions=total_positions,
@@ -145,7 +147,7 @@ def main():
                               if lengths.size else dict(mean=None, median=None, p90=None, one_byte=None))
     print(json.dumps(summary, indent=2))
     print("\nmarked passage:\n" + (summary["passage"] or ""))
-    out = run / "emission-placement.json"
+    out = Path(args.output) if args.output else run / "emission-placement.json"
     out.write_text(json.dumps(summary, indent=2))
 
 

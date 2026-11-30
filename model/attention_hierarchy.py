@@ -31,6 +31,7 @@ class LocalAttentionBlock(nn.Module):
         super().__init__()
         if type(mlp_ratio) is not int or mlp_ratio < 1:
             raise ValueError("mlp_ratio must be a positive integer")
+        self.fused_regions = False
         self.attention_norm = nn.RMSNorm(dim, eps=1e-5)
         self.attention = ALiBiLocalAttention(dim, heads, window)
         self.mlp_norm = nn.RMSNorm(dim, eps=1e-5)
@@ -38,6 +39,13 @@ class LocalAttentionBlock(nn.Module):
                                  nn.SiLU(), nn.Linear(dim * mlp_ratio, dim, bias=False))
 
     def forward(self, x):
+        if self.fused_regions and x.is_cuda:
+            from model.fused_regions import compiled_norm, compiled_mlp_residual
+            normalized = compiled_norm(x, self.attention_norm.weight,
+                self.attention_norm.normalized_shape, self.attention_norm.eps)
+            x = x + self.attention(normalized)
+            return compiled_mlp_residual(x, self.mlp_norm.weight,
+                self.mlp[0].weight, self.mlp[2].weight, self.mlp_norm.eps)
         x = x + self.attention(self.attention_norm(x))
         return x + self.mlp(self.mlp_norm(x))
 
@@ -52,6 +60,7 @@ class AttentionHierarchy(RoutedByteModel):
     def __init__(self, depths=(2,), dim=64, heads=2, window=128, mlp_ratio=4, *,
                  pooling_factory=ProjectedResidualAttentionPool, emission_gate="mlp",
                  init_emit_prob=.5, routing_decay=.95, lambda_byte=1., lambda_route=1.,
+                 gate_weight_limit=4.,
                  lambda_count_advantage=None, lambda_emit=0., token_count_penalty=False,
                  count_modulated_advantage=False, count_horizon_prior=False,
                  count_standardized_advantage=True, efficiency_temperature=8.,
@@ -98,7 +107,8 @@ class AttentionHierarchy(RoutedByteModel):
         self.post = (nn.Sequential(*(LocalAttentionBlock(dim, heads, window, mlp_ratio)
                                      for _ in range(post_depth))) if post_depth else None)
         self.post_norm = nn.RMSNorm(dim, eps=1e-5) if post_depth else None
-        self.gates = nn.ModuleList(make_emission_gate(dim, emission_gate, init_emit_prob) for _ in depths[1:])
+        self.gates = nn.ModuleList(make_emission_gate(dim, emission_gate, init_emit_prob,
+                                  weight_limit=gate_weight_limit) for _ in depths[1:])
         self.pooling = nn.ModuleList(pooling_factory(dim) for _ in self.gates)
         self.pool_norms = nn.ModuleList(nn.RMSNorm(dim, eps=1e-5) for _ in self.gates)
         self.deduplicate_routes = False

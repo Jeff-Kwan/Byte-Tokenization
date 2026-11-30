@@ -155,14 +155,16 @@ def models(config, device):
     for layers in config.layers_per_scale:
         if not layers or min(layers) < 1:
             raise ValueError("each scale must have positive depth")
-        if len(layers) > 2:
-            raise ValueError("the attention hierarchy supports one or two scales")
+        if len(layers) > 3:
+            raise ValueError("the attention hierarchy supports one, two or three scales")
         name = "-".join(map(str, layers))
         if name in models_by_name:
             raise ValueError(f"duplicate model specification {name}")
         if config.width % config.head_dim:
             raise ValueError("head dimension must divide width")
-        model = AttentionHierarchy(
+        from model.multiscale_attention import MultiscaleAttentionHierarchy
+        constructor = MultiscaleAttentionHierarchy if len(layers) == 3 else AttentionHierarchy
+        model = constructor(
             layers, dim=config.width, heads=config.width // config.head_dim,
             window=getattr(config, "attention_window", 128), mlp_ratio=getattr(config, "mlp_ratio", 4),
             lambda_byte=config.lambda_byte, lambda_route=config.lambda_route,
@@ -171,6 +173,7 @@ def models(config, device):
             token_count_penalty=getattr(config, "token_count_penalty", False),
             init_emit_prob=getattr(config, "init_emit_prob", 0.2),
             emission_gate=getattr(config, "emission_gate", "linear"),
+            gate_weight_limit=getattr(config, "gate_weight_limit", 4.),
             pooling_factory=POOLING_METHODS[getattr(config, "pooling", "mean")],
             routing_decay=getattr(config, "routing_decay", 1.0),
             count_modulated_advantage=getattr(config, "count_modulated_advantage", False),
@@ -183,6 +186,9 @@ def models(config, device):
         model.deduplicate_routes = getattr(config, "deduplicate_routes", False)
         model.single_route_ntp = getattr(config, "single_route_ntp", False)
         model.optimize_routes = getattr(config, "optimize_routes", False)
+        if getattr(config, "fused_regions", True):
+            from model.fused_regions import enable_fused_regions
+            enable_fused_regions(model)
         if compile_objective:
             model.compile_byte_objective()
         models_by_name[name] = model
@@ -515,6 +521,7 @@ def train(config, out, device):
             graphs[name]["stage_backbone"] = AttentionBackboneGraphs(model, coarse_cache, post_replay=getattr(config, "cuda_graph_post", False), reward_replay=getattr(config, "cuda_graph_reward", False), routing_replay=getattr(config, "cuda_graph_routing", False),
                 coarse_bucket_size=getattr(config, "coarse_bucket_size", 128),
                 reward_cache=getattr(config, "reward_graph_cache", None),
+                reward_cache_policy=getattr(config, "reward_cache_policy", "retained"),
                 bucket_reward_rows=getattr(config, "bucket_reward_rows", False),
                 reward_cache_gib=getattr(config, "reward_graph_cache_gib", None),
                 reward_admission_hits=getattr(config, "reward_graph_admission_hits", None),
@@ -564,6 +571,9 @@ def train(config, out, device):
                     loader.mark_consumed()
             for opt in opts.values():
                 opt.step()
+            for runtime in graphs.values():
+                backbone=runtime.get("stage_backbone")
+                if backbone is not None:backbone.step_boundary()
             if step == 1 or step % config.checkpoint_every == 0 or step == config.steps:
                 save_weights(out, instances)
                 print(f"Saved weights.pt at step {step}", flush=True)
@@ -616,6 +626,7 @@ def main():
     training.add_argument("--coarse-replay-delay", type=int, default=0)
     training.add_argument("--coarse-bucket-size", type=int, default=128)
     training.add_argument("--reward-graph-cache-gib", type=float)
+    training.add_argument("--reward-cache-policy", choices=["legacy", "retained", "coverage"], default="retained")
     training.add_argument("--reward-graph-cache", type=int)
     training.add_argument("--reward-graph-admission-hits", type=int,
                           help="recent occurrences before reward capture; omitted preserves existing admission policy")
@@ -630,6 +641,7 @@ def main():
                           help="execute each unique sampled boundary mask once per window")
     training.add_argument("--pinned-input", action="store_true",
                           help="stage byte windows through two reusable pinned host/device buffers")
+    training.add_argument("--fused-regions", action=argparse.BooleanOptionalAction, default=True, help="locally torch.compile native RMSNorm and residual MLP arithmetic")
     training.add_argument("--optimize-routes", action="store_true",
                           help="use consolidated exact route metadata for single-route NTP")
     training.add_argument("--single-route-ntp", action="store_true",
@@ -665,7 +677,9 @@ def main():
     training.add_argument("--lambda-emit", type=float, default=0., help="direct loss weight on mean emission probability")
     training.add_argument("--token-count-penalty", action="store_true", help="add each route's normalized emitted count to every byte routing cost")
     training.add_argument("--init-emit-prob", type=float)
-    training.add_argument("--emission-gate", choices=["linear", "mlp"])
+    training.add_argument("--emission-gate", choices=["linear", "mlp", "mlp-softnorm", "mlp-centered-softnorm", "mlp-centered"])
+    training.add_argument("--gate-weight-limit", type=float, default=4.,
+                          help="soft output-weight norm bound for mlp-softnorm (default 4)")
     training.add_argument("--pooling", choices=POOLING_METHODS)
     training.add_argument("--layers-per-scale", type=int, nargs="+", action="append",
                           help="positive layer counts from bytes to coarsest scale; repeat for each model")

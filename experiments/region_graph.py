@@ -1,6 +1,7 @@
-"""Bounded, non-evicting replay of deterministic loss and downstream regions."""
+"""Bounded replay; adaptive training retirement requires a completed-step boundary."""
 from collections import deque
 import gc
+import time
 import torch
 
 
@@ -252,10 +253,19 @@ class SelectedGraphs:
     full logits-sized zero gradient and replay copy on every joint-loss step.
     Ordinary model/probe paths retain their complete differentiable outputs.
     """
-    def __init__(self, model, max_shapes, coarse_bucket_size):
+    def __init__(self, model, max_shapes, coarse_bucket_size, *, compatible=True, scheduling=False):
+        self.compatible = compatible
+        from experiments.replay_capacity import SavingsScheduler, TrainingRetirement
+        self.retirement=TrainingRetirement() if scheduling else None
+        self.scheduler = SavingsScheduler(lambda k:(k[0],k[2:],k[1]==0),lambda k:(k[1],),
+            lambda k:k[0][0][2][0]*(k[0][0][2][1]+k[1])) if scheduling else None
+        self.compatible_hits = 0
         self.model, self.max_shapes = model, max_shapes
         self.coarse_bucket_size = coarse_bucket_size
         self.graphs = {}; self.recent = deque(maxlen=32); self.calls = self.hits = 0
+    def step_boundary(self):
+        if self.retirement:self.retirement.step_boundary(self.graphs)
+
     def __call__(self, tokens, fine, rows, masks, ablate, prepared=None, *, emission_count, identity_rows=False):
         self.calls += 1
         slots = self.model.coarse_slots(emission_count, tokens.size(1), self.coarse_bucket_size)
@@ -265,22 +275,44 @@ class SelectedGraphs:
         # would turn eager grad=None projection parameters into AdamW updates).
         inputs = (tokens, fine, rows, masks, *((prepared or ()) if slots else ()))
         key = (tuple((x.device, x.dtype, x.shape, x.stride(), x.requires_grad) for x in inputs), slots, ablate, identity_rows)
+        request_key=key
+        if self.scheduler:self.scheduler.observe(key)
         seen = self.recent.count(key) >= 3; self.recent.append(key)
         eligible = (self.model.training and torch.is_grad_enabled() and fine.is_cuda
                     and torch.is_autocast_enabled('cuda') and torch.get_autocast_dtype('cuda') == torch.bfloat16)
+        if eligible and self.compatible and key not in self.graphs:
+            from experiments.replay_capacity import smallest_compatible
+            def signature(k):return (k[0],k[2:],k[1] == 0)
+            larger=smallest_compatible(self.graphs,signature(key),(slots,),
+                                      signature,lambda k:(k[1],),lambda k:k[1])
+            if (larger is not None and self.scheduler and len(self.graphs)<self.max_shapes
+                    and self.scheduler.clock%32==0 and self.scheduler.requests.count(key)>=32
+                    and self.scheduler.plan(key,self.graphs,{k:1 for k in self.graphs}) is not None):
+                larger=None
+            if larger is not None:
+                key=larger
+                self.compatible_hits += 1
+        if eligible and seen and self.scheduler and len(self.graphs)>=self.max_shapes and request_key not in self.graphs:
+            self.retirement.propose(request_key,self.graphs,self.scheduler)
         if eligible and key not in self.graphs and seen and len(self.graphs) < self.max_shapes:
+            capture_started=time.perf_counter()
             resources = attention_resources([self.model.stages[1]], slots, fine.device) if slots else []
             if self.model.post is not None:
                 resources += attention_resources([self.model.post], tokens.size(1), fine.device)
             region = SelectedRegion(self.model, slots, ablate, identity_rows)
             self.graphs[key] = (capture_region(region, inputs), resources, region)
+            if self.scheduler:self.scheduler.captured((time.perf_counter()-capture_started)*1000)
         if eligible and key in self.graphs:
             self.hits += 1
             replay, _, region = self.graphs[key]
+            begin=self.scheduler.start() if self.scheduler else None
             costs = replay(*inputs)
+            if self.scheduler:self.scheduler.finish(begin,key,True)
             return region.scores, costs
         # Ordinary coarse calls avoid retaining overlapping stage and region pools.
+        begin=self.scheduler.start() if self.scheduler else None
         scores, costs = self.model._packed_route_objective(tokens, fine, rows, masks,
             lambda i, x: self.model.stages[i](x), ablate, slots=slots,
             prepared=prepared, identity_rows=identity_rows)
+        if self.scheduler:self.scheduler.finish(begin,request_key,False)
         return scores.detach(), costs

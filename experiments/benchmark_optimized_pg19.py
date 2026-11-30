@@ -93,6 +93,7 @@ def parse_args(argv=None):
     p.add_argument('--layout',choices=['baseline','hierarchy'],required=True)
     p.add_argument('--arm',choices=['control','optimized'],required=True)
     p.add_argument('--reference-run')
+    p.add_argument('--use-reference-architecture',action='store_true',help='Preserve reference scale depths, post layers and group size')
     p.add_argument('--checkpoint',help='Explicit weights file; omit for seeded initialization')
     p.add_argument('--input-mode',choices=['resident','windows','pinned'],default='windows')
     p.add_argument('--resident-batches',type=int,default=16)
@@ -112,18 +113,29 @@ def parse_args(argv=None):
     p.add_argument('--coarse-cache',type=int,default=2)
     p.add_argument('--coarse-bucket-size',type=int,default=4096)
     p.add_argument('--coarse-admission-delay',type=int,default=256)
+    p.add_argument('--reward-cache-policy',choices=['legacy','retained','coverage'],default='retained')
     p.add_argument('--reward-cache',type=int,default=16)
     p.add_argument('--reward-cache-gib',type=float,default=16.)
     p.add_argument('--reward-admission-hits',type=int)
     p.add_argument('--selected-replay',action=argparse.BooleanOptionalAction,default=True)
     p.add_argument('--routing-metadata',action=argparse.BooleanOptionalAction,default=True)
+    p.add_argument('--fused-regions',action=argparse.BooleanOptionalAction,default=True)
     p.add_argument('--profile-steps',type=int,default=0)
+    p.add_argument('--emission-schedule',type=float,nargs='+',help='Forced emission anchors for a gradual distribution-shift benchmark')
+    p.add_argument('--emission-noise',type=float,default=0.,help='Seeded uniform probability fluctuation half-width')
+    p.add_argument('--transition-steps',type=int,default=100)
+    p.add_argument('--phase-steps',type=int,default=100)
+    p.add_argument('--final-hold-steps',type=int,help='Override the last anchor hold length')
+    p.add_argument('--preflight-cycles',type=int,default=1,help='Repeat sparse/dense phases to test policy shifts')
     p.add_argument('--preflight-only',action='store_true',help='Sampled -> near-full -> full emission optimizer/memory checks')
     p.add_argument('--nvml-index',type=int,default=0)
     p.add_argument('--nvml-interval',type=float,default=.05)
     p.add_argument('--seed',type=int,default=1234)
     p.add_argument('--output',required=True,help='New JSON result path')
     a=p.parse_args(argv)
+    if not 0 <= a.emission_noise <= 1:p.error('Emission noise must be in [0,1]')
+    if a.final_hold_steps is not None and a.final_hold_steps<1:p.error('Final hold must be positive')
+    if a.preflight_only and a.emission_schedule:p.error('Choose preflight or emission schedule')
     if a.steps<500 and not a.preflight_only:p.error('Use at least500 measured steps for the utilization target')
     if min(a.warmup,a.rounds,a.cpu_threads,a.resident_batches)<1:p.error('Warmup, rounds, workers, and resident batches must be positive')
     if not 0<=a.emit_prob<=1:p.error('Emission probability must be in[0,1]')
@@ -156,16 +168,20 @@ def main():
     output.parent.mkdir(parents=True,exist_ok=True)
     reference=Path(args.reference_run)
     config=argparse.Namespace(**json.loads((reference/'config.json').read_text()))
-    config.layers_per_scale=[[4]] if args.layout=='baseline' else [[2,2]]
-    config.batch_size=8;config.length=32768;config.group_size=8
+    if not args.use_reference_architecture:
+        config.layers_per_scale=[[4]] if args.layout=='baseline' else [[2,2]]
+    config.batch_size=8;config.length=32768
+    if not args.use_reference_architecture:config.group_size=8
     config.width=64;config.head_dim=32;config.attention_window=128;config.mlp_ratio=4
     config.pooling='projected-residual-attention';config.scale_integration='film'
-    config.post_fine_layers=0;config.compile=True
+    if not args.use_reference_architecture:config.post_fine_layers=0
+    config.compile=True
+    config.fused_regions=args.fused_regions
     config.single_route_ntp=config.deduplicate_routes=args.layout=='hierarchy'
     config.seed=args.seed
     # Preserve seeded initialization before setting the execution worker count.
     torch.manual_seed(args.seed)
-    name='4' if args.layout=='baseline' else '2-2'
+    name='-'.join(map(str,config.layers_per_scale[0]))
     model=models(config,torch.device('cuda'))[name].train()
     if args.checkpoint:model.load_state_dict(torch.load(args.checkpoint,map_location='cuda',weights_only=True)[name])
     torch.set_num_threads(args.cpu_threads)
@@ -174,7 +190,7 @@ def main():
                       coarse_bucket_size=args.coarse_bucket_size,reward_cache=args.reward_cache,
                       bucket_reward_rows=True,reward_cache_gib=args.reward_cache_gib,
                       coarse_admission_delay=args.coarse_admission_delay,
-                      reward_admission_hits=args.reward_admission_hits)
+                      reward_admission_hits=args.reward_admission_hits, reward_cache_policy=args.reward_cache_policy)
     if args.arm=='optimized' and args.layout=='hierarchy':graph_kwargs['selected_replay']=args.selected_replay
     if args.arm=='optimized' and args.layout=='baseline':
         from experiments.region_graph import WholeModelGraphs
@@ -196,7 +212,7 @@ def main():
     if args.layout=='hierarchy' and args.policy=='fixed':
         for _ in range(args.resident_batches):
             masks=torch.rand((8,args.unique_routes,32768),device='cuda',generator=local)<args.emit_prob
-            fixed.append(masks[:,torch.arange(8,device='cuda')%args.unique_routes])
+            fixed.append(masks[:,torch.arange(config.group_size,device='cuda')%args.unique_routes])
     # Sampling RNG is independent of initialization, input staging, and fixed-mask generation.
     torch.manual_seed(args.seed+2)
     metrics_class=legacy_metrics_class() if args.logging_style=='legacy' else Metrics
@@ -223,7 +239,7 @@ def main():
             if args.layout=='baseline' and args.arm=='optimized':result=runtime(tokens)
             else:
                 actions=override if override is not None else (fixed[(global_step-1)%len(fixed)] if fixed else None)
-                result=model(tokens,8,actions=(actions,) if actions is not None else None,stage_backbone=runtime)
+                result=model(tokens,config.group_size,actions=tuple(actions for _ in model.gates) if actions is not None else None,stage_backbone=runtime)
         with tag('backward'):result['loss'].backward()
         if logging:
             with tag('logging'):
@@ -237,21 +253,26 @@ def main():
         compact=dict(loss=result['loss'].detach(),byte_loss=result['byte_loss'].detach())
         del result
         with tag('optimizer'):optimizer.step()
+        if hasattr(runtime,'step_boundary'):runtime.step_boundary()
         if pinned:pinned.mark_consumed()
         if args.checkpoint_every and global_step%args.checkpoint_every==0:
             with tag('checkpoint'):save_weights(checkpoint_dir,{name:model})
         return compact
 
     def stats():return runtime.stats() if hasattr(runtime,'stats') else {}
+    def compiler_stats():
+        from torch._dynamo.utils import counters
+        return {group:dict(counters[group]) for group in ('stats','aot_autograd','inductor')}
+
     hardware=dict(torch=torch.__version__,cuda=torch.version.cuda,gpu=torch.cuda.get_device_name(0),
                   device_GiB=torch.cuda.get_device_properties(0).total_memory/2**30,cpu_threads=torch.get_num_threads())
     sources={str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in
              [Path(__file__),Path('experiments/backbone_graph.py'),Path('experiments/experiment.py'),
-              Path('experiments/region_graph.py'),Path('experiments/input_pipeline.py'),
+              Path('model/fused_regions.py'),Path('experiments/region_graph.py'),Path('experiments/replay_capacity.py'),Path('experiments/input_pipeline.py'),
               Path('experiments/policy_graph.py'),
               Path('model/attention_hierarchy.py'),Path('model/routed.py'),Path('model/route_dedup.py'),Path('model/pooling.py')]}
     report=dict(arguments=vars(args),config=vars(config),hardware=hardware,source_sha256=sources,
-                requested_group=8,native_group=1 if args.layout=='baseline' else 8,
+                requested_group=config.group_size,native_group=1 if args.layout=='baseline' else config.group_size,
                 target_gpu_utilization_pct=95.,window_steps=args.steps,rounds=[],status='running',
                 timing_note='CUDA-event intervals include stream idle gaps; they are not kernel busy time. NVML has a driver rolling utilization window.')
     report['reference_config_sha256']=hashlib.sha256((reference/'config.json').read_bytes()).hexdigest()
@@ -259,9 +280,13 @@ def main():
     try:
         if args.preflight_only:
             phases=[]
-            probabilities=[(.25,args.warmup),(.999,16),(1.,16)] if args.layout=='hierarchy' else [(None,args.warmup),(None,16)]
+            # Populate distinct selected/reward pools before dense fallback;
+            # a single sampled shape followed by full emission missed this.
+            probabilities=[(.15,args.warmup),(.25,16),(.5,16),(.75,16),(.999,16),(1.,16)] if args.layout=='hierarchy' else [(None,args.warmup),(None,16)]
+            if args.preflight_cycles < 1:raise ValueError('positive preflight cycles required')
+            probabilities = probabilities * args.preflight_cycles
             for probability,count in probabilities:
-                masks=None if probability is None else torch.rand((8,8,32768),device='cuda',generator=local)<probability
+                masks=None if probability is None else torch.rand((8,config.group_size,32768),device='cuda',generator=local)<probability
                 torch.cuda.reset_peak_memory_stats()
                 for _ in range(count):last=step(masks)
                 torch.cuda.synchronize()
@@ -269,12 +294,64 @@ def main():
                                    peak_allocated_GiB=torch.cuda.max_memory_allocated()/2**30,
                                    peak_reserved_GiB=torch.cuda.max_memory_reserved()/2**30,replay=stats()))
             report.update(status='preflight_passed',preflight=phases)
+        elif args.emission_schedule:
+            if args.layout != 'hierarchy' or any(not 0 <= p <= 1 for p in args.emission_schedule):
+                raise ValueError('hierarchy emission anchors must be in [0,1]')
+            if min(args.transition_steps,args.phase_steps) < 1:raise ValueError('positive phase lengths required')
+            # Identical random numbers on both cache policies; reuse fixtures at
+            # repeated anchors to make the first/final capacity fit comparable.
+            uniforms=[torch.rand((8,config.group_size,32768),device='cuda',generator=local)
+                      for _ in range(args.resident_batches)]
+            import random
+            noise_rng=random.Random(args.seed+7919)
+            noise=[noise_rng.uniform(-args.emission_noise,args.emission_noise)
+                   for _ in range(max(args.phase_steps,args.transition_steps,args.final_hold_steps or 0))]
+            def noisy_probability(index,probability):return min(1.,max(0.,probability+noise[index % len(noise)]))
+            def mask_at(index,probability):return uniforms[index % len(uniforms)] < probability
+            for i in range(args.warmup):last=step(mask_at(i,noisy_probability(i,args.emission_schedule[0])))
+            torch.cuda.synchronize()
+            report['warm_cache']=stats();report['schedule_phases']=[]
+            sampler=NvmlSampler(args.nvml_index,args.nvml_interval);sampler.start()
+            try:
+                segments=[]
+                previous=args.emission_schedule[0]
+                for anchor_index,probability in enumerate(args.emission_schedule):
+                    if anchor_index:
+                        segments.append(('ramp',previous,probability,args.transition_steps))
+                    hold_steps=args.final_hold_steps if anchor_index==len(args.emission_schedule)-1 and args.final_hold_steps else args.phase_steps
+                    segments.append(('hold',probability,probability,hold_steps))
+                    previous=probability
+                report['window_steps']=sum(segment[3] for segment in segments)
+                for phase_index,(kind,start_p,end_p,count) in enumerate(segments):
+                    probabilities=[]
+                    before=stats();events=[];torch.cuda.reset_peak_memory_stats();torch.cuda.synchronize()
+                    begun=time.perf_counter()
+                    for i in range(count):
+                        probability=start_p+(end_p-start_p)*(i+1)/count if kind=='ramp' else end_p
+                        probability=noisy_probability(i,probability);probabilities.append(probability)
+                        begin_event=torch.cuda.Event(enable_timing=True);end_event=torch.cuda.Event(enable_timing=True)
+                        begin_event.record();last=step(mask_at(i,probability));end_event.record()
+                        events.append((begin_event,end_event))
+                    torch.cuda.synchronize();ended=time.perf_counter()
+                    times=[a.elapsed_time(b) for a,b in events]
+                    row=dict(probabilities=probabilities,phase=phase_index,kind=kind,start_probability=start_p,end_probability=end_p,steps=count,
+                             wall_mean_ms=(ended-begun)*1000/count,stream_intervals=statistics_ms(times),
+                             stream_step_ms=times,gpu_utilization_pct=window_average(sampler.samples,begun,ended),
+                             peak_allocated_GiB=torch.cuda.max_memory_allocated()/2**30,
+                             peak_reserved_GiB=torch.cuda.max_memory_reserved()/2**30,
+                             cache_before=before,cache_after=stats())
+                    report['schedule_phases'].append(row)
+                    output.with_suffix('.progress.json').write_text(json.dumps(report,indent=2)+'\n')
+                    print('schedule',phase_index,kind,start_p,end_p,'ms',row['wall_mean_ms'],flush=True)
+            finally:sampler.close()
+            report.update(status='completed',last_loss=float(last['loss'].detach()))
         else:
             begun=time.perf_counter()
             for _ in range(args.warmup):last=step()
             torch.cuda.synchronize()
             report['warmup_seconds']=time.perf_counter()-begun
             report['warm_cache']=stats()
+            report['compiler_after_warmup']=compiler_stats()
             sampler=NvmlSampler(args.nvml_index,args.nvml_interval)
             sampler.start()
             try:
@@ -306,16 +383,38 @@ def main():
                         cache_before=before,cache_after=stats()))
                 report['nvml_error']=sampler.error
             finally:sampler.close()
+            report['compiler_after_timing']=compiler_stats()
             report['last_loss']=float(last['loss'].detach())
             report['last_byte_nll']=float(last['byte_loss'].detach())
             report['target_met_all_rounds']=all(r['target_met'] for r in report['rounds'])
             report['status']='completed'
             if args.profile_steps:
+                # Instrument only the profiler pass; leave timed throughput untouched.
+                import functools
+                def tagged(function, label):
+                    @functools.wraps(function)
+                    def wrapped(*a, **kw):
+                        with torch.profiler.record_function(label):return function(*a, **kw)
+                    return wrapped
+                for attribute in ('encode','prepare_pool','post'):
+                    if hasattr(runtime,attribute):setattr(runtime,attribute,tagged(getattr(runtime,attribute),'region/'+attribute))
+                for attribute in ('selected','reward','result','layout','routing'):
+                    value=getattr(runtime,attribute,None)
+                    if value is not None:
+                        class ProfiledCallable:
+                            def __init__(self,value,label):self.value,self.label=value,label
+                            def __getattr__(self,key):return getattr(self.value,key)
+                            def __call__(self,*a,**kw):
+                                with torch.profiler.record_function(self.label):return self.value(*a,**kw)
+                        setattr(runtime,attribute,ProfiledCallable(value,'region/'+attribute))
+                for attribute in ('_packed_route_objective','_split_result'):
+                    setattr(model,attribute,tagged(getattr(model,attribute),'model/'+attribute))
                 with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,torch.profiler.ProfilerActivity.CUDA],record_shapes=True,profile_memory=True) as profiler:
                     for _ in range(args.profile_steps):step(profile=True)
                     torch.cuda.synchronize()
                 profiler.export_chrome_trace(str(output.with_suffix('.trace.json')))
                 report['profile_steps']=args.profile_steps
+                output.with_suffix('.profile.txt').write_text(profiler.key_averages().table(sort_by='self_cpu_time_total',row_limit=60)+'\n'+profiler.key_averages().table(sort_by='self_device_time_total',row_limit=60))
     except Exception as error:
         report.update(status='oom' if isinstance(error,torch.OutOfMemoryError) else 'failed',error=repr(error),
                       replay=stats(),global_optimizer_step=global_step,
