@@ -73,9 +73,9 @@ def training_batches(config, stream, rng, starts=None):
                 return
 
 
-def cosine_lr(step, steps, peak):
+def cosine_lr(step, steps, peak, minimum=0.):
     progress = (step - 1) / max(steps - 1, 1)
-    return peak * (1 + math.cos(math.pi * progress)) / 2
+    return minimum + (peak - minimum) * (1 + math.cos(math.pi * progress)) / 2
 
 
 def tokenizer_parameters(model):
@@ -96,9 +96,35 @@ def tokenizer_parameters(model):
     return [p for module in modules if module is not None for p in module.parameters()]
 
 
+def _gate_output_decay(groups, model, weight_decay):
+    """Split only scalar gate readout weights, preserving their LR group."""
+    if weight_decay is None:
+        return groups
+    if not math.isfinite(weight_decay) or weight_decay < 0:
+        raise ValueError("gate output weight decay must be finite and nonnegative")
+    weights = set()
+    for gate in getattr(model, "gates", ()):
+        output = gate[-1] if isinstance(gate, torch.nn.Sequential) else gate
+        if not isinstance(output, torch.nn.Linear) or output.out_features != 1:
+            raise ValueError("gate output decay requires a scalar linear readout")
+        weights.add(id(output.weight))
+    result = []
+    for group in groups:
+        special = [p for p in group["params"] if id(p) in weights]
+        ordinary = [p for p in group["params"] if id(p) not in weights]
+        if ordinary:
+            result.append(dict(group, params=ordinary))
+        if special:
+            result.append(dict(group, params=special, weight_decay=weight_decay))
+    return result
+
+
 def make_optimizer(model, lr, gate_lr_multiplier=DEFAULT_GATE_LR_MULTIPLIER,
-                   tokenizer_lr_multiplier=None):
+                   tokenizer_lr_multiplier=None, gate_output_weight_decay=None, weight_decay=.01,
+                   fused=None, capturable=False):
     """Separate emission-gate weights, or the whole tokenizer group, from the rest."""
+    if not math.isfinite(weight_decay) or weight_decay < 0:
+        raise ValueError("weight decay must be finite and nonnegative")
     if not math.isfinite(gate_lr_multiplier) or gate_lr_multiplier < 0:
         raise ValueError("gate LR multiplier must be finite and nonnegative")
     if tokenizer_lr_multiplier is not None:
@@ -112,10 +138,9 @@ def make_optimizer(model, lr, gate_lr_multiplier=DEFAULT_GATE_LR_MULTIPLIER,
             (tokenizer if id(parameter) in tokenizer_ids else rest).append(parameter)
         if not tokenizer:
             raise ValueError("tokenizer LR multiplier found no tokenizer parameters")
-        return torch.optim.AdamW([
-            dict(params=rest, lr=lr, lr_multiplier=1.),
-            dict(params=tokenizer, lr=lr * tokenizer_lr_multiplier, lr_multiplier=tokenizer_lr_multiplier),
-        ], lr=lr)
+        groups = [dict(params=rest, lr=lr, lr_multiplier=1.),
+                  dict(params=tokenizer, lr=lr * tokenizer_lr_multiplier, lr_multiplier=tokenizer_lr_multiplier)]
+        return torch.optim.AdamW(_gate_output_decay(groups, model, gate_output_weight_decay), lr=lr, weight_decay=weight_decay, fused=fused, capturable=capturable)
     gate_ids = {id(p) for gate in getattr(model, "gates", ()) for p in gate.parameters()}
     gate, rest = [], []
     for parameter in model.parameters():
@@ -123,12 +148,27 @@ def make_optimizer(model, lr, gate_lr_multiplier=DEFAULT_GATE_LR_MULTIPLIER,
     groups = [dict(params=rest, lr=lr, lr_multiplier=1.)]
     if gate:
         groups.append(dict(params=gate, lr=lr * gate_lr_multiplier, lr_multiplier=gate_lr_multiplier))
-    return torch.optim.AdamW(groups, lr=lr)
+    return torch.optim.AdamW(_gate_output_decay(groups, model, gate_output_weight_decay), lr=lr, weight_decay=weight_decay, fused=fused, capturable=capturable)
+
+
+def optimizer_step(model, optimizer, max_grad_norm=None):
+    """Clip the accumulated global model gradient before AdamW updates."""
+    norm = None
+    if max_grad_norm is not None:
+        if not math.isfinite(max_grad_norm) or max_grad_norm <= 0:
+            raise ValueError("max gradient norm must be finite and positive")
+        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+    optimizer.step()
+    return norm
 
 
 def set_learning_rate(optimizer, lr):
     for group in optimizer.param_groups:
-        group["lr"] = lr * group["lr_multiplier"]
+        value = lr * group["lr_multiplier"]
+        if isinstance(group["lr"], torch.Tensor):
+            group["lr"].fill_(value)
+        else:
+            group["lr"] = value
 
 
 def learning_rate_metrics(config, lr):
@@ -157,23 +197,50 @@ def models(config, device):
             raise ValueError("each scale must have positive depth")
         if len(layers) > 3:
             raise ValueError("the attention hierarchy supports one, two or three scales")
+        layer_widths = getattr(config, "layer_widths", None)
+        coarse_width = getattr(config, "coarse_width", None)
+        if coarse_width is not None and (len(layers) != 2 or layer_widths):
+            raise ValueError("--coarse-width requires a two-scale hierarchy")
         name = "-".join(map(str, layers))
+        if layer_widths:
+            if tuple(layers) != (len(layer_widths),):
+                raise ValueError("--layer-widths requires a matching single baseline depth")
+            name += "-widths-" + "-".join(map(str, layer_widths))
+        if coarse_width is not None:
+            name += f"-widths-{config.width}-{coarse_width}"
         if name in models_by_name:
             raise ValueError(f"duplicate model specification {name}")
         if config.width % config.head_dim:
             raise ValueError("head dimension must divide width")
         from model.multiscale_attention import MultiscaleAttentionHierarchy
         constructor = MultiscaleAttentionHierarchy if len(layers) == 3 else AttentionHierarchy
+        if layer_widths:
+            from functools import partial
+            from model.variable_width_attention import VariableWidthAttentionBaseline
+            constructor = partial(VariableWidthAttentionBaseline, widths=layer_widths)
         model = constructor(
             layers, dim=config.width, heads=config.width // config.head_dim,
             window=getattr(config, "attention_window", 128), mlp_ratio=getattr(config, "mlp_ratio", 4),
             lambda_byte=config.lambda_byte, lambda_route=config.lambda_route,
+            rl_objective=getattr(config, "rl_objective", "reinforce"),
+            gate_policy_link=getattr(config, "gate_policy_link", "sigmoid"),
+            policy_temperature=getattr(config, "policy_temperature", 1.),
+            value_loss=getattr(config, "value_loss", "mse"),
+            route_flip_probability=getattr(config, "route_flip_probability", None),
+            value_exclude_reference=getattr(config, "value_exclude_reference", False),
+            route_exclude_reference=getattr(config, "route_exclude_reference", False),
+            deterministic_ntp_route=getattr(config, "deterministic_ntp_route", False),
+            value_huber_delta=getattr(config, "value_huber_delta", 1.),
             lambda_count_advantage=getattr(config, "lambda_count_advantage", 0.),
             lambda_emit=getattr(config, "lambda_emit", 0.),
+            emit_penalty_power=getattr(config, "emit_penalty_power", 1),
+            lambda_gate_confidence=getattr(config, "lambda_gate_confidence", 0.),
+            gate_confidence_bound=getattr(config, "gate_confidence_bound", 4.),
             token_count_penalty=getattr(config, "token_count_penalty", False),
             init_emit_prob=getattr(config, "init_emit_prob", 0.2),
             emission_gate=getattr(config, "emission_gate", "linear"),
             gate_weight_limit=getattr(config, "gate_weight_limit", 4.),
+            coarse_dim=coarse_width,
             pooling_factory=POOLING_METHODS[getattr(config, "pooling", "mean")],
             routing_decay=getattr(config, "routing_decay", 1.0),
             count_modulated_advantage=getattr(config, "count_modulated_advantage", False),
@@ -181,11 +248,21 @@ def models(config, device):
             count_standardized_advantage=getattr(config, "count_standardized_advantage", False),
             efficiency_temperature=getattr(config, "efficiency_temperature", 8.),
             efficiency_normalization=getattr(config, "efficiency_normalization", "mean"),
-            scale_integration=getattr(config, "scale_integration", "film"),
+            scale_integration=(getattr(config, "scale_integration", None) or
+                               ("concat" if coarse_width is not None and coarse_width != config.width else "film")),
             post_depth=getattr(config, "post_fine_layers", 0)).to(device)
+        if getattr(config, "scale_integration", None) == "film" and getattr(model, "merge", None) is not None:
+            model.merge.use_compile = bool(getattr(config, "compile", False))
         model.deduplicate_routes = getattr(config, "deduplicate_routes", False)
         model.single_route_ntp = getattr(config, "single_route_ntp", False)
         model.optimize_routes = getattr(config, "optimize_routes", False)
+        if getattr(config, "deterministic_ntp_route", False):
+            if not model.single_route_ntp or not model.route_exclude_reference or len(model.gates)!=1:
+                raise ValueError("deterministic NTP requires single-route NTP, reference exclusion, one gate")
+            model.gates[0].reset_parameters()
+            with torch.no_grad():
+                probability = config.init_emit_prob
+                model.gates[0].bias.fill_(math.log(probability / (1 - probability)))
         if getattr(config, "fused_regions", True):
             from model.fused_regions import enable_fused_regions
             enable_fused_regions(model)
@@ -196,6 +273,8 @@ def models(config, device):
 
 
 def score(model, tokens, config, **kwargs):
+    if not getattr(model, "training", True):
+        kwargs.setdefault("threshold", None if getattr(config, "stochastic_evaluation", False) else 0.5)
     return model(tokens, config.group_size, **kwargs)
 
 
@@ -358,7 +437,8 @@ def evaluate_models(config, instances, reference, device):
     diagnostics = getattr(config, "routing_diagnostics", True)
     starts = reference["starts"]
     lengths = reference.get("lengths", [min(config.length, len(stream) - start) for start in starts])
-    report = dict(split=config.eval_split, windows=len(starts), window_length=config.length,
+    report = dict(emission_policy="stochastic" if getattr(config, "stochastic_evaluation", False) else "threshold-0.5",
+                  split=config.eval_split, windows=len(starts), window_length=config.length,
                   bytes_scored=sum(lengths),
                   models={}, at_initialization={}, comparisons={})
     for name, model in instances.items():
@@ -418,6 +498,12 @@ def save_weights(out, instances, filename="weights.pt"):
 
 
 def train(config, out, device):
+    minimum_lr = getattr(config, "min_lr", 0.)
+    if not math.isfinite(minimum_lr) or not 0 <= minimum_lr <= config.lr:
+        raise ValueError("min LR must be finite and between zero and peak LR")
+    max_grad_norm = getattr(config, "max_grad_norm", None)
+    if max_grad_norm is not None and (not math.isfinite(max_grad_norm) or max_grad_norm <= 0):
+        raise ValueError("max gradient norm must be finite and positive")
     config.gate_lr_multiplier = getattr(config, "gate_lr_multiplier", DEFAULT_GATE_LR_MULTIPLIER)
     config.tokenizer_lr_multiplier = getattr(config, "tokenizer_lr_multiplier", None)
     if config.tokenizer_lr_multiplier is not None:
@@ -438,6 +524,11 @@ def train(config, out, device):
     if microbatch_size is not None and not 1 <= microbatch_size <= config.batch_size:
         raise ValueError("microbatch size must be between 1 and batch size")
     execution_batch = microbatch_size or config.batch_size
+    full_step_replay = getattr(config, "cuda_graph_train_step", False)
+    if full_step_replay and (microbatch_size is not None or max_grad_norm is not None or not getattr(config, "drop_book_tails", False)
+                             or not getattr(config, "compile_whole_baseline", False)
+                             or any(len(layers) != 1 for layers in config.layers_per_scale)):
+        raise ValueError("complete-step replay requires a whole-compiled baseline, full training windows/batches, and no microbatching or clipping")
     use_graph = getattr(config, "cuda_graph_backbone", False)
     coarse_cache = getattr(config, "coarse_graph_cache", None)
     if coarse_cache is None:
@@ -476,6 +567,9 @@ def train(config, out, device):
         if per_epoch == 0:
             raise ValueError("no complete training batch available")
         config.steps = per_epoch * config.epochs
+    schedule_steps = getattr(config, "cosine_schedule_steps", None) or config.steps
+    if schedule_steps < config.steps:
+        raise ValueError("cosine schedule steps must cover the requested training steps")
     torch.manual_seed(config.seed)
     instances = models(config, device)
     cpu_threads = getattr(config, "cpu_threads", None)
@@ -483,6 +577,8 @@ def train(config, out, device):
         if cpu_threads < 1:
             raise ValueError("CPU thread count must be positive")
         torch.set_num_threads(cpu_threads)
+    if microbatch_size and getattr(config, "lambda_emit", 0.) and getattr(config, "emit_penalty_power", 1) != 1:
+        raise ValueError("squared mean-probability penalty requires an unsplit batch")
     if microbatch_size and getattr(config, "lambda_emit", 0.) and any(
             len(getattr(model, "gates", ())) > 1 for model in instances.values()):
         raise ValueError("microbatching the mean-probability penalty currently requires a single gate")
@@ -493,7 +589,10 @@ def train(config, out, device):
     with (out / "config.json").open("x") as file:
         json.dump(vars(config), file, indent=2)
         file.write("\n")
-    opts = {name: make_optimizer(model, config.lr, config.gate_lr_multiplier, config.tokenizer_lr_multiplier)
+    opts = {name: make_optimizer(model, config.lr, config.gate_lr_multiplier, config.tokenizer_lr_multiplier,
+                                 getattr(config, "gate_output_weight_decay", None),
+                                 weight_decay=getattr(config, "weight_decay", .01),
+                                 fused=True if full_step_replay else None, capturable=full_step_replay)
             for name, model in instances.items()}
     heldout = open_bytes(config.data, config.eval_split)
     starts = (list(range(0, len(heldout), config.length)) if config.full_validation else
@@ -513,7 +612,12 @@ def train(config, out, device):
     for name, model in instances.items():
         model.train()
         graphs[name] = {}
-        if forward_replay and not model.gates:
+        if getattr(config, "compile_whole_baseline", False):
+            if model.gates or forward_replay or use_graph:
+                raise ValueError("whole baseline compile requires a baseline and no manual replay")
+            from experiments.compiled_baseline import compile_baseline
+            execution_models[name] = compile_baseline(model, config.length)
+        elif forward_replay and not model.gates:
             from experiments.region_graph import WholeModelGraphs
             graphs[name]["whole_model"] = WholeModelGraphs(model)
             execution_models[name] = graphs[name]["whole_model"]
@@ -534,12 +638,18 @@ def train(config, out, device):
     if getattr(config, "pinned_input", False):
         from experiments.input_pipeline import PinnedWindowLoader
         loader = PinnedWindowLoader(train_bytes, config.batch_size, config.length, device)
+    step_engines = {}
+    tail_steps = getattr(config, "loss_tail_steps", 0)
+    if tail_steps < 0:raise ValueError("loss-tail-steps must be nonnegative")
+    tail_sums = {n: torch.zeros((), device=device, dtype=torch.float64) for n in instances} if tail_steps else {}
+    tail_counts = {n: 0 for n in instances}
     training_started = time.perf_counter()
     with (out / "training.jsonl").open("w") as log:
         for step, batch in enumerate(training_batches(config, train_bytes, rng, train_starts), 1):
-            lr = cosine_lr(step, config.steps, config.lr) if config.cosine else config.lr
-            for opt in opts.values():
-                opt.zero_grad(set_to_none=True)
+            lr = cosine_lr(step, schedule_steps, config.lr, minimum_lr) if config.cosine else config.lr
+            for name, opt in opts.items():
+                if name not in step_engines:
+                    opt.zero_grad(set_to_none=True)
                 set_learning_rate(opt, lr)
             # The short final corpus window participates in the same update.
             by_length = {}
@@ -557,20 +667,32 @@ def train(config, out, device):
                     for offset in range(0, len(tokens), execution_batch):
                         part = tokens[offset:offset + execution_batch]
                         with autocast(device):
-                            if part.shape == batch_shape:
+                            if full_step_replay:
+                                if part.shape != batch_shape:
+                                    raise ValueError("complete-step replay received an unexpected batch shape")
+                                if name not in step_engines:
+                                    from experiments.static_baseline_step import StaticBaselineStep
+                                    step_engines[name] = StaticBaselineStep(model, execution_models[name], opts[name], part)
+                                result = step_engines[name](part)
+                            elif part.shape == batch_shape:
                                 result = score(execution_models[name], part, config, **execution_kwargs[name])
                             else:
                                 result = score(model, part, config)
                         processed[name] += len(part)
-                        backward_microbatch(result["loss"], model, weight=len(part) / len(batch),
-                                            more_microbatches=processed[name] < len(batch))
+                        if not full_step_replay:
+                            backward_microbatch(result["loss"], model, weight=len(part) / len(batch),
+                                                more_microbatches=processed[name] < len(batch))
+                        if tail_steps and step > config.steps - tail_steps:
+                            tail_sums[name].add_(result.get("ntp_loss", result["byte_loss"]).detach().double() * len(part))
+                            tail_counts[name] += len(part)
                         if logging:
                             metrics[name].add(result, part)
                         del result
                 if loader is not None:
                     loader.mark_consumed()
-            for opt in opts.values():
-                opt.step()
+            for name, opt in opts.items():
+                if not full_step_replay:
+                    optimizer_step(instances[name], opt, getattr(config, "max_grad_norm", None))
             for runtime in graphs.values():
                 backbone=runtime.get("stage_backbone")
                 if backbone is not None:backbone.step_boundary()
@@ -602,6 +724,8 @@ def train(config, out, device):
         for key in ("stage_backbone", "whole_model"):
             if key in runtime:
                 runtime[key].clear()
+    if tail_steps:
+        save_json(out / "training-tail.json", dict(steps=min(tail_steps, config.steps), models={n: float(tail_sums[n] / tail_counts[n]) for n in instances}))
     return evaluate_models(config, instances, reference, device)
 
 
@@ -613,7 +737,11 @@ def main():
     for command in (training, evaluation):
         command.add_argument("--output", required=True, help="directory for weights, routes and metrics")
         command.add_argument("--compile", action=argparse.BooleanOptionalAction, default=None, help="compile the byte readout and loss")
+        command.add_argument("--stochastic-evaluation", action="store_true",
+                             help="sample validation emissions instead of default deterministic p>=0.5")
         command.add_argument("--device", default="auto", choices=["auto", "cuda"])
+    training.add_argument("--cuda-graph-train-step", action="store_true", help="capture complete static baseline forward/backward/fused-AdamW step; requires whole-baseline compile and full batches")
+    training.add_argument("--compile-whole-baseline", action="store_true", help="compile the complete fixed-shape baseline and byte CE; validation uses the native model")
     training.add_argument("--cuda-graph-backbone", action=argparse.BooleanOptionalAction, default=None,
                           help="replay captured attention stages on full training batches")
     training.add_argument("--cuda-graph-forward", action="store_true",
@@ -626,7 +754,7 @@ def main():
     training.add_argument("--coarse-replay-delay", type=int, default=0)
     training.add_argument("--coarse-bucket-size", type=int, default=128)
     training.add_argument("--reward-graph-cache-gib", type=float)
-    training.add_argument("--reward-cache-policy", choices=["legacy", "retained", "coverage"], default="retained")
+    training.add_argument("--reward-cache-policy", choices=["legacy", "retained", "coverage", "bucket"], default="retained")
     training.add_argument("--reward-graph-cache", type=int)
     training.add_argument("--reward-graph-admission-hits", type=int,
                           help="recent occurrences before reward capture; omitted preserves existing admission policy")
@@ -652,12 +780,18 @@ def main():
                           help="retain diagnostic weight snapshots every N steps (default disabled)")
     training.add_argument("--architecture", choices=["attention"], default="attention",
                           help="only the SWA attention hierarchy is active; GDN, conv and hybrid models are archived")
-    training.add_argument("--scale-integration", choices=["concat", "film"], default=None,
+    training.add_argument("--scale-integration", choices=["concat", "film", "slot-flex", "slot-direct"], default=None,
                           help="coarse-to-fine integration (default film)")
+    training.add_argument("--coarse-width", type=int, help="coarse channel width for a two-scale hierarchy; fine/post width follows --width")
+    training.add_argument("--layer-widths", type=int, nargs="+", help="per-block widths for a single-scale baseline; normalized linear projections at width changes")
     training.add_argument("--attention-window", type=int, default=128)
     training.add_argument("--post-fine-layers", type=int, default=0,
                           help="byte-resolution blocks applied after coarse-to-fine fusion (default 0)")
     training.add_argument("--mlp-ratio", type=int, default=4)
+    training.add_argument("--max-grad-norm", type=float, default=None,
+                          help="clip global model gradient L2 norm before each optimizer step (default disabled)")
+    training.add_argument("--gate-output-weight-decay", type=float, default=None,
+                          help="override AdamW decay for each gate's final projection weight only (default 0.01)")
     training.add_argument("--gate-lr-multiplier", type=float, default=DEFAULT_GATE_LR_MULTIPLIER,
                           help="emission-gate learning rate relative to the model (default 0.1), including cosine decay")
     training.add_argument("--tokenizer-lr-multiplier", type=float,
@@ -674,6 +808,9 @@ def main():
     training.add_argument("--count-modulated-advantage", action="store_true",
                           help="scale positive reward advantages by LOO/own discounted emission counts; replaces token penalties")
     training.add_argument("--lambda-count-advantage", type=float, help="undiscounted token-count advantage weight (default 0.01, or 0 when another emission penalty is selected)")
+    training.add_argument("--lambda-gate-confidence", type=float, default=0., help="weight of mean squared policy-logit excess above the bound")
+    training.add_argument("--gate-confidence-bound", type=float, default=4., help="absolute policy-logit bound for confidence penalty")
+    training.add_argument("--emit-penalty-power", type=int, choices=[1, 2], default=1, help="power of the eligible-position mean emission probability")
     training.add_argument("--lambda-emit", type=float, default=0., help="direct loss weight on mean emission probability")
     training.add_argument("--token-count-penalty", action="store_true", help="add each route's normalized emitted count to every byte routing cost")
     training.add_argument("--init-emit-prob", type=float)
@@ -687,7 +824,21 @@ def main():
     training.add_argument("--head-dim", type=int, default=32)
     training.add_argument("--lambda-byte", type=float, default=1.)
     training.add_argument("--routing-decay", type=float, help="per-byte routing discount in [0, 1]")
-    training.add_argument("--lambda-route", type=float, default=1.)
+    training.add_argument("--gate-policy-link", choices=["sigmoid", "sinh-sigmoid", "asinh-sigmoid"], default="sigmoid")
+    training.add_argument("--rl-objective", choices=["reinforce", "action-value"], default="reinforce")
+    training.add_argument("--policy-temperature", type=float, default=1.,
+                          help="Boltzmann beta for action-value sampling: sigmoid(utility / beta)")
+    training.add_argument("--deterministic-ntp-route", action="store_true", help="threshold NTP route, independent stochastic RL routes, standard linear gate initialization")
+    training.add_argument("--route-exclude-reference", action="store_true",
+                          help="exclude byte-NTP reference from correlated REINFORCE; group-size includes reference")
+    training.add_argument("--value-exclude-reference", action="store_true",
+                          help="exclude byte-NTP route zero from correlated value comparisons; group-size includes reference")
+    training.add_argument("--route-flip-probability", type=float, default=None,
+                          help="training routes 1..G-1 flip on-policy route zero with this per-bit probability")
+    training.add_argument("--value-loss", choices=["mse", "huber"], default="mse")
+    training.add_argument("--value-huber-delta", type=float, default=1.)
+    training.add_argument("--lambda-route", "--lambda-value", dest="lambda_route", type=float, default=1.,
+                          help="routing loss weight (lambda_v for action-value)")
     training.add_argument("--data", default=str(ROOT / "data/wikitext-103/bytes"))
     training.add_argument("--eval-split", choices=["validation", "test"], default="validation")
     training.add_argument("--length", type=int, default=8192)
@@ -697,7 +848,9 @@ def main():
     duration = training.add_mutually_exclusive_group()
     duration.add_argument("--steps", type=int, default=1000)
     duration.add_argument("--epochs", type=int, help="shuffle nonoverlapping windows once per epoch")
-    training.add_argument("--cosine", action="store_true", help="decay LR from --lr to zero over the full run")
+    training.add_argument("--cosine-schedule-steps", type=int,
+                          help="optional cosine horizon for a truncated diagnostic run (default training steps)")
+    training.add_argument("--cosine", action="store_true", help="decay LR from --lr to --min-lr over the full run")
     training.add_argument("--within-book", action="store_true", help="tile each book independently using split offsets")
     training.add_argument("--drop-book-tails", action="store_true",
                           help="train on full within-book windows and full batches; keep all validation bytes")
@@ -706,10 +859,13 @@ def main():
                           help="evaluate initialization and three routing controls on the held-out split")
     training.add_argument("--batch-size", type=int, default=1, help="independent byte windows per step")
     training.add_argument("--eval-windows", type=int, default=4)
-    training.add_argument("--checkpoint-every", type=int, default=250, help="replace weights.pt every N completed optimizer steps")
-    training.add_argument("--log-every", type=int, default=10)
+    training.add_argument("--loss-tail-steps", type=int, default=0, help="opt-in mean byte NTP over the final N updates")
+    training.add_argument("--checkpoint-every", type=int, default=1000, help="replace weights.pt every N completed optimizer steps")
+    training.add_argument("--log-every", type=int, default=200)
     training.add_argument("--log-details-every", type=int, default=0,
                           help="training token-length histogram interval; 0 disables training histograms")
+    training.add_argument("--min-lr", type=float, default=0., help="cosine decay endpoint (default zero)")
+    training.add_argument("--weight-decay", type=float, default=.01, help="AdamW decay for all parameters (default 0.01)")
     training.add_argument("--lr", type=float, default=3e-4)
     training.add_argument("--seed", type=int, default=1234)
     args = parser.parse_args()
@@ -718,11 +874,11 @@ def main():
     out = Path(args.output)
     device = torch.device("cuda")
     if args.command == "train":
-        if (args.count_modulated_advantage or args.count_standardized_advantage) and args.lambda_count_advantage is None:
+        if (args.rl_objective == "action-value" or args.count_modulated_advantage or args.count_standardized_advantage) and args.lambda_count_advantage is None:
             args.lambda_count_advantage = 0.
         args.lambda_count_advantage = count_advantage_weight(
             args.lambda_count_advantage, args.lambda_emit, args.token_count_penalty)
-        args.scale_integration = args.scale_integration or "film"
+        args.scale_integration = args.scale_integration or ("concat" if args.coarse_width is not None else "film")
         args.pooling = args.pooling or "projected-residual-attention"
         args.emission_gate = args.emission_gate or "mlp"
         args.layers_per_scale = args.layers_per_scale or [[2], [1, 1]]
@@ -738,6 +894,7 @@ def main():
         report = train(args, out, device)
     else:
         config = argparse.Namespace(**json.loads((out / "config.json").read_text()))
+        config.stochastic_evaluation = args.stochastic_evaluation
         if args.compile is not None:
             config.compile = args.compile
         instances = models(config, device)

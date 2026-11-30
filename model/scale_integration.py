@@ -14,17 +14,17 @@ def align_completed(coarse, closed):
 class SkipFusion(nn.Module):
     """Per-scale RMSNorm followed by concatenation and linear projection."""
 
-    def __init__(self, dim):
+    def __init__(self, dim, coarse_dim=None):
         super().__init__()
         self.skip_norm = nn.RMSNorm(dim, eps=1e-5)
-        self.coarse_norm = nn.RMSNorm(dim, eps=1e-5)
-        self.project = nn.Linear(2 * dim, dim, bias=False)
+        self.coarse_norm = nn.RMSNorm(dim if coarse_dim is None else coarse_dim, eps=1e-5)
+        self.project = nn.Linear(dim + (dim if coarse_dim is None else coarse_dim), dim, bias=False)
 
     def forward(self, skip, coarse, closed, ablate=False):
         aligned = align_completed(self.coarse_norm(coarse), closed)
         if ablate:
             aligned = torch.zeros_like(aligned)
-        return self.project(torch.cat((self.skip_norm(skip).expand_as(aligned), aligned), dim=-1))
+        return self.project(torch.cat((self.skip_norm(skip).expand(*aligned.shape[:-1], -1), aligned), dim=-1))
 
 
 class FiLMFusion(nn.Module):
@@ -34,24 +34,39 @@ class FiLMFusion(nn.Module):
     Projection weights use the standard Linear initialization; no zero-init delay.
     """
 
-    def __init__(self, dim):
+    def __init__(self, dim, coarse_dim=None):
         super().__init__()
         self.skip_norm = nn.RMSNorm(dim, eps=1e-5)
-        self.coarse_norm = nn.RMSNorm(dim, eps=1e-5)
-        self.modulation = nn.Linear(dim, 2 * dim, bias=False)
+        self.coarse_norm = nn.RMSNorm(dim if coarse_dim is None else coarse_dim, eps=1e-5)
+        self.modulation = nn.Linear(dim if coarse_dim is None else coarse_dim, 2 * dim, bias=False)
 
     def forward(self, skip, coarse, closed, ablate=False):
-        # Project at patch resolution once, before gathering to fine positions.
-        parameters = align_completed(self.modulation(self.coarse_norm(coarse)), closed)
-        if ablate:
-            parameters = torch.zeros_like(parameters)
-        scale, shift = parameters.chunk(2, dim=-1)
-        return self.skip_norm(skip) * (1 + scale) + shift
+        function = (_compiled_film if getattr(self, "use_compile", False) and not torch.compiler.is_compiling()
+                    else _film)
+        return function(skip, coarse, closed.unsqueeze(-1), self.skip_norm.weight,
+                        self.coarse_norm.weight, self.modulation.weight, self.skip_norm.eps, ablate)
 
 
-def make_scale_integration(dim, kind="concat"):
+def _film(skip, coarse, closed_column, skip_weight, coarse_weight, modulation, eps, ablate):
+    normalized_coarse = F.rms_norm(coarse, (coarse.shape[-1],), coarse_weight, eps)
+    parameters = align_completed(F.linear(normalized_coarse, modulation), closed_column.squeeze(-1))
+    if ablate:
+        parameters = torch.zeros_like(parameters)
+    scale, shift = parameters.chunk(2, dim=-1)
+    normalized_skip = F.rms_norm(skip, (skip.shape[-1],), skip_weight, eps)
+    return normalized_skip * (1 + scale) + shift
+
+
+from model.fused_regions import _CompiledRegion
+_compiled_film = _CompiledRegion(_film)
+
+
+def make_scale_integration(dim, kind="concat", coarse_dim=None):
+    if kind in ("slot-flex", "slot-direct"):
+        from model.slot_fusion import SlotCrossAttentionFusion
+        return SlotCrossAttentionFusion(dim, coarse_dim, heads=1 if kind=="slot-direct" else 2, direct=kind=="slot-direct", backend="flex" if kind=="slot-flex" else "compiled")
     if kind == "concat":
-        return SkipFusion(dim)
+        return SkipFusion(dim, coarse_dim)
     if kind == "film":
-        return FiLMFusion(dim)
+        return FiLMFusion(dim, coarse_dim)
     raise ValueError("scale integration must be concat or film")

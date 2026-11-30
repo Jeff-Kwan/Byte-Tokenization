@@ -1,0 +1,45 @@
+{
+  "upstream": {
+    "repository": "https://github.com/HazyResearch/hyena-dna",
+    "revision": "d553021b483b82980aa4b868b37ec2d4332e198a",
+    "archive_sha256": "2ff50856c32d4921fcf04bd24a474c953d96240c159c59b39e5dbd4fe1696c13"
+  },
+  "inputs": {
+    "hg38.ml.fa.gz": {
+      "url": "https://storage.googleapis.com/basenji_barnyard2/hg38.ml.fa.gz?generation=1665944979712730",
+      "sha256": "cbdb5abd0d48c9272f4b377e9f0762f8505ec3df90a487a92c903a583ac3f5ec"
+    },
+    "human-sequences.bed": {
+      "url": "https://storage.googleapis.com/basenji_barnyard2/sequences_human.bed?generation=1667239608920699",
+      "sha256": "42a81b3240ad9e7868053101f166b71f1da8db6c757abb8bb407b9d7cb2024c2"
+    }
+  },
+  "dataset": {
+    "tokenizer_name": "char",
+    "max_length": 1024,
+    "max_length_val": 1024,
+    "max_length_test": 1024,
+    "add_eos": true,
+    "rc_aug": false,
+    "replace_N_token": false,
+    "pad_interval": false,
+    "use_fixed_len_val": false,
+    "batch_size": 256,
+    "batch_size_eval": 512,
+    "num_workers": 12,
+    "shuffle": true,
+    "pin_memory": true,
+    "drop_last": false
+  },
+  "evaluation": {
+    "loss": "cross_entropy",
+    "torchmetrics": ["perplexity", "num_tokens"],
+    "monitor": "test/loss",
+    "mode": "min"
+  },
+  "seed": 2222,
+  "execution": {
+    "worker_fasta_handles": "reopen_in_worker_init",
+    "smoke_cpu_threads": 1
+  }
+}

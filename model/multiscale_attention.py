@@ -10,6 +10,10 @@ class MultiscaleAttentionHierarchy(AttentionHierarchy):
     def __init__(self, depths, dim=64, heads=2, window=128, mlp_ratio=4, *, post_depths=(1, 1), **kwargs):
         if len(depths) != 3 or len(post_depths) != 2 or any(type(n) is not int or n < 1 for n in (*depths, *post_depths)):
             raise ValueError('three positive encoder depths and two positive decoder depths required')
+        if kwargs.get('rl_objective', 'reinforce') == 'action-value':
+            raise ValueError('action-value requires shared fine states; multiscale middle states differ across routes')
+        if kwargs.get('route_flip_probability') is not None:
+            raise ValueError('correlated flip sampling currently supports only a shared two-scale gate')
         kwargs.pop('post_depth', None)
         super().__init__(depths[:2], dim, heads, window, mlp_ratio, post_depth=post_depths[0], **kwargs)
         self.stages.append(nn.Sequential(*(LocalAttentionBlock(dim, heads, window, mlp_ratio) for _ in range(depths[2]))))
@@ -20,7 +24,8 @@ class MultiscaleAttentionHierarchy(AttentionHierarchy):
         self.middle_merge=make_scale_integration(dim, kwargs.get('scale_integration', 'film'))
         self.middle_post=nn.Sequential(*(LocalAttentionBlock(dim, heads, window, mlp_ratio) for _ in range(post_depths[1])), nn.RMSNorm(dim, eps=1e-5))
 
-    def forward(self, tokens, group_size=8, *, actions=None, ablate_coarse=False, stage_backbone=None, threshold=None, deduplicate=None):
+    def forward(self, tokens, group_size=8, *, actions=None, ablate_coarse=False, stage_backbone=None, threshold="auto", deduplicate=None):
+        threshold=self._inference_threshold(threshold)
         tokens=tokens.long(); b,l=tokens.shape; g=group_size
         actions=(None,None) if actions is None else actions
         if len(actions)!=2:raise ValueError('two raw-byte action masks required')

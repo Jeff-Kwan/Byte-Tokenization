@@ -1,12 +1,7 @@
 """Shared capacity planning; ownership/eviction stays with each replay cache."""
 
 
-def smallest_compatible(keys, requested_signature, minimum, signature, capacity, cost):
-    """Choose a retained entry with matching semantics and sufficient capacity."""
-    candidates = [key for key in keys
-                  if signature(key) == requested_signature
-                  and all(have >= need for have, need in zip(capacity(key), minimum))]
-    return min(candidates, key=cost) if candidates else None
+from execution.replay_policy import BucketDemand, smallest_compatible
 
 
 class SavingsScheduler:

@@ -44,7 +44,8 @@ class LocalAttention(nn.Module):
         self.heads, self.window = heads, window
         self.qkv = nn.Linear(dim, 3 * dim, bias=False)
         self.out = nn.Linear(dim, dim, bias=False)
-        self.attention = torch.compile(flex_attention, fullgraph=True, dynamic=True)
+        from model.compiled_attention import CompiledAttention
+        self.attention = CompiledAttention()
         self.block_mask = None
         self.mask_shape = None
 

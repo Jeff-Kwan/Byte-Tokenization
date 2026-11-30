@@ -21,10 +21,13 @@ class PolicyLayoutGraphs:
 
     def __call__(self, native_logits, available, known=None, threshold=None, deduplicate=True):
         from model.route_dedup import route_layout
+        from model.routed import sample_emission_actions
         if known is not None and (known.shape != available.shape or known.dtype != torch.bool):
             raise ValueError('boundary masks must be boolean [batch, group, bytes]')
         self.calls += 1
         enabled = self.model.training and torch.is_grad_enabled() and native_logits.is_cuda
+        flip_probability = getattr(self.model, 'route_flip_probability', None) if self.model.training else None
+        deterministic = getattr(self.model, 'deterministic_ntp_route', False) and self.model.training
         mode = 'known' if known is not None else ('sampled' if threshold is None else 'threshold')
         # Use precisely the original rand_like shape/strides, dtype and RNG
         # consumption. Repeated capture warmups use this same tensor.
@@ -34,16 +37,20 @@ class PolicyLayoutGraphs:
                       known if mode == 'known' else native_logits.new_empty(0))
             inputs = (native_logits.detach(), available, source)
             key = (tuple((x.device, x.dtype, x.shape, x.stride()) for x in inputs),
-                   mode, threshold, deduplicate)
+                   mode, threshold, deduplicate, deterministic, getattr(self.model, 'policy_temperature', 1.), flip_probability, getattr(self.model, 'gate_policy_link', 'sigmoid'))
 
             def operation(native, valid, samples):
                 expanded = native.float().expand_as(valid)
+                beta = getattr(self.model, 'policy_temperature', 1.)
+                if mode != 'known':
+                    effective = (self.model.policy_logits(expanded) if hasattr(self.model, 'policy_logits') else expanded)
+                    probability = (effective if beta == 1. else effective / beta).sigmoid()
                 if mode == 'sampled':
-                    masks = samples < expanded.sigmoid()
+                    masks = sample_emission_actions(probability, samples, flip_probability, deterministic)
                 elif mode == 'known':
                     masks = samples
                 else:
-                    masks = expanded.sigmoid() >= threshold
+                    masks = probability >= threshold
                 masks = masks & valid
                 first, compact, metadata = route_layout(masks, deduplicate)
                 return masks, first, compact, metadata

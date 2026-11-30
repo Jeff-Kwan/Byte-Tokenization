@@ -73,10 +73,13 @@ class RewardGraphs:
 
     def __init__(self, model, max_shapes, coarse_bucket_size=128, bucket_rows=False, cache_gib=None,
                  admission_hits=None, cache_policy="retained"):
-        if cache_policy not in ("retained", "legacy", "coverage"):
+        if cache_policy not in ("retained", "legacy", "coverage", "bucket"):
             raise ValueError("invalid reward cache policy")
         self.cache_policy = cache_policy
+        from execution.replay_policy import BucketDemand
+        self.demand = BucketDemand() if cache_policy == "bucket" else None
         self.compatible_hits = self.pressure_releases = self.capture_attempts = 0
+        self.capture_ms = 0.
         self.last_capture_call = -64
         self.retry_after = {}
         from experiments.replay_capacity import SavingsScheduler
@@ -116,9 +119,10 @@ class RewardGraphs:
         self.pool_bytes.pop(key)
         self.pool_shapes.pop(key)
         self.evictions += 1
+        if self.demand:self.demand.forget(key)
 
     def _reserve_for(self, rows, slots, candidate):
-        if not self.pool_bytes or (self.byte_budget is None and self.cache_policy != "coverage"):
+        if not self.pool_bytes or (self.byte_budget is None and self.cache_policy not in ("coverage", "bucket")):
             return True
         nearest = min(self.pool_shapes, key=lambda key: (
             self.pool_shapes[key][1] != slots,
@@ -141,6 +145,15 @@ class RewardGraphs:
                 return False
             for victim in victims:self._evict(victim)
             if victims:torch.cuda.empty_cache()
+            return True
+        if self.demand:
+            while self.graphs and (required > 0 or len(self.graphs) >= self.max_shapes):
+                victim = self.demand.victim(self.graphs)
+                required -= self.pool_bytes[victim]
+                self._evict(victim)
+            if required > 0:
+                self.admission_rejections += 1
+                return False
             return True
         if self.cache_policy == "retained":
             if required > 0:
@@ -199,7 +212,9 @@ class RewardGraphs:
         if available >= needed:
             return
         # Pressure-only release: keep useful forward graphs on ordinary misses.
-        for key in sorted(self.graphs, key=self.recent.count):
+        pressure_order = (self.demand.eviction_order(self.graphs)
+                          if self.demand else sorted(self.graphs, key=self.recent.count))
+        for key in pressure_order:
             reclaimed = self.pool_bytes[key]
             self._evict(key)
             self.pressure_releases += 1
@@ -215,7 +230,7 @@ class RewardGraphs:
                 metadata[2][:2], metadata[3][:2], metadata[3][2][1:], ablate, slots == 0)
 
     def _compatible_key(self, key, count):
-        from experiments.replay_capacity import smallest_compatible
+        from execution.replay_policy import smallest_compatible
         return smallest_compatible(self.graphs, self._signature(key), (count,key[1]),
                                    self._signature, lambda k:(k[0][2][2][0],k[1]),
                                    lambda k:k[0][2][2][0]*(k[1]+key[0][3][2][1]))
@@ -237,6 +252,7 @@ class RewardGraphs:
         key = (tuple(metadata), slots, ablate)
 
         request_key=key
+        admit = self.demand.observe(key, self.admission_hits or 4) if self.demand else False
         if self.scheduler:self.scheduler.observe(request_key)
         if self.cache_policy != "legacy" and key not in self.graphs:
             compatible = self._compatible_key(key, count)
@@ -244,7 +260,7 @@ class RewardGraphs:
                     and self.calls>=self.retry_after.get(request_key,0)
                     and self.scheduler.plan(request_key,self.graphs,self.pool_bytes) is not None):
                 compatible=None
-            if compatible is not None:
+            if compatible is not None and not admit:
                 self.compatible_hits += 1
                 key = compatible
                 metadata, slots, _ = key
@@ -256,7 +272,7 @@ class RewardGraphs:
                 slots=slots, prepared=values[4:] or None)[1]
 
         def ordinary_impl():
-            self._fallback_headroom(target_rows, fine.size(2), fine.size(-1))
+            self._fallback_headroom(target_rows, fine.size(2), max(fine.size(-1), getattr(self.model, "coarse_dim", fine.size(-1))))
             self.logical_rows += count
             self.physical_rows += target_rows if self.bucket_rows else count
             self.logical_token_slots += count * n
@@ -295,7 +311,7 @@ class RewardGraphs:
             needed = 8 if self.byte_budget is not None else 4
         if self.admission_hits is not None:
             needed = self.admission_hits
-        seen = self.recent.count(key) >= needed - 1
+        seen = admit if self.demand else self.recent.count(key) >= needed - 1
         self.recent.append(key)
         was_cached = key in self.graphs
         if key not in self.graphs and seen:
@@ -310,6 +326,7 @@ class RewardGraphs:
             if not self._reserve_for(target_rows, slots, key):
                 if self.cache_policy != "legacy":self.retry_after[key]=self.calls+64
                 return ordinary()
+            if self.demand:self.demand.captured()
             self.capture_attempts+=1
             self.last_capture_call=self.calls
             if len(self.graphs) >= self.max_shapes:
@@ -324,7 +341,7 @@ class RewardGraphs:
             if slots:
                 for module in self.model.stages[1].modules():
                     if isinstance(module, LocalAttention):
-                        module.prepare(slots, fine.device)
+                        module.prepare(self.model.coarse_slots(slots, fine.size(2), 128), fine.device)
                         resources.append((module.block_mask, module.rope_cos, module.rope_sin))
             if self.model.post is not None:
                 for module in self.model.post.modules():
@@ -388,8 +405,10 @@ class RewardGraphs:
                     return ordinary()
                 while sum(self.pool_bytes.values()) > self.byte_budget:
                     self._evict(next(iter(self.graphs)))
+            elapsed_capture_ms = (time.perf_counter()-capture_started)*1000
+            self.capture_ms += elapsed_capture_ms
             if self.scheduler:
-                self.scheduler.captured((time.perf_counter()-capture_started)*1000,self.evictions>evictions_before)
+                self.scheduler.captured(elapsed_capture_ms,self.evictions>evictions_before)
         if key in self.graphs:
             self.hits += int(was_cached)
             self.replays += 1
@@ -398,6 +417,7 @@ class RewardGraphs:
             self.logical_token_slots += count * n
             self.physical_token_slots += target_rows * slots
             self.graphs.move_to_end(key)
+            if self.demand:self.demand.accessed(key)
             graph, static, output, _ = self.graphs[key]
             begin=self.scheduler.start() if self.scheduler else None
             copy_inputs(static)
@@ -490,7 +510,7 @@ class AttentionBackboneGraphs(CoarseBackboneGraphs):
         self.model = model
         from experiments.region_graph import ResultGraphs, SelectedGraphs, UpstreamGraphs
         from experiments.policy_graph import PolicyLayoutGraphs
-        self.selected = SelectedGraphs(model, max_shapes, coarse_bucket_size, compatible=reward_cache_policy != "legacy", scheduling=reward_cache_policy == "coverage") if selected_replay else None
+        self.selected = SelectedGraphs(model, max_shapes, coarse_bucket_size, compatible=reward_cache_policy != "legacy", scheduling=reward_cache_policy == "coverage", bucket_policy=reward_cache_policy == "bucket") if selected_replay else None
         self.upstream = UpstreamGraphs(model) if selected_replay and model.gates else None
         self.result = ResultGraphs(model) if selected_replay else None
         self.layout = PolicyLayoutGraphs(model) if selected_replay else None
@@ -521,10 +541,10 @@ class AttentionBackboneGraphs(CoarseBackboneGraphs):
                     upstream=None if self.upstream is None else self.upstream.stats(),
                     result=None if self.result is None else self.result.stats(),
                     layout=None if self.layout is None else self.layout.stats(),
-                    selected=None if self.selected is None else dict(calls=self.selected.calls, hits=self.selected.hits, shapes=len(self.selected.graphs), compatible_hits=self.selected.compatible_hits,
-                        evictions=0 if self.selected.retirement is None else self.selected.retirement.evictions),
+                    selected=None if self.selected is None else dict(captures=self.selected.captures, capture_ms=self.selected.capture_ms, calls=self.selected.calls, hits=self.selected.hits, shapes=len(self.selected.graphs), compatible_hits=self.selected.compatible_hits,
+                        evictions=self.selected.bucket_evictions + (0 if self.selected.retirement is None else self.selected.retirement.evictions)),
                     reward=None if self.reward is None else dict(
-                        calls=self.reward.calls, hits=self.reward.hits, replays=self.reward.replays, captures=self.reward.captures,
+                        calls=self.reward.calls, hits=self.reward.hits, replays=self.reward.replays, captures=self.reward.captures, capture_ms=self.reward.capture_ms,
                         evictions=self.reward.evictions, shapes=len(self.reward.graphs),
                         pool_GiB=sum(self.reward.pool_bytes.values()) / 2**30,
                         budget_GiB=None if self.reward.byte_budget is None else self.reward.byte_budget / 2**30,
@@ -577,12 +597,15 @@ class AttentionBackboneGraphs(CoarseBackboneGraphs):
         if self.selected is not None:
             self.selected.graphs.clear()
             self.selected.recent.clear()
+            if self.selected.demand:self.selected.demand.reset()
+            self.selected.pending_victim = None
         if self.routing is not None:
             self.routing.graphs.clear()
             self.routing.recent.clear()
         if self.reward is not None:
             self.reward.graphs.clear()
             self.reward.recent.clear()
+            if self.reward.demand:self.reward.demand.reset()
             self.reward.shared_inputs.clear()
             self.reward.shared_refs.clear()
             self.reward.entry_shared_key.clear()
@@ -620,7 +643,7 @@ class AttentionBackboneGraphs(CoarseBackboneGraphs):
         if scheduler and seen and key not in graphs and len(graphs)>=limit:
             self.stage_retirements[scale_index].propose(key,graphs,scheduler)
         if key not in graphs and self.compatible_replay:
-            from experiments.replay_capacity import smallest_compatible
+            from execution.replay_policy import smallest_compatible
             def signature(k):return (k[0],k[1],k[2][0],k[2][2:])
             larger = smallest_compatible(graphs, signature(key), (sequence.size(1),),
                                         signature, lambda k:(k[2][1],), lambda k:k[2][1])

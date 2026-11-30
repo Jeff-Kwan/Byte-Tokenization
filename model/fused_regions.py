@@ -4,6 +4,7 @@ No custom normalization kernel or parameter replacement. Sequence mixing,
 routing and replay scheduling remain outside these compiled regions.
 """
 import torch
+import types
 from torch import nn
 from torch.nn import functional as F
 
@@ -18,8 +19,45 @@ def _mlp_residual(x, norm_weight, up_weight, down_weight, eps):
     return x + F.linear(hidden, down_weight)
 
 
-compiled_norm = torch.compile(_norm, fullgraph=True, dynamic=True)
-compiled_mlp_residual = torch.compile(_mlp_residual, fullgraph=True, dynamic=True)
+class _CompiledRegion:
+    """Non-evicting semantic variants; batch/sequence sizes remain dynamic.
+
+    Dynamo's limit belongs to a Python code object, not to an individual
+    torch.compile wrapper. Clone the code object for each stable execution
+    context so widths, dtypes and capture contexts cannot exhaust one cache.
+    """
+    def __init__(self, function):
+        self.function = function
+        self.variants = {}
+
+    @staticmethod
+    def _argument_key(value):
+        if isinstance(value, torch.Tensor):
+            # Width/parameter shapes are architectural. Leading activation
+            # dimensions deliberately exclude concrete batch/sequence sizes.
+            shape = tuple(value.shape) if value.ndim <= 2 else (
+                value.shape[-1], tuple(size <= 1 for size in value.shape[:-1]))
+            return (type(value), value.device.type, value.dtype, value.requires_grad,
+                    value.ndim, shape, value.is_contiguous(), value.stride(-1))
+        return value
+
+    def __call__(self, *args):
+        key = (torch.is_grad_enabled(), torch.is_autocast_enabled('cuda'),
+               torch.get_autocast_dtype('cuda'), torch.is_autocast_cache_enabled(),
+               tuple(self._argument_key(value) for value in args))
+        compiled = self.variants.get(key)
+        if compiled is None:
+            code = self.function.__code__.replace(
+                co_name=f'{self.function.__name__}_variant_{len(self.variants)}')
+            function = types.FunctionType(code, self.function.__globals__, code.co_name,
+                                          self.function.__defaults__, self.function.__closure__)
+            compiled = torch.compile(function, fullgraph=True, dynamic=True)
+            self.variants[key] = compiled
+        return compiled(*args)
+
+
+compiled_norm = _CompiledRegion(_norm)
+compiled_mlp_residual = _CompiledRegion(_mlp_residual)
 
 
 def enable_fused_regions(model):

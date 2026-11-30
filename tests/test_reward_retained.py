@@ -64,7 +64,7 @@ def test_retained_replay_padding_weight_updates_and_adamw():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay')
-@pytest.mark.parametrize("cache_policy", ["retained", "coverage"])
+@pytest.mark.parametrize("cache_policy", ["retained", "coverage", "bucket"])
 def test_full_training_gradients_and_adamw_match_legacy_rewards(deterministic_cuda,cache_policy):
     from experiments.backbone_graph import RewardGraphs
     torch.manual_seed(72)
@@ -137,15 +137,17 @@ def test_policy_shifts_throttle_capture_without_lifetime_limit():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay')
-def test_selected_capacity_gradients_and_optimizer(deterministic_cuda):
+@pytest.mark.parametrize("bucket", [False, True])
+def test_selected_capacity_gradients_and_optimizer(deterministic_cuda,bucket):
     from experiments.region_graph import SelectedGraphs
     torch.manual_seed(74)
     reference=AttentionHierarchy((1,2),dim=64,heads=2,window=32,post_depth=1).cuda()
     model=copy.deepcopy(reference)
-    cache=SelectedGraphs(model,1,32)
+    cache=SelectedGraphs(model,2 if bucket else 1,32,bucket_policy=bucket)
     opts=[torch.optim.AdamW(m.parameters(),lr=.001) for m in (reference,model)]
     tokens=torch.randint(256,(2,128),device='cuda');rows=torch.arange(2,device='cuda')
     for count in (60,16,40):
+        if bucket:cache.demand.clock += 64
         features=torch.randn(2,1,128,64,device='cuda')
         masks=(torch.arange(128,device='cuda')[None]<count).expand(2,-1)
         for _ in range(4):
@@ -160,9 +162,9 @@ def test_selected_capacity_gradients_and_optimizer(deterministic_cuda):
             with torch.autocast('cuda',dtype=torch.bfloat16,cache_enabled=False):
                 prepared=m.pooling[0].prepare(fine)
                 if m is model:cost=cache(tokens,fine,rows,masks,False,prepared,emission_count=count,identity_rows=True)[1]
-                else:cost=m._packed_route_objective(tokens,fine,rows,masks,lambda i,x:m.stages[i](x),False,slots=64,prepared=prepared,identity_rows=True)[1]
+                else:cost=m._packed_route_objective(tokens,fine,rows,masks,lambda i,x:m.stages[i](x),False,slots=(model.coarse_slots(count,128,32) if bucket else 64),prepared=prepared,identity_rows=True)[1]
             cost.mean().backward();grads.append(fine.grad.clone());cost_values.append(cost.detach().clone())
-        torch.testing.assert_close(*cost_values,atol=0,rtol=0)
+        torch.testing.assert_close(*cost_values,atol=0,rtol=0,msg=f"count={count}, bucket={bucket}")
         torch.testing.assert_close(*grads,atol=2e-4,rtol=2e-3)
         for p,q in zip(reference.parameters(),model.parameters()):
             assert (p.grad is None)==(q.grad is None)
@@ -172,7 +174,8 @@ def test_selected_capacity_gradients_and_optimizer(deterministic_cuda):
             torch.testing.assert_close(p,q,atol=2e-5,rtol=2e-4)
             for name in ('exp_avg','exp_avg_sq'):
                 if name in opts[0].state[p]:torch.testing.assert_close(opts[0].state[p][name],opts[1].state[q][name],atol=2e-4,rtol=2e-3)
-    assert len(cache.graphs)==1 and cache.compatible_hits>0
+    assert len(cache.graphs)==(2 if bucket else 1)
+    if not bucket:assert cache.compatible_hits>0
     torch.cuda.synchronize();cache.graphs.clear()
 
 
@@ -221,3 +224,29 @@ def test_training_retirement_after_backward_and_optimizer(deterministic_cuda):
                 if name in opts[0].state[a]:torch.testing.assert_close(opts[0].state[a][name],opts[1].state[b][name],atol=2e-4,rtol=2e-3)
     assert cache.retirement.evictions==1
     assert cache.graphs
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay')
+def test_bucket_reward_shrinks_and_recaptures_after_eviction():
+    class Predictor(torch.nn.Module):
+        post=None
+        def __init__(self):
+            super().__init__()
+            self.scale=torch.nn.Parameter(torch.ones((),device='cuda'))
+            self.stages=torch.nn.ModuleList([torch.nn.Identity(),torch.nn.Identity()])
+        @staticmethod
+        def coarse_slots(n,length,grid):return n
+        def _packed_route_objective(self,tokens,fine,rows,masks,run,ablate,slots=None,prepared=None):
+            return None,(masks.float()*self.scale)[:,None]
+    model=Predictor()
+    cache=RewardGraphs(model,1,cache_policy='bucket',admission_hits=2,cache_gib=1)
+    tokens=torch.zeros(1,128,dtype=torch.long,device='cuda')
+    fine=torch.zeros(1,1,128,64,device='cuda');rows=torch.zeros(1,dtype=torch.long,device='cuda')
+    for n in (64,16,48,16):
+        masks=torch.arange(128,device='cuda')[None]<n
+        for _ in range(66):
+            with torch.autocast('cuda',dtype=torch.bfloat16,cache_enabled=False):
+                actual=cache(tokens,fine,rows,masks,False,emission_count=n).clone()
+            torch.testing.assert_close(actual[:,0],masks.float())
+        assert list(cache.pool_shapes.values())==[(1,n)]
+    assert cache.captures==4 and cache.evictions==3

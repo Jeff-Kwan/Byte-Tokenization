@@ -163,6 +163,53 @@ def routing_loss(byte_costs, logits, actions, eligible=None, *, routing_decay=1.
     return (future * log_pi).sum(-1).mean()
 
 
+def sample_emission_actions(probability, samples, flip_probability=None, deterministic_reference=False):
+    """Consume an external full-group uniform draw; slot zero stays on-policy."""
+    if deterministic_reference:
+        if flip_probability is not None:raise ValueError("deterministic NTP requires independent RL sampling")
+        return torch.cat((probability[:, :1] >= .5, samples[:, 1:] < probability[:, 1:]), dim=1)
+    if flip_probability is None:
+        return samples < probability
+    base = samples[:, :1] < probability[:, :1]
+    return torch.cat((base, base ^ (samples[:, 1:] < flip_probability)), dim=1)
+
+
+def action_value_loss(byte_costs, utility, actions, eligible=None, *, routing_decay=1.,
+                      loss_kind="mse", huber_delta=1.):
+    """Regress shared [B,T] utility on detached, group-conditional returns.
+
+    Costs are indexed by the byte scored, so action t receives costs t+1 onward.
+    No length normalization or efficiency shaping is applied. The last action
+    has no observed future target and is excluded. Original G multiplicities
+    must already have been restored after route deduplication.
+    """
+    if (byte_costs.ndim != 3 or actions.shape != byte_costs.shape
+            or utility.shape != (byte_costs.size(0), byte_costs.size(2))):
+        raise ValueError("expected costs/actions [B,G,T] and shared utility [B,T]")
+    if loss_kind not in ("mse", "huber"):
+        raise ValueError("value loss must be mse or huber")
+    if not 0 <= routing_decay <= 1 or not math.isfinite(huber_delta) or huber_delta <= 0:
+        raise ValueError("invalid value discount or Huber delta")
+    with torch.no_grad():
+        # A shared anchor cancels from Q(1)-Q(0), but prevents cancellation of
+        # large common suffixes and gives exact zero for identical rewards.
+        costs = byte_costs.detach().float()
+        returns = -_discounted_suffix((costs - costs[:, :1])[..., 1:], routing_decay)
+        valid = torch.ones_like(actions[..., :-1]) if eligible is None else eligible[..., :-1]
+        emit = actions[..., :-1] & valid
+        skip = ~actions[..., :-1] & valid
+        n1, n0 = emit.sum(1), skip.sum(1)
+        target = ((returns * emit).sum(1) / n1.clamp_min(1)
+                  - (returns * skip).sum(1) / n0.clamp_min(1))
+        compared = (n1 > 0) & (n0 > 0)
+    prediction = utility[..., :-1].float()
+    error = (0.5 * (prediction - target).square() if loss_kind == "mse" else
+             F.huber_loss(prediction, target, reduction="none", delta=huber_delta))
+    # Tensor-only zero-comparison handling also preserves zero gate gradients
+    # for AdamW moments/decay and is safe inside CUDA graph capture.
+    return torch.where(compared, error, 0.).sum() / compared.sum().clamp_min(1)
+
+
 def interval_offsets(emit, count):
     """Return the start offset and each completed interval's exclusive end."""
     batch, routes, length = emit.shape
@@ -201,6 +248,21 @@ class RoutedByteModel(nn.Module):
         """Keep sampling, packing and the data-dependent token count in eager execution."""
         self._emit_intervals = torch.compiler.disable(self._emit_intervals)
 
+    def policy_logits(self, raw):
+        if getattr(self, "gate_policy_link", "sigmoid") == "asinh-sigmoid":
+            return raw.float().asinh()
+        if getattr(self, "gate_policy_link", "sigmoid") == "sinh-sigmoid":
+            # Finite FP32 sinh/cosh even for saturated gates; probabilities
+            # already round to 0/1 long before this overflow guard is reached.
+            return raw.float().clamp(-80., 80.).sinh()
+        return raw
+
+    def policy_probability(self, utility):
+        """Gate outputs are raw utilities for action-value, policy logits otherwise."""
+        utility = self.policy_logits(utility)
+        beta = getattr(self, "policy_temperature", 1.)
+        return (utility if beta == 1. else utility / beta).sigmoid()
+
     def _emit_intervals(self, level, hidden, known, available, endpoints, native_valid, threshold=None, pool=True,
                         precomputed_logits=None):
         """Sample one gate, align its policy to raw bytes, and pack its completed intervals."""
@@ -211,9 +273,11 @@ class RoutedByteModel(nn.Module):
         logits = native_logits.expand_as(native_valid)
         if known is None:
             if threshold is None:
-                emit = torch.rand_like(logits) < logits.detach().sigmoid()
+                emit = sample_emission_actions(self.policy_probability(logits.detach()), torch.rand_like(logits),
+                                               self.route_flip_probability if self.training else None,
+                                               getattr(self, "deterministic_ntp_route", False) and self.training)
             else:
-                emit = logits.detach().sigmoid() >= threshold
+                emit = self.policy_probability(logits.detach()) >= threshold
         else:
             emit = known.gather(2, endpoints)
         emit = emit & native_valid
@@ -250,7 +314,25 @@ class RoutedByteModel(nn.Module):
         native_valid = torch.arange(n, device=hidden.device) < counts[..., None]
         return policy, (sequence, pooled, counts), endpoints, native_valid
 
+    def _inference_threshold(self, threshold):
+        if threshold == "auto":
+            return None if self.training else 0.5
+        return threshold
+
     def _routing_objective(self, costs, policies):
+        if getattr(self, "rl_objective", "reinforce") == "action-value":
+            if len(policies) != 1:
+                raise ValueError("action-value requires a shared fine gate in a two-scale hierarchy")
+            utility, actions, eligible = policies[0]
+            if self.value_exclude_reference:
+                costs, actions, eligible = costs[:, 1:], actions[:, 1:], eligible[:, 1:]
+            return action_value_loss(costs, utility[:, 0], actions, eligible,
+                                     routing_decay=self.routing_decay,
+                                     loss_kind=self.value_loss, huber_delta=self.value_huber_delta)
+        if getattr(self, "route_exclude_reference", False):
+            costs = costs[:, 1:]
+            policies = [tuple(value[:, 1:] for value in policy) for policy in policies]
+        policies = [(self.policy_logits(z), a, e) for z, a, e in policies]
         prediction_advantage = (None if self.token_count_normalizer is not None else
                                 _prediction_advantage(costs, self.routing_decay))
         return sum(routing_loss(costs, *policy, routing_decay=self.routing_decay,
@@ -287,11 +369,17 @@ class RoutedByteModel(nn.Module):
                 total = total + self.lambda_coarse * coarse_loss
             total = total + self.lambda_route * route
             if self.lambda_emit:
-                expected_count = sum((logits.sigmoid() * eligible).sum() for logits, _, eligible in policies)
+                expected_count = sum((self.policy_probability(logits) * eligible).sum() for logits, _, eligible in policies)
                 opportunities = sum(eligible.sum() for _, _, eligible in policies)
-                total = total + self.lambda_emit * expected_count / opportunities.clamp_min(1)
+                mean_probability = expected_count / opportunities.clamp_min(1)
+                total = total + self.lambda_emit * mean_probability.pow(getattr(self, "emit_penalty_power", 1))
+            if getattr(self, "lambda_gate_confidence", 0.):
+                excess = sum(((self.policy_logits(logits).abs() - self.gate_confidence_bound).relu().square() * eligible).sum()
+                             for logits, _, eligible in policies)
+                opportunities = sum(eligible.sum() for _, _, eligible in policies)
+                total = total + self.lambda_gate_confidence * excess / opportunities.clamp_min(1)
         return dict(loss=total, byte_loss=reported_byte, coarse_loss=coarse_loss,
                     route_loss=route, byte_costs=costs, logits=scores,
                     actions=tuple(action for _, action, _ in policies),
-                    probabilities=tuple(logit.detach().sigmoid() * mask for logit, _, mask in policies),
+                    probabilities=tuple(self.policy_probability(logit.detach()) * mask for logit, _, mask in policies),
                     eligible=tuple(mask for _, _, mask in policies))

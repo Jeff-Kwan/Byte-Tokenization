@@ -1,6 +1,6 @@
 # Byte Tokenization
 
-This repository studies byte-level language modelling with a hierarchical sliding-window attention (SWA) model: a fine causal attention stack reads every byte, a learned emission gate samples where to close intervals, pooled intervals feed a coarse stack, and a FiLM fusion injects coarse context back into the fine state for next-byte prediction. GDN, convolutional and hybrid models are retired; their code, tests, scripts and historical documentation live under [`archive/`](archive/README.md).
+This repository studies byte-level language modelling with a hierarchical sliding-window attention (SWA) model: a fine causal attention stack reads every byte, a learned emission gate samples where to close intervals, pooled intervals feed a coarse stack, and a selectable fusion injects coarse context back into the fine state for next-byte prediction. GDN, convolutional and hybrid models are retired; their code, tests, scripts and historical documentation live under [`archive/`](archive/README.md).
 
 ## Layout
 
@@ -25,12 +25,13 @@ uv pip install --python .venv/bin/python transformers==5.6.2
 
 - WikiText-103 byte streams and parquet shards under `data/wikitext-103/`; `train.bin`, `validation.bin`, `test.bin`.
 - PG19 byte streams and per-split book offsets under `data/pg19/bytes/`; training uses `--within-book --drop-book-tails`.
+- hg38 FASTA, BED splits, pinned HyenaDNA source and preparation manifest under `data/hg38/`. Run `bash experiments/prepare-hg38.sh`; see [the hg38 reproduction protocol](docs/HG38_DATA_PLAN.md) for verification and loader access.
 
-Both directories are excluded from Git.
+All data directories are excluded from Git.
 
 ## Model
 
-`AttentionHierarchy` supports one scale (a plain byte model) or two scales (fine plus coarse). Defaults: width 64, two heads of 32 dimensions, ALiBi window 128, MLP ratio 4, pre-norm blocks, MLP emission gate, projected residual channel-attention pooling, FiLM fusion, and a bias-free linear byte readout. `--post-fine-layers N` adds N byte-resolution blocks after fusion, so fine compute can sit on both sides of the coarse stage. Routing uses a leave-one-out REINFORCE surrogate over future byte costs; the canonical setting is sign-aware efficiency modulation at temperature 8. For inference, `forward(tokens, 1, threshold=0.5)` emits deterministically where the gate probability reaches the threshold (a single route, without sampling or the routing loss); on a saturated gate this equals sampled decoding. [docs/METHOD.md](docs/METHOD.md) gives the equations.
+`AttentionHierarchy` supports one scale (a plain byte model) or two scales (fine plus coarse). Defaults: width 64, two heads of 32 dimensions, ALiBi window 128, MLP ratio 4, pre-norm blocks, MLP emission gate, projected residual channel-attention pooling, FiLM fusion, and a bias-free linear byte readout. `--post-fine-layers N` adds N byte-resolution blocks after fusion, so fine compute can sit on both sides of the coarse stage. Routing supports group-relative REINFORCE and Monte Carlo action-value regression over future byte costs. Historical presets use efficiency modulation; the current PG19 protocol uses predictive REINFORCE with an explicit emission penalty. For inference, `forward(tokens, 1, threshold=0.5)` emits deterministically where the gate probability reaches the threshold (a single route, without sampling or the routing loss); on a saturated gate this equals sampled decoding. [docs/METHOD.md](docs/METHOD.md) gives the equations.
 
 ## Training
 
@@ -41,27 +42,26 @@ Both directories are excluded from Git.
 
 `train` writes `config.json`, `heldout.pt`, `training.jsonl`, a rolling `weights.pt` every `--checkpoint-every` updates, and a final `evaluation.json`. `evaluate` replays the full validation split from `weights.pt`.
 
-### Attention presets
+### Current PG19 protocol
 
-- **WikiText**: `bash experiments/train-attention-wikitext.sh [output]` trains baseline `[2]` and hierarchy `[1,1]` on 2,048-byte windows, batch 32, eight trajectories, constant LR 1e-3, FiLM, sign-aware efficiency modulation at T=8, initial emission 0.5, discount 0.95, full validation, and stage replay. `MODEL_LAYOUT`, `SCALE_INTEGRATION`, `EFFICIENCY_NORMALIZATION`, `LR`, and `DRY_RUN` are supported.
-- **PG19**: `bash experiments/train-attention-pg19.sh [output]` trains `[2]` and `[1,1]` on within-book 32,768-byte windows, batch 8, eight trajectories, initial emission 0.25, discount 0.999, sign-aware efficiency modulation at T=8, two epochs with cosine decay from LR 1e-3, full batch with stage replay, and full validation.
-- **PG19 doubled depths**: `bash experiments/train-attention-pg19-deep.sh [output]` is the same configuration with baseline `[4]` and hierarchy `[2,2]`.
-- **PG19 post-fusion fine layer**: `bash experiments/train-attention-pg19-post-fine.sh [output]` prepares a single `[1,2]` hierarchy with one byte block after FiLM fusion, matching the completed PG19 T8 uniform-LR run: 32,768 bytes, full batch 8, eight trajectories, two epochs, cosine LR 1e-3, gate LR 1×, sign-mass T8, and deduplication disabled. Default output: `runs/pg19-t8/hier-1-2-post1-uniform-t8`. `DRY_RUN=1` prints the command. Complete the warmed 100%-emission forward/backward/optimizer memory check for this architecture before launching.
-- **PG19 five-model queue**: `bash experiments/train-attention-pg19-queue.sh [root]` runs the two-epoch comparison under `runs/pg19-2ep/`:
+See [PG19_PROTOCOL.md](docs/PG19_PROTOCOL.md) for the B16 × 16,384 protocol,
+[HG38_DATA_PLAN.md](docs/HG38_DATA_PLAN.md) for the separate data-preparation workflow,
+and [METHOD.md](docs/METHOD.md) for objectives and fusion variants.
 
-| Label | Model | Learning rates |
-|---|---|---|
-| `baseline-4` | baseline `[4]` | uniform |
-| `hier-2-2-uniform` | hierarchy `[2,2]` | uniform |
-| `hier-2-2-tokenizer050` | hierarchy `[2,2]` | tokenizer group 0.5×, gate 1× |
-| `hier-2-2-gate010` | hierarchy `[2,2]` | gate 0.1× |
-| `hier-1-2-post1-uniform` | hierarchy `[1,2]`, one block after fusion | uniform |
+- `bash experiments/train-pg19-mixed-width-1epoch.sh [output]`: four-layer baseline, widths32/64/64/32, two heads, window512, complete-step CUDA replay.
+- `bash experiments/train-pg19-hierarchy-attnonly-1epoch.sh [output]`: `[1,2]+[1]` hierarchy, widths32/64/32, attention-only pooling, concat fusion, stochastic single-route NTP and independent G5 REINFORCE, discount0.999, `0.5*mean(p)^2`, no confidence penalty or efficiency modulation.
+- `bash experiments/train-pg19-hierarchy-film-1epoch.sh [output]`: the same hierarchy with normalized `1+scale` FiLM fusion.
+- `bash experiments/run-pg19-pilots-2k.sh`: baseline, concat, FiLM and two-head FlexAttention fusion pilots;2,000 updates at constant LR1e-3. This command launches training.
 
-  `MODELS="label ..."` selects a subset and `DRY_RUN=1` prints the commands. The PG19 presets use the same data, seed, and schedule.
+One-epoch launchers use cosine LR1e-3→1e-4, AdamW decay0.1 and seed5678.
+Logging is every200 steps plus first/final; rolling checkpoints every1,000 plus
+first/final. Retained diagnostic snapshots are opt-in. `DRY_RUN=1` prints individual
+launcher commands. Exact configurations live in `configs/`.
 
-### Attention-only WikiText variation
-
-`bash experiments/train-attention-wikitext-attention-only.sh [output]` trains `[1,1]` with `projected-attention-only` pooling: the same projected channel attention, without the mean residual or eta scalar, followed by pooled RMSNorm. It matches the existing gate-0.1× WikiText T4 checkpoint's learning settings: one epoch, constant LR 1e-3, sign-mass T4, discount 0.99, initial emission 0.5, B32/L2048/G8, seed 1234, full validation, and no stage replay. Deduplication is enabled per the new WikiText policy, so this is not an identical bf16 execution path to the older residual-pooling checkpoint. `DRY_RUN=1` prints the command.
+Historical WikiText and two-epoch PG19 launchers remain available for reproduction;
+their settings differ from the current protocol. Before a new large hierarchy
+configuration, run warmed full-emission forward/backward/optimizer capacity checks
+at the requested batch and group size; see [the readiness checks](docs/PG19_HIERARCHY_READINESS.md).
 
 ### Learning-rate groups
 
@@ -69,7 +69,7 @@ Both directories are excluded from Git.
 
 ### Route deduplication
 
-`--deduplicate-routes` executes each unique sampled boundary mask once per window. All requested trajectories are still sampled; costs are gathered back to the original group for the unchanged objective. This is optional and disabled by default. The WikiText hierarchy preset enables it for upcoming experiments and a new baseline. Keep it disabled for PG19 to preserve comparability with existing runs: bf16 accumulation changes can alter optimizer updates. See [OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md) for measured tradeoffs.
+`--deduplicate-routes` executes each unique sampled boundary mask once per window. All requested trajectories are still sampled; costs are gathered back to the original group for the unchanged objective. This is optional and disabled by default. Current fast PG19 launchers enable it. Older PG19 controls intentionally kept it disabled for comparability: bf16 accumulation changes can alter optimizer updates. See [OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md) for measured tradeoffs.
 
 ### Microbatching
 
@@ -77,9 +77,9 @@ Both directories are excluded from Git.
 
 ### Execution options
 
-`--pinned-input --log-every 100 --log-details-every 0` uses two reusable asynchronous input buffers and sparse scalar logging. Validation keeps its full diagnostics. Training histograms are optional with `--log-details-every N`; enabled histograms count all original trajectories, including duplicates. These options preserve the batch, trajectory count, optimizer, and checkpoint retention.
+`--pinned-input --log-every 200 --log-details-every 0` uses two reusable asynchronous input buffers and sparse scalar logging. Validation keeps its full diagnostics. Training histograms are optional with `--log-details-every N`; enabled histograms count all original trajectories, including duplicates. These options preserve the batch, trajectory count, optimizer, and checkpoint retention.
 
-For a deterministic single-scale model, `--cuda-graph-forward` captures the complete loss forward/backward. For the one-route-NTP hierarchy, `--optimize-routes --cuda-graph-selected` consolidates route metadata, removes identity gathers, and captures deterministic regions around the sampled policy; it requires backbone replay and `--single-route-ntp`. Sampling remains outside capture. Training graph caches are bounded and non-evicting. These choices are opt-in; existing presets are unchanged. See [OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md) for verification, measured costs, and replay limitations.
+For a deterministic single-scale model, `--cuda-graph-forward` captures the complete loss forward/backward. For the one-route-NTP hierarchy, `--optimize-routes --cuda-graph-selected` consolidates route metadata, removes identity gathers, and captures deterministic regions around the sampled policy; it requires backbone replay and `--single-route-ntp`. Sampling remains outside capture. Replay caches have bounded resident memory and support demand-based admission and safe eviction. The current bucket policy requires4 requests in32 calls with a64-call capture cooldown; see [REPLAY_POLICY.md](docs/REPLAY_POLICY.md). See [OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md) for verification, measured costs, and replay limitations.
 
 The routing baseline now subtracts route-zero costs before group centering, making identical rewards exactly zero. Earlier training used a direct group mean that could introduce small artificial routing gradients. Historical weights and their measured PPL remain valid; the effect of the rounding bug on their training trajectories is unknown. Both current reference and optimized execution use the corrected baseline.
 

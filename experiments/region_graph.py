@@ -253,8 +253,14 @@ class SelectedGraphs:
     full logits-sized zero gradient and replay copy on every joint-loss step.
     Ordinary model/probe paths retain their complete differentiable outputs.
     """
-    def __init__(self, model, max_shapes, coarse_bucket_size, *, compatible=True, scheduling=False):
+    def __init__(self, model, max_shapes, coarse_bucket_size, *, compatible=True, scheduling=False, bucket_policy=False):
         self.compatible = compatible
+        from execution.replay_policy import BucketDemand
+        self.demand = BucketDemand() if bucket_policy else None
+        self.pending_victim = None
+        self.bucket_evictions = 0
+        self.captures = 0
+        self.capture_ms = 0.
         from experiments.replay_capacity import SavingsScheduler, TrainingRetirement
         self.retirement=TrainingRetirement() if scheduling else None
         self.scheduler = SavingsScheduler(lambda k:(k[0],k[2:],k[1]==0),lambda k:(k[1],),
@@ -265,6 +271,16 @@ class SelectedGraphs:
         self.graphs = {}; self.recent = deque(maxlen=32); self.calls = self.hits = 0
     def step_boundary(self):
         if self.retirement:self.retirement.step_boundary(self.graphs)
+        if self.pending_victim is not None:
+            # Only after backward/optimizer and release of the result references.
+            torch.cuda.synchronize()
+            del self.graphs[self.pending_victim]
+            self.demand.forget(self.pending_victim)
+            self.bucket_evictions += 1
+            self.pending_victim = None
+            import gc
+            gc.collect()
+            torch.cuda.empty_cache()
 
     def __call__(self, tokens, fine, rows, masks, ablate, prepared=None, *, emission_count, identity_rows=False):
         self.calls += 1
@@ -277,11 +293,12 @@ class SelectedGraphs:
         key = (tuple((x.device, x.dtype, x.shape, x.stride(), x.requires_grad) for x in inputs), slots, ablate, identity_rows)
         request_key=key
         if self.scheduler:self.scheduler.observe(key)
-        seen = self.recent.count(key) >= 3; self.recent.append(key)
+        seen = self.demand.observe(key) if self.demand else self.recent.count(key) >= 3
+        self.recent.append(key)
         eligible = (self.model.training and torch.is_grad_enabled() and fine.is_cuda
                     and torch.is_autocast_enabled('cuda') and torch.get_autocast_dtype('cuda') == torch.bfloat16)
         if eligible and self.compatible and key not in self.graphs:
-            from experiments.replay_capacity import smallest_compatible
+            from execution.replay_policy import smallest_compatible
             def signature(k):return (k[0],k[2:],k[1] == 0)
             larger=smallest_compatible(self.graphs,signature(key),(slots,),
                                       signature,lambda k:(k[1],),lambda k:k[1])
@@ -289,21 +306,31 @@ class SelectedGraphs:
                     and self.scheduler.clock%32==0 and self.scheduler.requests.count(key)>=32
                     and self.scheduler.plan(key,self.graphs,{k:1 for k in self.graphs}) is not None):
                 larger=None
-            if larger is not None:
+            if larger is not None and not (self.demand and seen and len(self.graphs)<self.max_shapes):
                 key=larger
                 self.compatible_hits += 1
+        if eligible and seen and self.demand and self.graphs and len(self.graphs)>=self.max_shapes and request_key not in self.graphs:
+            self.pending_victim = self.demand.victim(self.graphs)
         if eligible and seen and self.scheduler and len(self.graphs)>=self.max_shapes and request_key not in self.graphs:
             self.retirement.propose(request_key,self.graphs,self.scheduler)
         if eligible and key not in self.graphs and seen and len(self.graphs) < self.max_shapes:
+            if self.demand:self.demand.captured()
             capture_started=time.perf_counter()
-            resources = attention_resources([self.model.stages[1]], slots, fine.device) if slots else []
+            # Packed predictor rounds its internal coarse sequence to 128.
+            # Retain the buffers actually read by the graph, including sub-128 fixtures.
+            padded = self.model.coarse_slots(slots, tokens.size(1), 128)
+            resources = attention_resources([self.model.stages[1]], padded, fine.device) if slots else []
             if self.model.post is not None:
                 resources += attention_resources([self.model.post], tokens.size(1), fine.device)
             region = SelectedRegion(self.model, slots, ablate, identity_rows)
             self.graphs[key] = (capture_region(region, inputs), resources, region)
-            if self.scheduler:self.scheduler.captured((time.perf_counter()-capture_started)*1000)
+            elapsed_capture_ms = (time.perf_counter()-capture_started)*1000
+            self.capture_ms += elapsed_capture_ms
+            self.captures += 1
+            if self.scheduler:self.scheduler.captured(elapsed_capture_ms)
         if eligible and key in self.graphs:
             self.hits += 1
+            if self.demand:self.demand.accessed(key)
             replay, _, region = self.graphs[key]
             begin=self.scheduler.start() if self.scheduler else None
             costs = replay(*inputs)
