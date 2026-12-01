@@ -1,8 +1,15 @@
 # Archived models
 
 GDN, convolutional and hybrid byte models are retired. The active code trains the
-SWA (sliding-window attention) hierarchy only; nothing here is imported by the
+attention hierarchy (SWA and coarse global Flash/RoPE); nothing here is imported by the
 package, the trainer, or the test suite.
+
+Retired scheduling policies, baseline replay wrappers, historical launchers and
+older profiling controls are documented separately in
+[`execution_legacy/README.md`](execution_legacy/README.md). Their snapshots do not
+participate in current imports or test collection.
+The retired stage-only replay backend and its original tests are preserved in
+[`stage_replay/README.md`](stage_replay/README.md).
 
 ## Contents
 

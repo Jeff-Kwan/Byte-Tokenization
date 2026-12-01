@@ -113,7 +113,7 @@ def parse_args(argv=None):
     p.add_argument('--coarse-cache',type=int,default=2)
     p.add_argument('--coarse-bucket-size',type=int,default=4096)
     p.add_argument('--coarse-admission-delay',type=int,default=256)
-    p.add_argument('--reward-cache-policy',choices=['legacy','retained','coverage'],default='retained')
+    p.add_argument('--reward-cache-policy',choices=['legacy','retained','coverage','bucket'],default='bucket')
     p.add_argument('--reward-cache',type=int,default=16)
     p.add_argument('--reward-cache-gib',type=float,default=16.)
     p.add_argument('--reward-admission-hits',type=int)

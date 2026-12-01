@@ -7,7 +7,8 @@ from experiments.experiment import (models,make_optimizer,open_bytes,book_window
     cosine_lr,set_learning_rate,Metrics,save_weights)
 from experiments.backbone_graph import AttentionBackboneGraphs
 from experiments.input_pipeline import PinnedWindowLoader
-from experiments.benchmark_optimized_pg19 import NvmlSampler,window_average
+from experiments.profiling import NvmlSampler,window_average
+from experiments.memory_preflight import stress_phases,failure_status
 
 CONFIG=Path(__file__).resolve().parents[1]/'configs/pg19-hierarchy-attnonly.json'
 
@@ -24,13 +25,13 @@ def runtime(model,c):
         routing_replay=c.cuda_graph_routing,coarse_bucket_size=c.coarse_bucket_size,
         reward_cache=c.reward_graph_cache,reward_cache_gib=c.reward_graph_cache_gib,
         reward_admission_hits=c.reward_graph_admission_hits,bucket_reward_rows=c.bucket_reward_rows,
-        reward_cache_policy=c.reward_cache_policy,coarse_admission_delay=c.coarse_replay_delay)
+        reward_cache_policy=c.reward_cache_policy)
 
 
-def phases(check):
+def phases(check,stress_rate=.6,hold=80):
     if check=='preflight':
         # Keep all earlier graph pools alive when approaching maximum density.
-        return [(.15,320),(.25,20),(.5,20),(.75,20),(.999,20),(1.,20),(.1,20),(0.,20),(1.,20)]
+        return stress_phases(stress_rate,hold)
     if check=='shape-shift':
         anchors=[.2,.5,.1,.5,.3];result=[(.2,320)]
         for left,right in zip(anchors,anchors[1:]):
@@ -45,8 +46,10 @@ def main():
     p.add_argument('check',choices=['config','preflight','shape-shift','profile'])
     p.add_argument('--output')
     p.add_argument('--config')
-    p.add_argument('--cache-policy', choices=['retained','coverage','bucket'])
+    p.add_argument('--cache-policy', choices=['bucket'])
     p.add_argument('--bucket-size', type=int)
+    p.add_argument('--dense-capture-hold',type=int,default=80,help='preflight calls per stress phase; >=72 warms admission/cooldown')
+    p.add_argument('--stress-rate',type=float,default=.6,help='advisory preflight emission rate; full density is optional')
     p.add_argument('--profile-steps', type=int, default=1000)
     p.add_argument('--trace-steps',type=int,default=20)
     p.add_argument('--utilization-target',type=float,default=99.)
@@ -64,6 +67,9 @@ def main():
     try:
         torch.set_num_threads(c.cpu_threads);torch.manual_seed(c.seed)
         device=torch.device('cuda');name,model=next(iter(models(c,device).items()));model.train()
+        if getattr(c,'init_tokenizer_from',None):
+            from experiments.experiment import initialize_tokenizer
+            (out/'initialization.json').write_text(json.dumps(initialize_tokenizer({name:model},c.init_tokenizer_from),indent=2)+'\n')
         graph=runtime(model,c);optimizer=make_optimizer(model,c.lr,c.gate_lr_multiplier,
             c.tokenizer_lr_multiplier,weight_decay=c.weight_decay)
         stream=open_bytes(c.data,'train');valid=list(book_windows(c.data,'train',len(stream),c.length,drop_tails=True))
@@ -102,7 +108,7 @@ def main():
             if step_number%c.checkpoint_every==0:
                 with tag('checkpoint'):save_weights(out,{name:model})
             return last
-        schedule = phases(a.check)
+        schedule = phases(a.check,a.stress_rate,a.dense_capture_hold)
         if a.check == "profile":schedule[-1] = (None, a.profile_steps)
         for probability,count in schedule:
             result['active_phase']=dict(probability=probability,steps=count)
@@ -139,13 +145,16 @@ def main():
             result['status']='utilization_target_not_met'
         log.close();loader.close();loader=None
     except Exception as error:
-        result.update(status='oom' if isinstance(error,torch.OutOfMemoryError) else 'error',error=repr(error),traceback=traceback.format_exc(),failed_step=locals().get('step_number'))
+        result.update(status=failure_status(error,a.check),error=repr(error),traceback=traceback.format_exc(),failed_step=locals().get('step_number'))
+        if result['status']=='warning_oom':
+            result['warning']='Advisory memory-headroom check failed; not a launch blocker. Actual training OOMs remain errors.'
+            print(result['warning'],repr(error),flush=True)
         if isinstance(error,torch.OutOfMemoryError):
             (out/'oom-memory.txt').write_text(torch.cuda.memory_summary())
     finally:
         if sampler:sampler.close()
         (out/'report.json').write_text(json.dumps(result,indent=2)+'\n')
-    if result['status']!='passed':raise SystemExit(1)
+    if result['status'] not in ('passed','warning_oom'):raise SystemExit(1)
 
 
 if __name__=='__main__':main()

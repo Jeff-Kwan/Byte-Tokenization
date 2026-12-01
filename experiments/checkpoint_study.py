@@ -191,8 +191,8 @@ class Study:
                 if bi==0:
                     # Full reference graph has been released before replay controls allocate pools.
                     from experiments.backbone_graph import AttentionBackboneGraphs
-                    model.single_route_ntp=True;model.deduplicate_routes=True
-                    graphs=AttentionBackboneGraphs(model,2,reward_replay=True,routing_replay=True,
+                    model.single_route_ntp=True;model.deduplicate_routes=True;model.optimize_routes=True
+                    graphs=AttentionBackboneGraphs(model,2,reward_replay=True,routing_replay=True,selected_replay=True,
                                                   coarse_bucket_size=4096,reward_cache=2,bucket_reward_rows=True)
                     for _ in range(5):
                         with autocast(torch.device('cuda')):split=model(tokens,8,actions=(actions,),stage_backbone=graphs)
@@ -253,7 +253,7 @@ class Study:
         for step in [0,500,15000,20000,25000,self.config.steps]:
             target=self.out/'execution-controls'/f'step-{step}.json'
             if target.exists():continue
-            model=self.load(step).train();model.single_route_ntp=True;model.deduplicate_routes=True
+            model=self.load(step).train();model.single_route_ntp=True;model.deduplicate_routes=True;model.optimize_routes=True
             gen=torch.Generator(device='cuda').manual_seed(training['sampling_seed'])
             with torch.no_grad(),autocast(torch.device('cuda')):
                 fine=model.stages[0](model.embedding(tokens))[:,None]
@@ -261,7 +261,7 @@ class Study:
                 actions=torch.rand((8,8,self.config.length),device='cuda',generator=gen)<p
             with np.load(self.out/'gradients'/f'step-{step}-batch-0-gradients.npz') as raw:
                 reference=torch.from_numpy(raw['ntp_slots'][0].copy()+raw['rl_modulated'].copy())
-            graphs=AttentionBackboneGraphs(model,2,reward_replay=True,routing_replay=True,
+            graphs=AttentionBackboneGraphs(model,2,reward_replay=True,routing_replay=True,selected_replay=True,
                                           coarse_bucket_size=4096,reward_cache=2,bucket_reward_rows=True)
             for _ in range(5):
                 with autocast(torch.device('cuda')):result=model(tokens,8,actions=(actions,),stage_backbone=graphs)

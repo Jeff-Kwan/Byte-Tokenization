@@ -40,7 +40,7 @@ def test_hierarchy_protocol_cpu():
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay validation')
 @pytest.mark.parametrize("fusion", ["concat", "film"])
 def test_attention_only_hierarchy_replay_gradients_and_optimizer(fusion):
-    c=config();c.compile=False;c.fused_regions=False;c.coarse_replay_delay=0;c.scale_integration=fusion;c.lambda_gate_confidence=.5
+    c=config();c.compile=False;c.fused_regions=False;c.scale_integration=fusion;c.lambda_gate_confidence=.5
     # Explicit small algebra fixture; full-capacity checks use B16/T16384/G5.
     c.batch_size=2;c.length=256;c.coarse_bucket_size=128
     torch.manual_seed(741)

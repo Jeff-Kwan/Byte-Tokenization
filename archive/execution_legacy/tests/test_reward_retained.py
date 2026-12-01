@@ -23,7 +23,7 @@ def test_retained_replay_padding_weight_updates_and_adamw():
     torch.manual_seed(71)
     model=AttentionHierarchy((1,1),dim=64,heads=2,window=32,post_depth=1).cuda()
     reference=copy.deepcopy(model)
-    cache=RewardGraphs(model,2,coarse_bucket_size=32,bucket_rows=True,admission_hits=1)
+    cache=RewardGraphs(model,2,coarse_bucket_size=32,bucket_rows=True,admission_hits=1,cache_policy="retained")
     eager=RewardGraphs(reference,0,coarse_bucket_size=32,bucket_rows=True)
     tokens=torch.randint(256,(2,128),device='cuda')
     fine=torch.randn(2,1,128,64,device='cuda')
@@ -250,3 +250,48 @@ def test_bucket_reward_shrinks_and_recaptures_after_eviction():
             torch.testing.assert_close(actual[:,0],masks.float())
         assert list(cache.pool_shapes.values())==[(1,n)]
     assert cache.captures==4 and cache.evictions==3
+
+
+@pytest.mark.compile
+@pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay')
+def test_selected_bucket_replaces_only_after_completed_step(deterministic_cuda):
+    from experiments.region_graph import SelectedGraphs
+    torch.manual_seed(119)
+    model=AttentionHierarchy((1,1),dim=32,heads=1,window=32,post_depth=1).cuda()
+    reference=copy.deepcopy(model)
+    cache=SelectedGraphs(model,1,32,bucket_policy=True)
+    cache.demand.cooldown=0  # Exercise repeated replacement without64-step holds.
+    tokens=torch.randint(256,(2,128),device='cuda');rows=torch.arange(2,device='cuda')
+    optimizers=[torch.optim.AdamW(m.parameters(),lr=.001) for m in (model,reference)]
+    for n in [64]*4+[16]*5+[96]*5+[16]*5:
+        features=torch.randn(2,1,128,32,device='cuda')
+        masks=(torch.arange(128,device='cuda')[None]<n).expand(2,-1)
+        gradients=[];losses=[]
+        for owner in (model,reference):
+            owner.zero_grad(set_to_none=True)
+            fine=features.detach().clone().requires_grad_()
+            with torch.autocast('cuda',dtype=torch.bfloat16,cache_enabled=False):
+                prepared=owner.pooling[0].prepare(fine)
+                if owner is model:
+                    costs=cache(tokens,fine,rows,masks,False,prepared,emission_count=n,identity_rows=True)[1]
+                else:
+                    costs=owner._packed_route_objective(tokens,fine,rows,masks,lambda i,x:owner.stages[i](x),False,
+                        slots=max([model.coarse_slots(n,128,32)]+[k[1] for k in cache.graphs]),prepared=prepared,identity_rows=True)[1]
+            costs.mean().backward()
+            losses.append(costs.detach());gradients.append(fine.grad.detach().clone())
+        torch.testing.assert_close(*losses,atol=.02,rtol=.01)
+        torch.testing.assert_close(*gradients,atol=.0002,rtol=.03)
+        for a,b in zip(model.parameters(),reference.parameters()):
+            assert (a.grad is None)==(b.grad is None)
+            if a.grad is not None:torch.testing.assert_close(a.grad,b.grad,atol=.0002,rtol=.03)
+        for opt in optimizers:opt.step()
+        for a,b in zip(model.parameters(),reference.parameters()):
+            torch.testing.assert_close(a,b,atol=.00003,rtol=.003)
+            for field in ('exp_avg','exp_avg_sq'):
+                if field in optimizers[0].state[a]:torch.testing.assert_close(optimizers[0].state[a][field],optimizers[1].state[b][field],atol=.0002,rtol=.03)
+        del costs,fine,prepared
+        cache.step_boundary()
+        assert len(cache.graphs)<=1
+    assert cache.captures>=3 and cache.bucket_evictions>=2
+    assert cache.compatible_hits>0 and cache.calls>cache.hits
+    torch.cuda.synchronize();cache.graphs.clear()

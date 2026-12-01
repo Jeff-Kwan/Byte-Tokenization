@@ -126,9 +126,14 @@ class TrainingRetirement:
         import gc
         import torch
         torch.cuda.synchronize()
-        for key in self.pending:
+        gc.collect()
+        for key in list(self.pending):
             if key in graphs:
+                entry=graphs[key]
+                owner=entry[0] if isinstance(entry,tuple) else entry
+                if getattr(owner,'in_use',False):continue
                 del graphs[key];self.evictions+=1
-        self.pending.clear()
+                del owner,entry
+            self.pending.remove(key)
         gc.collect()
         torch.cuda.empty_cache()

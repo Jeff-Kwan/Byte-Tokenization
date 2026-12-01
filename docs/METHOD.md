@@ -259,3 +259,97 @@ Stochastic NTP / G5 RL,0.5*mean(p)^2, discount0.999. Confidence penalty is now
 zero by default; explicit nonzero variants remain available. Optional
 `--loss-tail-steps 200` records mean byte NTP over the final200 actual updates;
 it does not change optimizer gradients or normal logging/checkpoint cadence.
+
+### Global-attention feasibility prototype
+
+[GLOBAL_ATTENTION.md](GLOBAL_ATTENTION.md) describes the causal global SDPA
+mixer, no-position/RoPE versus ALiBi-preserving global Flex controls, and the
+coarse-only integration contract. Current SWA training defaults are unchanged.
+
+### Coarse-index RoPE with global attention
+
+`--coarse-mixer global-rope` replaces coarse-stage SWA with causal global Flash
+SDPA. Q and K are rotated using coarse indices0,1,2,..., base10000, at every
+coarse layer; V is unchanged. Positions reset per training window/trajectory,
+without normalization by eventual sequence length or byte offsets. Fine and
+post-fusion layers retain their existing mixers. Causal right padding cannot
+affect preceding valid outputs. The option is saved/reloaded with the model;
+old configurations default to SWA. See [GLOBAL_ATTENTION.md](GLOBAL_ATTENTION.md)
+for compiled/cached execution and measured overhead.
+
+### Pure byte NTP with a pretrained tokenizer
+
+The FiLM diagnostic launcher `experiments/train-pg19-hierarchy-film-ntp-only-1epoch.sh`
+uses the matched one-epoch PG19 protocol, with G1 stochastic routing and all
+routing/emission/confidence losses disabled. It initializes embedding, first
+fine stage, first gate, attention pooling and its output RMSNorm from the trained
+G5 checkpoint. Coarse stages, FiLM, post-fusion decoder/norm and byte readout
+remain seeded random initialization; optimizer state is fresh. A source hash and
+loaded tensor keys are recorded in `initialization.json`. Initialization is only
+applied at training startup, not when loading the resulting trained checkpoint.
+
+The gate head is frozen because discrete NTP sampling supplies no gate gradient;
+this also prevents incidental zero-gradient materialization from applying AdamW
+decay to it. Fine encoder and pooling remain trainable, so emissions may change
+as encoder features evolve. There are no additional reward forwards. The G1
+path retains encoder/selected/loss replay but disables reward and RL replay.
+Inference remains threshold0.5. This is a training-split warm start, not a held-out
+fit or a continuation of the old optimizer/LR schedule.
+
+### Updated three-scale preparation
+
+See [MULTISCALE.md](MULTISCALE.md) for `[1,1,2]+[1,1]` widths32/64/128,
+independent middle/top SWA or global coarse-index-RoPE mixers, conditional
+raw-byte policy credit and exact prefix/joint-route deduplication. Gate1 remains
+fully differentiable through first pooling and the middle encoder for all
+policy trajectories; reward-only work becomes no-grad after that final gate.
+Encoder-prefix dedup restores original trajectory multiplicities before credit.
+The new stage-mixer, scale-width and decoder-depth choices are saved in configs.
+In fast execution, prefix dedup precedes incoming pooling, so duplicate routes
+share pooling, encoder and gate computation. Hidden states and logits are
+restored to all trajectories before independently sampling the next gate.
+Deterministic per-level regions replay these computations; sampling, routing
+metadata and prefix selection remain outside capture. Outgoing shared pool
+preparation is separate so unused projections preserve `grad=None`. The separate
+stage-only replay backend is retired. These execution changes preserve the
+objective and checkpoint parameter names.
+
+## Mean-query NoPE attention pooling
+
+`mean-query-attention` replaces channel-wise pooling with MHA within each
+completed patch. The raw patch mean is RMS-normalized then projected to Q;
+byte states are independently RMS-normalized then projected to K and V. Q/K/V
+use the fine width and fine encoder head count, with the usual inverse-square-root
+head-dimension scaling and softmax over patch bytes. There is no positional
+encoding, dropout or mean residual. Concatenated head outputs project directly
+to the coarse width; the existing pooled-state RMSNorm remains before the coarse
+backbone. Empty padded patches produce zero output; the unfinished suffix is
+excluded. The output is cast to FP32 before the existing pooled RMSNorm,
+preserving coarse residual precision; Q/K/V/output projections still use
+standard autocast. At 100% emission every patch contains one byte.
+
+Shared K/V and raw-mean prefix sums prepare once across all trajectories.
+The implementation uses segmented gather/reduction with native autograd and
+compilation, algebraically matching patch-local SDPA. It avoids both a dense
+patch-by-byte attention matrix and padding every patch to a common maximum
+length. This is cross-attention arithmetic, not a call to the FlashAttention
+kernel. CPU explicit-SDPA output/gradient/AdamW controls, GPU BF16/replay controls
+and full-size warmed optimizer capacity checks guard adoption.
+
+`mean-query-flex` is a backend alternative with identical parameters and pooling
+mathematics. FlexAttention queries the interval's bytes using a block-sparse
+mask made directly from interval offsets. A query block visits KV blocks between
+its first and last interval offsets, then an exact per-query mask restricts it
+to its own half-open interval. No positional encoding or global/causal attention
+mask is added. Repeated offsets and fully empty query blocks are valid; padded
+outputs remain zero. Query bounds derive from tensor shapes, avoiding a captured
+Python sequence-length constant. CPU execution uses the segmented reference.
+
+The optimized Flex backend gathers raw prefix sums directly at interval endpoints
+for the selected input rows, then compiles interval mean, query RMSNorm and query
+projection together. This preserves gradient accumulation when input rows repeat.
+No-grad reward forwards omit the transposed block map used only by backward.
+Block-mask and kernel tile dimensions are configured together; backward subtiles
+satisfy both sparse-block divisibility and the kernel's internal divisibility
+constraints. Fully masked query rows remain permitted; no safe-row assumption is
+made. KV-index capacity still covers the full input, including a single long patch.

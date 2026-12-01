@@ -32,5 +32,5 @@ class VariableWidthAttentionBaseline(RoutedByteModel):
         self.single_route_ntp=False
 
     def forward(self, tokens, group_size=1, **kwargs):
-        hidden=self.out_norm(self.stages[0](self.embedding(tokens.long())))
+        hidden=self.stages[0](self.embedding(tokens.long()))
         return self._result([hidden[:,None]],tokens,[])

@@ -235,11 +235,23 @@ class RoutedByteModel(nn.Module):
         """Compute native next-byte logits and costs indexed by the bytes they score."""
         combined = (torch.cat(features, dim=-1) if self.scale_pool is None
                     else self.scale_pool(torch.stack(features, dim=-2)))
-        scores = self.readout(combined)
-        # Shift targets on the narrow byte axis, keeping the full logits contiguous.
-        targets = F.pad(tokens[:, 1:], (0, 1), value=-100)[:, None].expand(scores.shape[:-1])
-        next_costs = F.cross_entropy(scores.flatten(0, 2).float(), targets.reshape(-1),
-                                     reduction="none").reshape_as(targets)
+        # Keep final normalization in the same compile region as projection/CE.
+        # Modules/parameter names remain unchanged for checkpoint compatibility.
+        norm = getattr(self, 'post_norm', None)
+        if norm is None:
+            norm = getattr(self, 'out_norm', None)
+        # Shift targets on the narrow byte axis, keeping logits contiguous.
+        targets = F.pad(tokens[:, 1:], (0, 1), value=-100)[:, None].expand(combined.shape[:-1])
+        if isinstance(norm, nn.RMSNorm) and isinstance(self.readout, nn.Linear) and self.readout.bias is None:
+            from model.output_head import norm_linear_ce
+            scores, next_costs = norm_linear_ce(combined, norm.weight, self.readout.weight,
+                                                targets, norm.eps, return_logits=True)
+        else:
+            if norm is not None:
+                combined = norm(combined)
+            scores = self.readout(combined)
+            next_costs = F.cross_entropy(scores.flatten(0, 2).float(), targets.reshape(-1),
+                                         reduction="none").reshape_as(targets)
         # Before the first byte all features are zero and the head is bias-free.
         costs = F.pad(next_costs[..., :-1], (1, 0), value=math.log(256))
         return scores, costs
@@ -297,15 +309,16 @@ class RoutedByteModel(nn.Module):
 
         return self._pack_intervals(level, hidden, emit, endpoints, available, policy)
 
-    def _pack_intervals(self, level, hidden, emit, endpoints, available, policy):
+    def _pack_intervals(self, level, hidden, emit, endpoints, available, policy, prepared=None, count=None):
         """Pool already sampled masks without reevaluating the gate or fine stage."""
         counts = emit.sum(-1)
-        n = int(counts.max())
+        n = int(counts.max()) if count is None else count
         if not n:
             return policy, None, endpoints[:, :, :0], available[:, :, :0]
 
         offsets = interval_offsets(emit, n)
-        pooled = self.pool_norms[level](self.pooling[level](hidden, offsets))
+        pooled = self.pool_norms[level](self.pooling[level](hidden, offsets) if prepared is None else
+                                              self.pooling[level].forward_prepared(prepared,offsets))
         sequence = pooled.flatten(0, 1)
         if sequence.is_cuda and self.pad_coarse:
             # Right padding reuses kernel shapes across sampled route lengths.

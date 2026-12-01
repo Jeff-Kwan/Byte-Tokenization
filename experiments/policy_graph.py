@@ -2,6 +2,7 @@
 from collections import deque
 
 import torch
+from execution.cache import ReplayCache
 
 
 class PolicyLayoutGraphs:
@@ -11,13 +12,15 @@ class PolicyLayoutGraphs:
     call, outside warmup/capture. Captured work consumes no RNG. Returned policy
     logits remain connected to the caller's encoder, and eligibility keeps its
     original shared stride. One forward/backward must finish before the next
-    call can reuse these output buffers. The bounded cache never evicts.
+    call can reuse these output buffers. The bounded cache replaces only at the completed-step boundary.
     """
     def __init__(self, model, max_shapes=2):
         self.model, self.max_shapes = model, max_shapes
         self.graphs = {}
         self.recent = deque(maxlen=32)
         self.calls = self.hits = 0
+        self.cache=ReplayCache(max_shapes,admission_hits=2,entries=self.graphs)
+        self.demand=self.cache.demand;self.retirement=self.cache.retirement
 
     def __call__(self, native_logits, available, known=None, threshold=None, deduplicate=True):
         from model.route_dedup import route_layout
@@ -55,9 +58,11 @@ class PolicyLayoutGraphs:
                 first, compact, metadata = route_layout(masks, deduplicate)
                 return masks, first, compact, metadata
 
-            seen = key in self.recent
+            seen=self.cache.observe(key)
             self.recent.append(key)
+            self.cache.resolve(key,seen,enabled=enabled)
             if enabled and key not in self.graphs and seen and len(self.graphs) < self.max_shapes:
+                self.cache.captured()
                 static = tuple(x.clone() for x in inputs)
                 stream = torch.cuda.Stream(device=native_logits.device)
                 current = torch.cuda.current_stream(native_logits.device)
@@ -71,7 +76,7 @@ class PolicyLayoutGraphs:
                     outputs = operation(*static)
                 self.graphs[key] = (graph, static, outputs)
             if enabled and key in self.graphs:
-                self.hits += 1
+                self.hits += 1;self.cache.accessed(key)
                 graph, static, outputs = self.graphs[key]
                 for destination, value in zip(static, inputs):
                     destination.copy_(value)
@@ -82,11 +87,14 @@ class PolicyLayoutGraphs:
         policy = (native_logits.float().expand_as(available), masks, available)
         return policy, first, compact, metadata
 
+    def step_boundary(self):
+        self.cache.finish()
+
     def stats(self):
-        return dict(calls=self.calls, hits=self.hits, shapes=len(self.graphs))
+        return dict(calls=self.calls, hits=self.hits, shapes=len(self.graphs),evictions=self.retirement.evictions)
 
     def clear(self):
         if self.graphs:
             torch.cuda.synchronize()
-        self.graphs.clear()
-        self.recent.clear()
+        self.cache.reset()
+        self.recent.clear();self.demand.reset();self.retirement.pending=None

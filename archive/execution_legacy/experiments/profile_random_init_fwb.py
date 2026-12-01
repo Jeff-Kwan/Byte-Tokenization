@@ -11,7 +11,7 @@ import torch
 from experiments.hierarchy_readiness import config, runtime
 from experiments.experiment import models, open_bytes, book_windows, windows
 from experiments.compiled_baseline import compile_baseline
-from experiments.benchmark_optimized_pg19 import NvmlSampler, window_average
+from experiments.profiling import NvmlSampler, window_average
 
 
 def main():

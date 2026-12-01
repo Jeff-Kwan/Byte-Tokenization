@@ -53,40 +53,6 @@ def test_mlp_gradients_and_adamw_across_lengths(autocast):
                 assert err < (.012 if autocast else 5e-5),float(err)
 
 
-def test_whole_model_replay_gradients_optimizer_and_weight_updates():
-    from experiments.region_graph import WholeModelGraphs
-    torch.manual_seed(34)
-    ref=AttentionHierarchy((2,),dim=64,heads=2,window=32).cuda()
-    fast=copy.deepcopy(ref);enable_fused_regions(fast)
-    for m in (ref,fast):m.compile_byte_objective()
-    runtimes=[WholeModelGraphs(m,2) for m in (ref,fast)]
-    opts=[torch.optim.AdamW(m.parameters(),lr=.001) for m in (ref,fast)]
-    max_grad_relative=max_parameter_delta=max_moment_relative=0.
-    for length in (128,128,256,256,128):
-        tokens=torch.randint(256,(2,length),device='cuda')
-        for m,opt,run in zip((ref,fast),opts,runtimes):
-            opt.zero_grad(set_to_none=True)
-            with torch.autocast('cuda',dtype=torch.bfloat16):loss=run(tokens)['loss']
-            loss.backward()
-        for p,q in zip(ref.parameters(),fast.parameters()):
-            assert (p.grad is None)==(q.grad is None)
-            if p.grad is not None:
-                relative=float((p.grad-q.grad).norm()/p.grad.norm().clamp_min(1e-8))
-                max_grad_relative=max(max_grad_relative,relative)
-                assert relative<.02,relative
-        for opt in opts:opt.step()
-        for p,q in zip(ref.parameters(),fast.parameters()):
-            max_parameter_delta=max(max_parameter_delta,float((p-q).abs().max().detach()))
-            assert float((p-q).norm().detach()/p.norm().detach().clamp_min(1e-8))<.003
-            for key in ('exp_avg','exp_avg_sq'):
-                if key in opts[0].state[p]:
-                    relative=float((opts[0].state[p][key]-opts[1].state[q][key]).norm()/opts[0].state[p][key].norm().clamp_min(1e-8))
-                    max_moment_relative=max(max_moment_relative,relative)
-                    assert relative<.04,relative
-    assert all(len(r.graphs)==2 for r in runtimes)
-    print(dict(max_grad_relative=max_grad_relative,max_parameter_delta=max_parameter_delta,
-               max_moment_relative=max_moment_relative))
-    for r in runtimes:r.clear()
 
 
 def test_changed_activation_uses_original_module_expression():

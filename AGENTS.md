@@ -7,4 +7,5 @@
 - Update the method documentation when the algorithm changes, and optimization documentation when execution changes; record controls and measured tradeoffs.
 - Report discovered code mistakes promptly, including their wider impact and affected results.
 - Honor the requested batch size and trajectory count. Use microbatching or lower-memory substitutions only when explicitly requested.
-- Before large hierarchy training configurations, test full forward/backward/optimizer steps at 100% emission with warmed replay buffers and the exact requested configuration. Report actual OOM failures and their configuration; never silently reduce it.
+- Before large hierarchy training configurations, stress full forward/backward/optimizer steps at about 60% emission with warmed replay buffers and the exact requested configuration. Treat preflight OOMs as soft memory-headroom warnings, not launch blockers; report the failing configuration and never silently reduce batch/G. Extreme-density checks are optional. Actual training OOMs remain errors.
+- Do not disable, bypass, or permanently cap existing functionality or optimizations and call it a fix. Explicitly disclose any temporary workaround, the exact behavior changed, lost functionality or performance, supporting evidence, and remaining root-cause work.

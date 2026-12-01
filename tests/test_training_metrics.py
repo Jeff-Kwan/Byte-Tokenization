@@ -72,18 +72,17 @@ def test_baseline_metrics_have_no_gates_or_route_fields():
 def test_replay_flags_reject_invalid_combinations_before_data_access(tmp_path,monkeypatch,flag,layers):
     from experiments import experiment
     config=Namespace(steps=1,length=5,batch_size=2,eval_windows=1,log_every=1,head_dim=2,width=4,
-                     checkpoint_every=250,layers_per_scale=layers,group_size=8,**{flag:True})
+                     checkpoint_every=250,layers_per_scale=layers,group_size=8,lr=.001,**{flag:True})
     monkeypatch.setattr(experiment,'open_bytes',lambda *args:pytest.fail('validation must precede data access'))
     with pytest.raises(ValueError,match='--cuda-graph'):
         experiment.train(config,tmp_path/'invalid',torch.device('cpu'))
 
 
-@pytest.mark.parametrize('hierarchy',[False,True])
-def test_training_wires_region_replay_without_nested_stage_graphs(tmp_path,monkeypatch,hierarchy):
+def test_training_wires_region_replay_without_nested_stage_graphs(tmp_path,monkeypatch):
     import json
     import numpy as np
     from experiments import experiment,region_graph
-    calls=[]
+    calls=[];hierarchy=True
 
     class Model(torch.nn.Module):
         def __init__(self):
@@ -100,13 +99,8 @@ def test_training_wires_region_replay_without_nested_stage_graphs(tmp_path,monke
         def __init__(self,model,*args,**kwargs):
             assert hierarchy and kwargs['selected_replay'];calls.append('stage')
         def stats(self):return {'type':'stage'}
+        def step_boundary(self):calls.append('boundary')
         def clear(self):calls.append('clear-stage')
-
-    class Whole:
-        def __init__(self,model):self.model=model;calls.append('whole')
-        def __call__(self,tokens,routes):return self.model(tokens,routes)
-        def stats(self):return {'type':'whole'}
-        def clear(self):calls.append('clear-whole')
 
     config=Namespace(steps=2,length=5,batch_size=2,eval_windows=1,log_every=1,head_dim=2,width=4,
         checkpoint_every=250,layers_per_scale=[[1,1] if hierarchy else [2]],group_size=8,lr=.001,seed=23,
@@ -118,10 +112,9 @@ def test_training_wires_region_replay_without_nested_stage_graphs(tmp_path,monke
     monkeypatch.setattr(experiment,'initial_reference',lambda *a:{})
     monkeypatch.setattr(experiment,'evaluate_models',lambda *a:{'done':True})
     monkeypatch.setattr(experiment,'AttentionBackboneGraphs',Stage)
-    monkeypatch.setattr(region_graph,'WholeModelGraphs',Whole)
     out=tmp_path/'training'
     assert experiment.train(config,out,torch.device('cpu'))=={'done':True}
-    assert calls==(['stage','clear-stage'] if hierarchy else ['whole','clear-whole'])
+    assert calls==['stage','boundary','boundary','clear-stage']
     logs=[json.loads(line) for line in (out/'training.jsonl').read_text().splitlines()]
     assert len(logs)==2
     assert logs[-1]['replay']['test']['type']==('stage' if hierarchy else 'whole')

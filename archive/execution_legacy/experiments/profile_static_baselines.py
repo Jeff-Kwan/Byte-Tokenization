@@ -7,7 +7,7 @@ from experiments.experiment import models,open_bytes,book_windows,windows,cosine
 from experiments.compiled_baseline import compile_baseline
 from experiments.input_pipeline import PinnedWindowLoader
 from experiments.microbatch import backward_microbatch
-from experiments.benchmark_optimized_pg19 import NvmlSampler,window_average
+from experiments.profiling import NvmlSampler,window_average
 
 
 def main():

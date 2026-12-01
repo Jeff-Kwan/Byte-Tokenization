@@ -39,6 +39,16 @@ class LocalAttentionBlock(nn.Module):
                                  nn.SiLU(), nn.Linear(dim * mlp_ratio, dim, bias=False))
 
     def forward(self, x):
+        if (getattr(self,'whole_byte_compile',False) and x.is_cuda
+                and not torch.compiler.is_compiling()
+                and self.attention.position_encoding=='alibi'
+                and self.attention.qkv.bias is None and self.attention.out.bias is None):
+            from model.fused_regions import compiled_byte_block
+            self.attention.prepare(x.size(1),x.device)
+            return compiled_byte_block(x,self.attention_norm.weight,
+                self.attention.qkv.weight,self.attention.out.weight,self.mlp_norm.weight,
+                self.mlp[0].weight,self.mlp[2].weight,
+                self.attention_norm.eps,self.mlp_norm.eps,self.attention.block_mask,self.attention.slopes)
         if self.fused_regions and x.is_cuda:
             from model.fused_regions import compiled_norm, compiled_mlp_residual
             normalized = compiled_norm(x, self.attention_norm.weight,
@@ -168,12 +178,13 @@ class AttentionHierarchy(RoutedByteModel):
                     output.bias.copy_(output.bias.asinh())
                 elif gate_policy_link == "asinh-sigmoid":
                     output.bias.copy_(output.bias.sinh())
+        pool_heads = {"heads": heads} if getattr(pooling_factory, "requires_heads", False) else {}
         if self.coarse_dim != dim:
             if not isinstance(pooling_factory, type) or not issubclass(pooling_factory, ProjectedResidualAttentionPool):
                 raise ValueError("unequal scale widths require a projected attention pooling factory")
-            self.pooling = nn.ModuleList([pooling_factory(dim, out_dim=self.coarse_dim)])
+            self.pooling = nn.ModuleList([pooling_factory(dim, out_dim=self.coarse_dim, **pool_heads)])
         else:
-            self.pooling = nn.ModuleList(pooling_factory(dim) for _ in self.gates)
+            self.pooling = nn.ModuleList(pooling_factory(dim, **pool_heads) for _ in self.gates)
         self.pool_norms = nn.ModuleList(nn.RMSNorm(scale_dims[i+1], eps=1e-5) for i in range(len(self.gates)))
         self.deduplicate_routes = False
         self.single_route_ntp = False
@@ -200,7 +211,7 @@ class AttentionHierarchy(RoutedByteModel):
         if tokens.ndim != 2 or not all(tokens.shape):
             raise ValueError("expected nonempty [batch, bytes] tokens")
         actions = (None,) * len(self.gates) if actions is None else actions
-        if self.gates and group_size < 2 and all(action is None for action in actions) and threshold is None:
+        if self.gates and group_size < 2 and self.lambda_route != 0 and all(action is None for action in actions) and threshold is None:
             raise ValueError("group routing requires at least two trajectories")
         if len(actions) != len(self.gates):
             raise ValueError("supply one replay mask per gate")
@@ -210,7 +221,7 @@ class AttentionHierarchy(RoutedByteModel):
         run_stage = (lambda index, x: self.stages[index](x)) if stage_backbone is None else stage_backbone
         encode = getattr(run_stage, 'encode', None)
         use_encode = (encode is not None and getattr(run_stage, 'selected', None) is not None
-                      and self.optimize_routes and self.gates and routes > 1
+                      and self.optimize_routes and self.gates and (routes > 1 or self.lambda_route == 0)
                       and self.single_route_ntp and self.training and torch.is_grad_enabled())
         precomputed_logits = prepared = None
         if use_encode:
@@ -230,12 +241,26 @@ class AttentionHierarchy(RoutedByteModel):
             policy, intervals, _, _ = self._emit_intervals(
                 0, fine, actions[0], available, endpoints, available, threshold=threshold)
             return self._hierarchy_result(tokens, fine, policy, intervals, run_stage, ablate_coarse)
-        return self._result([self.out_norm(fine)], tokens, [])
+        return self._result([fine], tokens, [])
 
     @staticmethod
     def coarse_slots(count, byte_length, grid=128):
         """Pad causal coarse work without extending past the full-byte grid."""
         return min((count + grid - 1) // grid * grid, (byte_length + 127) // 128 * 128)
+
+    def encode_policy_level(self,level,value,rows=None,masks=None,slots=None,prepared=None):
+        """Deterministic encoder/gate; sampling and representatives are external."""
+        if level==0:
+            hidden=self.stages[0](self.embedding(value))[:,None]
+        else:
+            from model.routed import interval_offsets
+            offsets=interval_offsets(masks[:,None],slots)
+            pool=self.pooling[level-1]
+            pooled=(pool.forward_prepared(prepared,offsets,rows=rows) if prepared else
+                    pool(value,offsets,rows=rows))
+            pooled=self.pool_norms[level-1](pooled)
+            hidden=self.stages[level](pooled[:,0])[:,None]
+        return hidden,self.gates[level](hidden).squeeze(-1).float()
 
     def _hierarchy_result(self, tokens, fine, policy, intervals, run_stage, ablate):
         """Original full-group execution, also used when no duplicates are found."""
@@ -256,7 +281,7 @@ class AttentionHierarchy(RoutedByteModel):
 
     def _decode_post(self, sequence, run_stage):
         replay = getattr(run_stage, "post", None)
-        return replay(sequence) if replay is not None else self.post_norm(self.post(sequence))
+        return replay(sequence) if replay is not None else self.post(sequence)
 
     def _deduplicated_result(self, tokens, fine, routes, actions, run_stage, ablate, threshold):
         from model.route_dedup import unique_routes

@@ -3,7 +3,7 @@ from copy import deepcopy
 import pytest
 import torch
 
-from experiments.backbone_graph import AttentionBackboneGraphs
+from experiments.region_graph import capture_region
 from experiments.microbatch import backward_microbatch
 
 
@@ -23,13 +23,14 @@ def test_microbatch_replay_preserves_gradients_and_optimizer_updates():
     torch.manual_seed(19)
     model = ReplayedStage().cuda()
     reference = deepcopy(model)
-    cache = AttentionBackboneGraphs(model, max_shapes=1)
+    sample=torch.zeros(4,16,8,device='cuda',requires_grad=True)
+    cache = capture_region(model.stem,(sample,))
     parts = (torch.randn(4, 16, 8, device="cuda"),
              torch.randn(4, 16, 8, device="cuda") * 3 + 2)
     for _ in range(2):
         model.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            output = cache(0, parts[0].clone().requires_grad_())
+            output = cache(parts[0].clone().requires_grad_())
         output.square().mean().backward()
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
@@ -42,7 +43,7 @@ def test_microbatch_replay_preserves_gradients_and_optimizer_updates():
                 expected = reference.stem(part).square().mean()
             (expected / 2).backward()
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                actual = cache(0, part.clone().requires_grad_()).square().mean()
+                actual = cache(part.clone().requires_grad_()).square().mean()
             if index:
                 # A subsequent graph forward must not overwrite accumulated gradients.
                 torch.testing.assert_close(model.stem.weight.grad, first_gradient, rtol=0, atol=0)
@@ -60,4 +61,4 @@ def test_microbatch_replay_preserves_gradients_and_optimizer_updates():
         for parameter, expected_parameter in zip(model.parameters(), reference.parameters(), strict=True):
             torch.testing.assert_close(parameter, expected_parameter, rtol=0, atol=0)
         torch.testing.assert_close(model.unused, torch.ones_like(model.unused), rtol=0, atol=0)
-    cache.clear()
+    torch.cuda.synchronize()

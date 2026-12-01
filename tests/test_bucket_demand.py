@@ -34,7 +34,7 @@ def test_reward_capacity_evicts_stale_exact_demand_before_recent_fallback(monkey
     from types import SimpleNamespace
     from experiments.backbone_graph import RewardGraphs
     cache = RewardGraphs(torch.nn.Linear(1,1), 2, cache_gib=1, cache_policy='bucket')
-    cache.graphs.update(large=object(), small=object())
+    cache.graphs.update(large=(None,()), small=(None,()))
     cache.pool_bytes.update(large=100, small=100)
     cache.pool_shapes.update(large=(1,8192), small=(1,1024))
     cache.demand.observe('small'); cache.demand.accessed('small')
@@ -50,15 +50,48 @@ def test_reward_capacity_evicts_stale_exact_demand_before_recent_fallback(monkey
     assert victims == ['large']
 
 
-def test_selected_eviction_waits_until_step_boundary(monkeypatch):
+def test_selected_graph_eviction_only_at_explicit_boundary(monkeypatch):
     import torch
     from experiments.region_graph import SelectedGraphs
-    cache = SelectedGraphs(None, 1, 1024, bucket_policy=True)
-    old = object()
-    cache.graphs['old'] = old
-    cache.pending_victim = 'old'
-    assert cache.graphs['old'] is old
-    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
-    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    cache=SelectedGraphs(None,1,1024)
+    old=object();cache.graphs['old']=(old,)
+    for _ in range(4):cache.demand.observe('new')
+    cache.boundary_eviction.propose('new')
+    calls=[];monkeypatch.setattr(torch.cuda,'synchronize',lambda:calls.append('sync'))
+    assert cache.graphs=={'old':(old,)}
     cache.step_boundary()
-    assert not cache.graphs and cache.bucket_evictions == 1
+    assert not cache.graphs and calls==['sync'] and cache.bucket_evictions==1
+
+
+def test_owned_replay_pins_resources_until_autograd_graph_is_released(monkeypatch):
+    import gc,weakref,torch
+    from execution.lifetime import OwnedReplay,BoundaryEviction
+    class Resource:pass
+    resource=Resource();ref=weakref.ref(resource)
+    owner=OwnedReplay(lambda x:x.square(),resources=[resource]);del resource
+    x=torch.ones(3,requires_grad=True);y=owner(x)
+    assert owner.in_use
+    eviction=BoundaryEviction();d=BucketDemand()
+    for _ in range(4):d.observe('new')
+    graphs={'old':(owner,)};eviction.propose('new')
+    monkeypatch.setattr(torch.cuda,'synchronize',lambda:None)
+    assert not eviction.finish(graphs,d,1)
+    y.sum().backward()
+    # Even completed backward may be retained by the caller for another backward.
+    assert not eviction.finish(graphs,d,1)
+    del y;gc.collect()
+    assert not owner.in_use
+    assert eviction.finish(graphs,d,1)
+    del owner;gc.collect();assert ref() is None
+
+
+def test_disabled_training_cache_never_synchronizes_for_eviction(monkeypatch):
+    import torch
+    from execution.lifetime import BoundaryEviction
+    d=BucketDemand()
+    for _ in range(4):d.observe('new')
+    retirement=BoundaryEviction();retirement.propose('new')
+    def forbidden(*args,**kwargs):raise AssertionError('disabled cache must not sync')
+    monkeypatch.setattr(torch.cuda,'synchronize',forbidden)
+    assert not retirement.finish({},d,0)
+    assert retirement.pending is None

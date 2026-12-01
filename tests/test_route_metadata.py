@@ -381,33 +381,6 @@ def test_result_region_preserves_joint_gradients_and_independent_penalties(skip_
     for a,b in zip(outputs[0][1:],outputs[1][1:]):torch.testing.assert_close(a,b,atol=1e-7,rtol=1e-6)
 
 
-def test_baseline_compact_loss_preserves_gradients_and_adamw_on_cpu():
-    from experiments.region_graph import LossRegion, WholeModelGraphs
-    torch.manual_seed(602)
-    reference=AttentionHierarchy((1,),dim=8,heads=1)
-    reference.stages=nn.ModuleList([nn.Linear(8,8,bias=False)])
-    optimized=copy.deepcopy(reference)
-    wrapper=WholeModelGraphs(optimized)
-    opts=[torch.optim.AdamW(model.parameters(),lr=.001) for model in [reference,optimized]]
-    for length in [17,19,17]:
-        tokens=torch.randint(256,(2,length))
-        values=[]
-        for model,opt,forward in zip([reference,optimized],opts,[lambda t:reference(t,1),wrapper]):
-            opt.zero_grad(set_to_none=True)
-            result=forward(tokens);result['loss'].backward();values.append(result)
-        assert values[1]['loss'].requires_grad and not values[1]['byte_loss'].requires_grad
-        torch.testing.assert_close(values[0]['loss'],values[1]['loss'])
-        torch.testing.assert_close(values[0]['byte_loss'],values[1]['byte_loss'])
-        for a,b in zip(reference.parameters(),optimized.parameters()):torch.testing.assert_close(a.grad,b.grad)
-        for opt in opts:opt.step()
-        for a,b in zip(reference.parameters(),optimized.parameters()):
-            torch.testing.assert_close(a,b)
-            for key in ['step','exp_avg','exp_avg_sq']:
-                torch.testing.assert_close(opts[0].state[a][key],opts[1].state[b][key])
-    region=LossRegion(optimized)
-    loss=region(tokens)
-    assert isinstance(loss,torch.Tensor) and loss.requires_grad
-    assert not region.byte_loss.requires_grad
 
 
 def test_shared_variance_preserves_dense_routing_gradients_and_adamw():
@@ -504,9 +477,9 @@ def test_metadata_selected_region_bf16_gradients_and_optimizer():
         assert graphs.upstream is not None and graphs.upstream.graphs
         assert graphs.upstream.preparation_graphs
         assert graphs.result is not None and graphs.result.graphs
-        assert len(graphs.result.graphs)==2  # Active routing and deterministic shortcut.
+        assert graphs.result.hits>0
         assert graphs.routing is not None and not graphs.routing.graphs  # No nested capture.
-        assert not graphs._graphs[0]  # Encoder replay never nests a fine-stage graph.
+        assert not hasattr(graphs,'_graphs')  # Encoder replay never nests stage graphs.
         assert graphs.reward.graphs
         optimized.eval()
         with torch.no_grad(),torch.autocast('cuda',dtype=torch.bfloat16):

@@ -14,7 +14,7 @@ command=(.venv/bin/python -u -m experiments.experiment train \
   --length 16384 --batch-size 16 --group-size 5 --epochs 1 --cosine --lr 1e-3 --min-lr 1e-4 --weight-decay 0.1 \
   --seed 5678 --compile --cuda-graph-backbone --coarse-graph-cache 4 \
   --single-route-ntp --deduplicate-routes --optimize-routes --cuda-graph-selected --pinned-input --cuda-graph-reward --cuda-graph-routing \
-  --fused-regions --reward-cache-policy bucket --cpu-threads 1 --coarse-bucket-size 1024 --coarse-replay-delay 256 \
+  --fused-regions --reward-cache-policy bucket --cpu-threads 1 --coarse-bucket-size 1024 \
   --log-every 200 --log-details-every 0 --reward-graph-admission-hits 4 --reward-graph-cache 16 --reward-graph-cache-gib 16 --bucket-reward-rows --full-validation --checkpoint-every 1000 \
   --output "$output")
 if [[ "${DRY_RUN:-0}" == 1 ]]; then

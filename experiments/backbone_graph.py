@@ -1,27 +1,11 @@
-"""CUDA graph replay for byte models and packed hierarchy stages."""
+"""Per-level encoder/gate replay and post-final-gate hierarchy decoders."""
 from collections import OrderedDict, deque
 import gc
 import time
 
 import torch
-
-
-def _capture_stage(scale, sequence, convolutional, pool=None):
-    names, parameters = zip(*scale.named_parameters())
-
-    def forward(x, *weights):
-        if convolutional:
-            return torch.func.functional_call(scale, dict(zip(names, weights)), (x,))
-        return torch.func.functional_call(
-            scale, dict(zip(names, weights)), (), {"inputs_embeds": x}).last_hidden_state
-
-    # Fresh autograd leaves keep capture independent of earlier eager outputs.
-    # The views share the optimizer's weight storage and need no copies on replay.
-    leaves = tuple(p.detach().requires_grad_(p.requires_grad) for p in parameters)
-    sample = torch.zeros_like(sequence, requires_grad=sequence.requires_grad)
-    with torch.cuda.device(sequence.device), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-        graph = torch.cuda.make_graphed_callables(forward, (sample, *leaves), num_warmup_iters=2, pool=pool)
-    return lambda x: graph(x, *parameters)
+from execution.cache import ReplayCache
+from execution.staging import binding_key,retire_dependents
 
 
 class RoutingGraphs:
@@ -72,19 +56,16 @@ class RewardGraphs:
     """
 
     def __init__(self, model, max_shapes, coarse_bucket_size=128, bucket_rows=False, cache_gib=None,
-                 admission_hits=None, cache_policy="retained"):
-        if cache_policy not in ("retained", "legacy", "coverage", "bucket"):
-            raise ValueError("invalid reward cache policy")
+                 admission_hits=None, cache_policy="bucket"):
+        if cache_policy != "bucket":
+            raise ValueError("historical replay policies are archived; use bucket")
         self.cache_policy = cache_policy
-        from execution.replay_policy import BucketDemand
-        self.demand = BucketDemand() if cache_policy == "bucket" else None
+        self.cache=ReplayCache(max_shapes,training=False,entries=OrderedDict())
+        self.demand=self.cache.demand
         self.compatible_hits = self.pressure_releases = self.capture_attempts = 0
         self.capture_ms = 0.
         self.last_capture_call = -64
         self.retry_after = {}
-        from experiments.replay_capacity import SavingsScheduler
-        self.scheduler = SavingsScheduler(self._signature, lambda k:(k[0][2][2][0],k[1]),
-            lambda k:k[0][2][2][0]*(k[0][3][2][1]+k[1])) if cache_policy == "coverage" else None
         if admission_hits is not None and admission_hits < 1:
             raise ValueError('reward admission hits must be positive')
         self.model = model
@@ -96,7 +77,7 @@ class RewardGraphs:
         self.pool_bytes = {}
         self.pool_shapes = {}
         self.too_large = set()  # Historical diagnostics only; never blocks later admission.
-        self.graphs = OrderedDict()
+        self.graphs = self.cache.entries
         self.shared_inputs = {}
         self.shared_refs = {}
         self.entry_shared_key = {}
@@ -105,10 +86,12 @@ class RewardGraphs:
         self.logical_rows = self.physical_rows = 0
         self.logical_token_slots = self.physical_token_slots = 0
         self.admission_rejections = 0
+        self.last_budget_decision=None
+        self.input_sources=None
 
     def _evict(self, key):
         # Only forward-only workspaces are released here. Group costs already
-        # own copies, and training forward/backward graph pools stay retained.
+        # own copies; training pools retire separately at completed-step boundaries.
         torch.cuda.synchronize()
         del self.graphs[key]
         shared = self.entry_shared_key.pop(key)
@@ -121,62 +104,27 @@ class RewardGraphs:
         self.evictions += 1
         if self.demand:self.demand.forget(key)
 
+    def cache_footprint(self):
+        from execution.accounting import cache_footprint
+        borrowed={(tensor.device,tensor.untyped_storage().data_ptr())
+                  for key,entry in self.graphs.items() for i,tensor in enumerate(entry[1])
+                  if len(key[0][i])>3}
+        return cache_footprint(self.pool_bytes,self.graphs,borrowed)
+
     def _reserve_for(self, rows, slots, candidate):
-        if not self.pool_bytes or (self.byte_budget is None and self.cache_policy not in ("coverage", "bucket")):
-            return True
-        nearest = min(self.pool_shapes, key=lambda key: (
-            self.pool_shapes[key][1] != slots,
-            abs(self.pool_shapes[key][0] - rows),
-            abs(self.pool_shapes[key][1] - slots)))
-        old_rows, old_slots = self.pool_shapes[nearest]
-        estimate = self.pool_bytes[nearest] * rows / old_rows * max(1., slots / max(1, old_slots)) * 1.2
-        # Reward bytes alone omit retained encoder/selected/result pools.
-        # Leave half the device for active tensors and uncaptured workspaces.
-        device = next(self.model.parameters()).device
-        graph_limit = torch.cuda.get_device_properties(device).total_memory // 2
-        all_pools = sum(s['total_size'] for s in torch.cuda.memory_snapshot()
-                        if tuple(s['segment_pool_id']) != (0, 0))
-        required = max(0 if self.byte_budget is None else sum(self.pool_bytes.values()) + estimate - self.byte_budget,
-                       all_pools + estimate - graph_limit)
-        if self.cache_policy == "coverage":
-            victims=self.scheduler.plan(candidate,self.graphs,self.pool_bytes,max(0,required),len(self.graphs)>=self.max_shapes)
-            if victims is None:
-                self.admission_rejections+=1
-                return False
-            for victim in victims:self._evict(victim)
-            if victims:torch.cuda.empty_cache()
-            return True
-        if self.demand:
-            while self.graphs and (required > 0 or len(self.graphs) >= self.max_shapes):
-                victim = self.demand.victim(self.graphs)
-                required -= self.pool_bytes[victim]
-                self._evict(victim)
-            if required > 0:
-                self.admission_rejections += 1
-                return False
-            return True
-        if self.cache_policy == "retained":
-            if required > 0:
-                self.admission_rejections += 1
-                return False
-            return True
-        victims = []
-        frequency = self.recent.count(candidate)
-        # A rare shape stays eager when capturing it would evict more useful
-        # graphs. Once the workload shifts, old keys age out of this history.
-        for key in sorted(self.graphs, key=self.recent.count):
-            if required <= 0:
-                break
-            if self.recent.count(key) >= frequency:
-                self.admission_rejections += 1
-                return False
-            victims.append(key)
-            required -= self.pool_bytes[key]
-        if required > 0:
-            self.admission_rejections += 1
-            return False
-        for key in victims:
-            self._evict(key)
+        # Estimates choose cache victims; they never veto hardware execution.
+        estimate=0
+        if self.pool_bytes:
+            nearest=min(self.pool_shapes,key=lambda k:abs(self.pool_shapes[k][0]-rows)+abs(self.pool_shapes[k][1]-slots))
+            old_rows,old_slots=self.pool_shapes[nearest]
+            estimate=self.pool_bytes[nearest]*rows/old_rows*max(1.,slots/max(1,old_slots))
+        before=self.cache_footprint()['total_bytes']
+        while self.graphs and (len(self.graphs)>=self.max_shapes or
+                              (self.byte_budget is not None and self.cache_footprint()['total_bytes']+estimate>self.byte_budget)):
+            victim=self.demand.victim(self.graphs) if self.demand else next(iter(self.graphs))
+            self._evict(victim)
+        self.last_budget_decision=dict(reason='admit_for_measurement',budget_bytes=self.byte_budget,
+            resident_bytes_before=before,estimated_candidate_pool_bytes=estimate)
         return True
 
     def _release_for_fallback(self):
@@ -187,41 +135,6 @@ class RewardGraphs:
             for key in list(self.graphs):
                 self._evict(key)
             torch.cuda.empty_cache()
-
-    def _workspace_reserve(self, rows, length, dim):
-        # Conservative eager reward workspace, excluding already-live selected
-        # activations/pools. Covers logits/CE and several bf16 feature buffers.
-        post = getattr(self.model, "post", None)
-        post_depth = len(post) if post is not None else 0
-        return 2 * 2**30 + rows * length * (dim * 2 * (12 + 2 * post_depth) + 256 * 4 + 16)
-
-    def _fallback_headroom(self, rows, length, dim):
-        if self.cache_policy == "legacy":
-            self._release_for_fallback()
-            return
-        if not self.graphs:
-            return
-        device = next(self.model.parameters()).device
-        free, _ = torch.cuda.mem_get_info(device)
-        # Unused private-pool bytes cannot serve eager allocations. Count only
-        # inactive space in the ordinary allocator, excluding other devices.
-        ordinary_slack = sum(s['total_size'] - s['active_size'] for s in torch.cuda.memory_snapshot()
-                             if tuple(s['segment_pool_id']) == (0, 0) and s['device'] == device.index)
-        available = free + ordinary_slack
-        needed = self._workspace_reserve(rows, length, dim)
-        if available >= needed:
-            return
-        # Pressure-only release: keep useful forward graphs on ordinary misses.
-        pressure_order = (self.demand.eviction_order(self.graphs)
-                          if self.demand else sorted(self.graphs, key=self.recent.count))
-        for key in pressure_order:
-            reclaimed = self.pool_bytes[key]
-            self._evict(key)
-            self.pressure_releases += 1
-            available += reclaimed
-            if available >= needed:
-                break
-        torch.cuda.empty_cache()
 
     @staticmethod
     def _signature(k):
@@ -246,25 +159,22 @@ class RewardGraphs:
         n = int(masks.sum(-1).max()) if emission_count is None else emission_count
         slots = self.model.coarse_slots(n, fine.size(2), self.coarse_bucket_size)
         inputs = (tokens, fine, rows, masks, *(prepared or ()))
+        borrowed=self.input_sources.borrowed(inputs) if self.input_sources is not None else {}
         metadata = [(x.device, x.dtype, x.shape) for x in inputs]
+        for i in borrowed:metadata[i]=(*metadata[i],borrowed[i].key)
         metadata[2] = (rows.device, rows.dtype, (target_rows,))
         metadata[3] = (masks.device, masks.dtype, (target_rows, masks.size(1)))
         key = (tuple(metadata), slots, ablate)
 
         request_key=key
-        admit = self.demand.observe(key, self.admission_hits or 4) if self.demand else False
-        if self.scheduler:self.scheduler.observe(request_key)
-        if self.cache_policy != "legacy" and key not in self.graphs:
-            compatible = self._compatible_key(key, count)
-            if (compatible is not None and self.scheduler and self.scheduler.clock%32==0 and self.scheduler.requests.count(request_key)>=32
-                    and self.calls>=self.retry_after.get(request_key,0)
-                    and self.scheduler.plan(request_key,self.graphs,self.pool_bytes) is not None):
-                compatible=None
-            if compatible is not None and not admit:
-                self.compatible_hits += 1
-                key = compatible
-                metadata, slots, _ = key
-                target_rows = metadata[2][2][0]
+        admit = self.cache.observe(key, self.admission_hits or 4) if self.demand else False
+        key=self.cache.resolve(key,admit,signature=self._signature,
+            minimum=(count,key[1]),capacity=lambda k:(k[0][2][2][0],k[1]),
+            cost=lambda k:k[0][2][2][0]*(k[1]+request_key[0][3][2][1]),prefer_admitted=True)
+        if key!=request_key:
+            self.compatible_hits+=1
+            metadata,slots,_=key
+            target_rows=metadata[2][2][0]
 
         def forward(*values):
             return self.model._packed_route_objective(
@@ -272,7 +182,6 @@ class RewardGraphs:
                 slots=slots, prepared=values[4:] or None)[1]
 
         def ordinary_impl():
-            self._fallback_headroom(target_rows, fine.size(2), max(fine.size(-1), getattr(self.model, "coarse_dim", fine.size(-1))))
             self.logical_rows += count
             self.physical_rows += target_rows if self.bucket_rows else count
             self.logical_token_slots += count * n
@@ -288,10 +197,7 @@ class RewardGraphs:
                 slots=n if emission_count is not None else None, prepared=prepared)[1]
 
         def ordinary():
-            begin=self.scheduler.start() if self.scheduler else None
-            value=ordinary_impl()
-            if self.scheduler:self.scheduler.finish(begin,request_key,False)
-            return value
+            return ordinary_impl()
 
         def copy_inputs(static):
             for index, (destination, source) in enumerate(zip(static, inputs)):
@@ -300,7 +206,7 @@ class RewardGraphs:
                     if count < target_rows:
                         destination[count:].zero_()
                 else:
-                    destination.copy_(source)
+                    if destination.data_ptr()!=source.data_ptr():destination.copy_(source)
 
         if (not self.max_shapes or not self.model.training or not fine.is_cuda
                 or not torch.is_autocast_enabled("cuda")
@@ -316,21 +222,14 @@ class RewardGraphs:
         was_cached = key in self.graphs
         if key not in self.graphs and seen:
             if self.calls<self.retry_after.get(key,0):return ordinary()
-            if self.cache_policy != "legacy":
-                if self.calls-self.last_capture_call<64:return ordinary()
-                if self.cache_policy == "retained" and len(self.graphs) >= self.max_shapes:
-                    stale = next((k for k in self.graphs if k not in self.recent), None)
-                    if stale is None:return ordinary()
-                    self._evict(stale)
-            evictions_before=self.evictions
+            if self.calls-self.last_capture_call<64:return ordinary()
             if not self._reserve_for(target_rows, slots, key):
-                if self.cache_policy != "legacy":self.retry_after[key]=self.calls+64
+                self.retry_after[key]=self.calls+64
                 return ordinary()
-            if self.demand:self.demand.captured()
+            if self.demand:self.cache.captured()
             self.capture_attempts+=1
             self.last_capture_call=self.calls
             if len(self.graphs) >= self.max_shapes:
-                if self.cache_policy == "retained":return ordinary()
                 if not self.bucket_rows:
                     return ordinary()
                 # Forward-only outputs have already been copied to independent
@@ -338,6 +237,7 @@ class RewardGraphs:
                 self._evict(next(iter(self.graphs)))
             capture_started=time.perf_counter()
             resources = []
+            resources.extend(binding.owner for binding in borrowed.values())
             if slots:
                 for module in self.model.stages[1].modules():
                     if isinstance(module, LocalAttention):
@@ -351,7 +251,8 @@ class RewardGraphs:
             shared_key = tuple(metadata[i] for i in range(len(inputs)) if i not in (2, 3))
             if shared_key not in self.shared_inputs:
                 self.shared_inputs[shared_key] = {
-                    i: torch.empty_like(x) for i, x in enumerate(inputs) if i not in (2, 3)}
+                    i: x.detach() if i in borrowed else torch.empty_like(x)
+                    for i, x in enumerate(inputs) if i not in (2, 3)}
             shared = self.shared_inputs[shared_key]
             static = tuple(shared[i] if i in shared else
                            torch.empty(metadata[i][2], dtype=x.dtype, device=x.device)
@@ -375,40 +276,30 @@ class RewardGraphs:
             self.pool_bytes[key] = sum(segment["total_size"] for segment in torch.cuda.memory_snapshot()
                                        if segment["segment_pool_id"] == pool)
             self.pool_shapes[key] = (target_rows, slots)
-            all_pools = sum(s['total_size'] for s in torch.cuda.memory_snapshot()
-                            if tuple(s['segment_pool_id']) != (0, 0))
-            graph_limit = torch.cuda.get_device_properties(fine.device).total_memory // 2
-            if all_pools > graph_limit:
-                # Estimates can miss a shape's true footprint. Reject the
-                # new forward-only graph before ordinary execution; release
-                # local references as well as the cache's ownership.
+            # Enforce measured retained cache cost, never total GPU usage.
+            while self.byte_budget is not None and self.cache_footprint()['total_bytes']>self.byte_budget and len(self.graphs)>1:
+                victims=[k for k in self.graphs if k!=key]
+                victim=self.demand.victim(victims) if self.demand else victims[0]
+                self._evict(victim)
+            footprint=self.cache_footprint()
+            self.last_budget_decision=dict(reason='retained',budget_bytes=self.byte_budget,**footprint)
+            if self.byte_budget is not None and footprint['total_bytes']>self.byte_budget:
+                # Decline cache persistence, not execution of this shape. The
+                # captured forward still computes this batch at the same B/G.
+                graph.replay();value=output[:count].clone()
+                self.last_budget_decision['reason']='single_entry_exceeds_cache_budget'
+                self.too_large.add(key);self.admission_rejections+=1
                 self.retry_after[key]=self.calls+64
-                self.too_large.add(key)
-                if self.cache_policy != "legacy":self._evict(key)
-                else:self._release_for_fallback()
-                del graph, output, static, resources, shared
+                self._evict(key)
+                del graph,output,static,resources,shared
                 torch.cuda.empty_cache()
-                return ordinary()
-            if self.byte_budget is not None:
-                if self.pool_bytes[key] > self.byte_budget:
-                    self.too_large.add(key)  # Diagnostic only; not an admission blacklist.
-                    self.retry_after[key]=self.calls+64
-                    self._evict(key)
-                    del graph, output, static, resources
-                    torch.cuda.empty_cache()
-                    return ordinary()
-                if self.cache_policy != "legacy" and sum(self.pool_bytes.values()) > self.byte_budget:
-                    self.retry_after[key]=self.calls+64
-                    self._evict(key)
-                    del graph, output, static, resources, shared
-                    torch.cuda.empty_cache()
-                    return ordinary()
-                while sum(self.pool_bytes.values()) > self.byte_budget:
-                    self._evict(next(iter(self.graphs)))
-            elapsed_capture_ms = (time.perf_counter()-capture_started)*1000
+                self.logical_rows+=count;self.physical_rows+=target_rows
+                self.logical_token_slots+=count*n;self.physical_token_slots+=target_rows*slots
+                elapsed_capture_ms=self.cache.capture_finished(capture_started)
+                self.capture_ms+=elapsed_capture_ms
+                return value
+            elapsed_capture_ms = self.cache.capture_finished(capture_started)
             self.capture_ms += elapsed_capture_ms
-            if self.scheduler:
-                self.scheduler.captured(elapsed_capture_ms,self.evictions>evictions_before)
         if key in self.graphs:
             self.hits += int(was_cached)
             self.replays += 1
@@ -417,146 +308,91 @@ class RewardGraphs:
             self.logical_token_slots += count * n
             self.physical_token_slots += target_rows * slots
             self.graphs.move_to_end(key)
-            if self.demand:self.demand.accessed(key)
+            if self.demand:self.cache.accessed(key)
             graph, static, output, _ = self.graphs[key]
-            begin=self.scheduler.start() if self.scheduler else None
             copy_inputs(static)
             graph.replay()
-            if self.scheduler:self.scheduler.finish(begin,key,True)
             return output[:count]
         return ordinary()
 
 
-class CoarseBackboneGraphs:
-    """Replay recurrent padded shapes, with a separate graph pool per scale and shape.
+class AttentionBackboneGraphs:
+    """Hierarchy regions with owned buffers and deferred bucket replacement.
 
-    Use for full training batches with one forward followed by backward per model.
-    Each replay reuses its captured activation and gradient storage.
+    Forward only proposes victims. Completed-step boundaries reclaim owners
+    after their autograd contexts and CUDA work have finished. Bucket admission
+    and replacement remain adaptive.
     """
 
-    def __init__(self, model, max_shapes=2, *, convolutional=False):
-        if max_shapes < 0:
-            raise ValueError("max_shapes must be nonnegative")
-        self.convolutional = convolutional
-        self.scales = model.stages if convolutional else model.scales
-        self.max_shapes = max_shapes
-        self._graphs = [{} for _ in self.scales]
-        self._recent = [deque(maxlen=32) for _ in self.scales]
-
-    def clear(self):
-        """Release graph pools after the current backward has finished."""
-        for graphs, recent in zip(self._graphs, self._recent):
-            graphs.clear()
-            recent.clear()
-        gc.collect()
-
-    def __call__(self, scale_index, sequence):
-        if self.convolutional and scale_index not in (0, len(self.scales) - 1) and self.max_shapes:
-            length = sequence.size(1)
-            padded = torch.nn.functional.pad(sequence, (0, 0, 0, (-length) % 256))
-            return self._run(scale_index, padded)[:, :length]
-        return self._run(scale_index, sequence)
-
-    def _run(self, scale_index, sequence):
-        scale = self.scales[scale_index]
-        if (not self.max_shapes or not sequence.is_cuda or not scale.training
-                or not torch.is_grad_enabled() or not sequence.requires_grad
-                or not torch.is_autocast_enabled("cuda")
-                or torch.get_autocast_dtype("cuda") != torch.bfloat16):
-            return scale(sequence) if self.convolutional else scale(inputs_embeds=sequence).last_hidden_state
-
-        key = (sequence.device, sequence.dtype, sequence.shape)
-        graphs = self._graphs[scale_index]
-        recent = self._recent[scale_index]
-        seen = key in recent
-        recent.append(key)
-        if key in graphs:
-            return graphs[key](sequence)
-        if seen and len(graphs) >= self.max_shapes:
-            stale = next((shape for shape in graphs if shape not in recent), None)
-            if stale is not None:
-                del graphs[stale]
-                gc.collect()
-        if seen and len(graphs) < self.max_shapes:
-            graphs[key] = _capture_stage(scale, sequence, self.convolutional)
-            return graphs[key](sequence)
-        return scale(sequence) if self.convolutional else scale(inputs_embeds=sequence).last_hidden_state
-
-
-class AttentionBackboneGraphs(CoarseBackboneGraphs):
-    """Replay complete SWA blocks; retain each captured shape's attention masks.
-
-    Training caches have bounded capacity; coverage mode permits completed-step retirement.
-    Admitted shapes keep
-    their CUDA graph for the whole run, so no captured graph is destroyed while
-    training is in flight. Once the cache is full, further shapes run on the
-    ordinary compiled path. Destroying a graphed callable is unsafe here:
-    ``make_graphed_callables`` retains reference cycles, so unreachable graphs
-    are only reclaimed by the cyclic collector, which can run during capture or
-    replay and free a private graph pool out from under queued kernels.
-    """
-
-    def __init__(self, model, max_shapes=2, *, post_replay=False, reward_replay=False, routing_replay=False,
-                 coarse_bucket_size=128, reward_cache=None, bucket_reward_rows=False, reward_cache_gib=None, coarse_admission_delay=0,
-                 selected_replay=False, reward_admission_hits=None, reward_cache_policy="retained"):
-        super().__init__(model, max_shapes=max_shapes, convolutional=True)
-        if len(getattr(model, "gates", ())) > 1:
-            selected_replay = reward_replay = routing_replay = False
+    def __init__(self, model, max_shapes=2, *, reward_replay=False, routing_replay=False,
+                 coarse_bucket_size=128, reward_cache=None, bucket_reward_rows=False, reward_cache_gib=None,
+                 selected_replay=False, reward_admission_hits=None, reward_cache_policy="bucket"):
+        if reward_cache_policy!='bucket':
+            raise ValueError('historical replay policies are archived; use bucket')
+        if not selected_replay or not getattr(model,'gates',None):
+            raise ValueError('stage-only replay is retired; use hierarchy selected-region replay or static baseline replay')
+        if not model.single_route_ntp or not model.optimize_routes:
+            raise ValueError('hierarchy region replay requires single-route NTP and optimized routes')
+        if max_shapes<0:raise ValueError('max_shapes must be nonnegative')
+        self.max_shapes=max_shapes
+        multiscale=len(getattr(model,'gates',()))>1
+        requested_selected=selected_replay
+        requested_reward=reward_replay
+        two_scale_selected=selected_replay and not multiscale
+        two_scale_reward=reward_replay and not multiscale
+        two_scale_routing=routing_replay and not multiscale
         if (coarse_bucket_size < 1 or (reward_cache is not None and reward_cache < 0)
                 or (reward_cache_gib is not None and reward_cache_gib <= 0)):
             raise ValueError("positive coarse bucket and nonnegative reward cache required")
         self.coarse_bucket_size = coarse_bucket_size
-        self.coarse_admission_delay = coarse_admission_delay
         self.model = model
         from experiments.region_graph import ResultGraphs, SelectedGraphs, UpstreamGraphs
         from experiments.policy_graph import PolicyLayoutGraphs
-        self.selected = SelectedGraphs(model, max_shapes, coarse_bucket_size, compatible=reward_cache_policy != "legacy", scheduling=reward_cache_policy == "coverage", bucket_policy=reward_cache_policy == "bucket") if selected_replay else None
-        self.upstream = UpstreamGraphs(model) if selected_replay and model.gates else None
-        self.result = ResultGraphs(model) if selected_replay else None
-        self.layout = PolicyLayoutGraphs(model) if selected_replay else None
-        self.routing = RoutingGraphs(model) if routing_replay else None
+        self.selected = SelectedGraphs(model, max_shapes, coarse_bucket_size) if two_scale_selected else None
+        self.upstream = UpstreamGraphs(model) if requested_selected and model.gates else None
+        self.levels=[] if self.upstream is None else [self.upstream]
+        for level in range(1,len(model.gates) if requested_selected else 0):
+            region=UpstreamGraphs(model,max_shapes,level=level)
+            region.input_sources=self.levels[-1]
+            self.levels.append(region)
+        self.result = ResultGraphs(model) if requested_selected else None
+        self.nested=None
+        if multiscale and requested_selected:
+            from experiments.multiscale_graph import NestedDecoderGraphs
+            self.nested=NestedDecoderGraphs(model,selected_max=max_shapes,
+                reward_max=(16 if reward_cache is None else reward_cache) if requested_reward else 0,
+                bucket=coarse_bucket_size,reward_gib=reward_cache_gib or 16,bucket_rows=bucket_reward_rows)
+        # Multilevel routing/layout stays outside capture. Only deterministic
+        # policy-producing regions and post-final-gate decoding replay.
+        self.layout = PolicyLayoutGraphs(model) if requested_selected and not multiscale else None
+        self.routing = RoutingGraphs(model) if two_scale_routing else None
         self.reward = (RewardGraphs(model, max_shapes if reward_cache is None else reward_cache,
                                     coarse_bucket_size, bucket_reward_rows, reward_cache_gib,
-                                    admission_hits=reward_admission_hits, cache_policy=reward_cache_policy) if reward_replay else None)
-        self.compatible_replay = reward_cache_policy != "legacy"
-        self.coverage_scheduling = reward_cache_policy == "coverage"
-        self.stage_schedulers = {}
-        self.stage_retirements = {}
-        self.stage_compatible_hits = [0] * (len(self.scales) + int(getattr(model, "post", None) is not None))
-        self.post_replay = post_replay
-        self.post_index = None
-        self.stage_calls = [0] * (len(self.scales) + int(getattr(model, "post", None) is not None))
-        self.stage_hits = [0] * len(self.stage_calls)
-        if getattr(model, "post", None) is not None:
-            self.post_index = len(self.scales)
-            # References to existing modules; model/checkpoint parameter names stay unchanged.
-            self.scales = (*self.scales, torch.nn.Sequential(model.post, model.post_norm))
-            self._graphs.append({})
-            self._recent.append(deque(maxlen=32))
+                                    admission_hits=reward_admission_hits, cache_policy=reward_cache_policy) if two_scale_reward else None)
+        if self.selected:self.selected.input_sources=self.upstream
+        if self.reward:self.reward.input_sources=self.upstream
 
     def stats(self):
-        return dict(stage_calls=self.stage_calls.copy(), stage_hits=self.stage_hits.copy(),
-                    stage_compatible_hits=self.stage_compatible_hits.copy(),
-                    stage_shapes=[len(g) for g in self._graphs],
+        return dict(backend='per-level-regions',prefix_work=getattr(self.model,'prefix_work',None),nested=None if self.nested is None else self.nested.stats(),
                     upstream=None if self.upstream is None else self.upstream.stats(),
+                    levels=[level.stats() for level in self.levels],
                     result=None if self.result is None else self.result.stats(),
                     layout=None if self.layout is None else self.layout.stats(),
                     selected=None if self.selected is None else dict(captures=self.selected.captures, capture_ms=self.selected.capture_ms, calls=self.selected.calls, hits=self.selected.hits, shapes=len(self.selected.graphs), compatible_hits=self.selected.compatible_hits,
-                        evictions=self.selected.bucket_evictions + (0 if self.selected.retirement is None else self.selected.retirement.evictions)),
+                        evictions=self.selected.bucket_evictions,
+                        capacities=[k[1] for k in self.selected.graphs],
+                        eviction_waits=0 if self.selected.boundary_eviction is None else self.selected.boundary_eviction.blocked),
                     reward=None if self.reward is None else dict(
                         calls=self.reward.calls, hits=self.reward.hits, replays=self.reward.replays, captures=self.reward.captures, capture_ms=self.reward.capture_ms,
                         evictions=self.reward.evictions, shapes=len(self.reward.graphs),
                         pool_GiB=sum(self.reward.pool_bytes.values()) / 2**30,
+                        cache_footprint=self.reward.cache_footprint(),last_budget_decision=self.reward.last_budget_decision,
                         budget_GiB=None if self.reward.byte_budget is None else self.reward.byte_budget / 2**30,
                         oversized_shapes=len(self.reward.too_large),
                         admission_rejections=self.reward.admission_rejections,
                         logical_rows=self.reward.logical_rows, physical_rows=self.reward.physical_rows,
                         compatible_hits=self.reward.compatible_hits, pressure_releases=self.reward.pressure_releases,
                         cache_policy=self.reward.cache_policy,
-                        scheduling=None if self.reward.scheduler is None else dict(
-                            decision=self.reward.scheduler.last_decision,
-                            replay_eager_ratio=self.reward.scheduler.replay_eager_ratio,
-                            ratio_updates=self.reward.scheduler.ratio_updates),
                         capture_attempts=self.reward.capture_attempts,
                         capacities=sorted(self.reward.pool_shapes.values()),
                         logical_token_slots=self.reward.logical_token_slots,
@@ -564,9 +400,23 @@ class AttentionBackboneGraphs(CoarseBackboneGraphs):
 
     def step_boundary(self):
         """Caller has completed backward/optimizer and released result tensors."""
+        if self.layout is not None:self.layout.step_boundary()
+        if self.result is not None:self.result.step_boundary()
         if self.selected:self.selected.step_boundary()
-        for index,retirement in self.stage_retirements.items():
-            retirement.step_boundary(self._graphs[index])
+        for level in self.levels:level.step_boundary()
+        if self.upstream is not None:
+            resident=set().union(*(level.resident_owners() for level in self.levels))
+            retired=0
+            if self.selected is not None:
+                retired=retire_dependents(self.selected.graphs,resident,self.selected.demand,collect=False)
+                self.selected.bucket_evictions+=retired
+            if self.reward is not None:
+                from execution.lifetime import OwnedReplay
+                for key,entry in list(self.reward.graphs.items()):
+                    if any(isinstance(p,OwnedReplay) and p not in resident for p in entry[3]):
+                        self.reward._evict(key)
+            if retired:gc.collect();torch.cuda.empty_cache()
+        if self.nested is not None:self.nested.step_boundary()
 
     def encode(self, tokens):
         if self.upstream is not None:
@@ -580,30 +430,32 @@ class AttentionBackboneGraphs(CoarseBackboneGraphs):
         pool = self.model.pooling[0]
         return pool.prepare(fine) if hasattr(pool, 'prepare') else None
 
+    def encode_level(self,level,hidden,rows,masks,slots,prepared=None):
+        return self.levels[level].encode_routes(hidden,rows,masks,slots,prepared)
+
     def post(self, sequence):
-        if self.post_replay:
-            return self(self.post_index, sequence)
-        return self.scales[self.post_index](sequence)
+        return self.model.post(sequence)
 
     def clear(self):
         """Release graph pools only after every queued kernel has completed."""
         torch.cuda.synchronize()
-        if self.upstream is not None:
-            self.upstream.clear()
+        if self.selected is not None and self.selected.boundary_eviction is not None:
+            self.selected.boundary_eviction.pending=None
+        if self.nested is not None:self.nested.clear()
+        for level in reversed(self.levels):level.clear()
         if self.result is not None:
             self.result.clear()
         if self.layout is not None:
             self.layout.clear()
         if self.selected is not None:
-            self.selected.graphs.clear()
+            self.selected.cache.reset()
             self.selected.recent.clear()
             if self.selected.demand:self.selected.demand.reset()
-            self.selected.pending_victim = None
         if self.routing is not None:
             self.routing.graphs.clear()
             self.routing.recent.clear()
         if self.reward is not None:
-            self.reward.graphs.clear()
+            self.reward.cache.reset()
             self.reward.recent.clear()
             if self.reward.demand:self.reward.demand.reset()
             self.reward.shared_inputs.clear()
@@ -612,75 +464,8 @@ class AttentionBackboneGraphs(CoarseBackboneGraphs):
             self.reward.pool_bytes.clear()
             self.reward.pool_shapes.clear()
             self.reward.too_large.clear()
-        super().clear()
+        gc.collect()
 
     def __call__(self, scale_index, sequence):
-        self.stage_calls[scale_index] += 1
-        from model.local_attention import LocalAttention
-        scale = self.scales[scale_index]
-        limit = max(1, self.max_shapes) if scale_index in (0, self.post_index) else self.max_shapes
-        training = scale[0].training if scale_index == self.post_index else scale.training
-        if (not limit or (scale_index == 1 and self.stage_calls[1] <= self.coarse_admission_delay)
-                or not sequence.is_cuda or not training
-                or not torch.is_grad_enabled() or not sequence.requires_grad
-                or not torch.is_autocast_enabled("cuda")
-                or torch.get_autocast_dtype("cuda") != torch.bfloat16):
-            return scale(sequence)
-        key = (sequence.device, sequence.dtype, sequence.shape)
-        graphs, recent = self._graphs[scale_index], self._recent[scale_index]
-        scheduler=None
-        if self.coverage_scheduling:
-            from experiments.replay_capacity import SavingsScheduler, TrainingRetirement
-            if scale_index not in self.stage_schedulers:
-                self.stage_retirements[scale_index]=TrainingRetirement()
-                self.stage_schedulers[scale_index]=SavingsScheduler(
-                    lambda k:(k[0],k[1],k[2][0],k[2][2:]), lambda k:(k[2][1],),lambda k:k[2][0]*k[2][1])
-            scheduler=self.stage_schedulers[scale_index]
-            scheduler.observe(key)
-        required = 4 if scale_index == 1 and self.coarse_bucket_size > 128 else 2
-        seen = recent.count(key) >= required - 1
-        recent.append(key)
-        if scheduler and seen and key not in graphs and len(graphs)>=limit:
-            self.stage_retirements[scale_index].propose(key,graphs,scheduler)
-        if key not in graphs and self.compatible_replay:
-            from execution.replay_policy import smallest_compatible
-            def signature(k):return (k[0],k[1],k[2][0],k[2][2:])
-            larger = smallest_compatible(graphs, signature(key), (sequence.size(1),),
-                                        signature, lambda k:(k[2][1],), lambda k:k[2][1])
-            if (larger is not None and scheduler and len(graphs)<limit and scheduler.clock%32==0 and scheduler.requests.count(key)>=32
-                    and scheduler.plan(key,graphs,{k:1 for k in graphs}) is not None):larger=None
-            if larger is not None:
-                self.stage_hits[scale_index] += 1
-                self.stage_compatible_hits[scale_index] += 1
-                length=sequence.size(1)
-                padded=torch.nn.functional.pad(sequence,(0,0,0,larger[2][1]-length))
-                begin=scheduler.start() if scheduler else None
-                result=graphs[larger](padded)[:,:length]
-                if scheduler:scheduler.finish(begin,larger,True)
-                return result
-        if key in graphs:
-            self.stage_hits[scale_index] += 1
-            begin=scheduler.start() if scheduler else None
-            result=graphs[key](sequence)
-            if scheduler:scheduler.finish(begin,key,True)
-            return result
-        retirement=self.stage_retirements.get(scale_index)
-        if seen and len(graphs) < limit:
-            capture_started=time.perf_counter()
-            resources = []
-            for module in scale.modules():
-                if isinstance(module, LocalAttention):
-                    module.prepare(sequence.size(1), sequence.device)
-                    resources.append((module.block_mask, module.rope_cos, module.rope_sin))
-            replay = _capture_stage(scale, sequence, convolutional=True)
-            # Later shape preparation replaces module.block_mask. Keep the
-            # captured masks alive for as long as their graph can replay.
-            replay.attention_resources = resources
-            graphs[key] = replay
-            if scheduler:scheduler.captured((time.perf_counter()-capture_started)*1000)
-            return replay(sequence)
-        # Cache full or shape not yet recurring: ordinary compiled attention.
-        begin=scheduler.start() if scheduler else None
-        result=scale(sequence)
-        if scheduler:scheduler.finish(begin,key,False)
-        return result
+        """Native evaluation/reference dispatch; training replay is region-only."""
+        return self.model.stages[scale_index](sequence)

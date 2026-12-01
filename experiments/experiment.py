@@ -199,6 +199,12 @@ def models(config, device):
             raise ValueError("the attention hierarchy supports one, two or three scales")
         layer_widths = getattr(config, "layer_widths", None)
         coarse_width = getattr(config, "coarse_width", None)
+        scale_widths=getattr(config,'scale_widths',None)
+        if scale_widths is not None:
+            if coarse_width is not None or len(scale_widths)!=len(layers) or scale_widths[0]!=config.width or len(layers)<2:
+                raise ValueError('scale-widths must match hierarchy scales and start at width; cannot combine with coarse-width')
+            if len(layers)==2:coarse_width=scale_widths[1]
+
         if coarse_width is not None and (len(layers) != 2 or layer_widths):
             raise ValueError("--coarse-width requires a two-scale hierarchy")
         name = "-".join(map(str, layers))
@@ -208,6 +214,8 @@ def models(config, device):
             name += "-widths-" + "-".join(map(str, layer_widths))
         if coarse_width is not None:
             name += f"-widths-{config.width}-{coarse_width}"
+        elif scale_widths is not None:
+            name += '-widths-'+'-'.join(map(str,scale_widths))
         if name in models_by_name:
             raise ValueError(f"duplicate model specification {name}")
         if config.width % config.head_dim:
@@ -218,6 +226,11 @@ def models(config, device):
             from functools import partial
             from model.variable_width_attention import VariableWidthAttentionBaseline
             constructor = partial(VariableWidthAttentionBaseline, widths=layer_widths)
+        extra={}
+        if len(layers)==3:
+            extra=dict(scale_widths=scale_widths,post_depths=getattr(config,'post_scale_layers',None) or (1,1))
+            if coarse_width is not None:raise ValueError('three scales use scale-widths, not coarse-width')
+        elif getattr(config,'post_scale_layers',None):raise ValueError('post-scale-layers requires three scales')
         model = constructor(
             layers, dim=config.width, heads=config.width // config.head_dim,
             window=getattr(config, "attention_window", 128), mlp_ratio=getattr(config, "mlp_ratio", 4),
@@ -250,9 +263,21 @@ def models(config, device):
             efficiency_normalization=getattr(config, "efficiency_normalization", "mean"),
             scale_integration=(getattr(config, "scale_integration", None) or
                                ("concat" if coarse_width is not None and coarse_width != config.width else "film")),
-            post_depth=getattr(config, "post_fine_layers", 0)).to(device)
+            post_depth=getattr(config, "post_fine_layers", 0),**extra).to(device)
+        stage_mixers=getattr(config,'stage_mixers',None)
+        if stage_mixers is not None:
+            if getattr(config,'coarse_mixer','swa')!='swa':raise ValueError('choose stage-mixers or coarse-mixer, not both')
+            from model.global_attention import configure_coarse_mixers
+            configure_coarse_mixers(model,stage_mixers)
+        elif getattr(config,'coarse_mixer','swa')=='global-rope':
+            from model.global_attention import use_coarse_rope
+            use_coarse_rope(model)
         if getattr(config, "scale_integration", None) == "film" and getattr(model, "merge", None) is not None:
             model.merge.use_compile = bool(getattr(config, "compile", False))
+            if hasattr(model,'middle_merge'):model.middle_merge.use_compile=bool(getattr(config,'compile',False))
+        if getattr(config,"group_size",2) == 1 and config.lambda_route == 0:
+            for gate in model.gates:gate.requires_grad_(False)
+        if hasattr(model,'middle_post'):model.coarse_bucket_size=getattr(config,'coarse_bucket_size',1024)
         model.deduplicate_routes = getattr(config, "deduplicate_routes", False)
         model.single_route_ntp = getattr(config, "single_route_ntp", False)
         model.optimize_routes = getattr(config, "optimize_routes", False)
@@ -497,6 +522,26 @@ def save_weights(out, instances, filename="weights.pt"):
         pending.unlink(missing_ok=True)
 
 
+def initialize_tokenizer(instances, checkpoint):
+    """Warm-start only the first tokenizer stage; retain fresh downstream weights."""
+    import hashlib
+    path=Path(checkpoint)
+    source=torch.load(path,map_location='cpu',weights_only=True)
+    prefixes=('embedding.','stages.0.','gates.0.','pooling.0.','pool_norms.0.')
+    loaded={}
+    for name,model in instances.items():
+        if name not in source:raise ValueError(f'initializer lacks model {name}')
+        state=model.state_dict()
+        keys=[key for key in state if key.startswith(prefixes)]
+        for key in keys:
+            if key not in source[name] or source[name][key].shape!=state[key].shape:
+                raise ValueError(f'incompatible tokenizer initializer: {name}/{key}')
+            state[key]=source[name][key]
+        model.load_state_dict(state,strict=True)
+        loaded[name]=keys
+    return dict(checkpoint=str(path.resolve()),sha256=hashlib.sha256(path.read_bytes()).hexdigest(),loaded=loaded)
+
+
 def train(config, out, device):
     minimum_lr = getattr(config, "min_lr", 0.)
     if not math.isfinite(minimum_lr) or not 0 <= minimum_lr <= config.lr:
@@ -514,7 +559,7 @@ def train(config, out, device):
     for field in ("steps", "length", "batch_size", "eval_windows", "log_every", "head_dim", "width", "checkpoint_every"):
         if getattr(config, field) < 1:
             raise ValueError(f"{field} must be positive")
-    if any(len(layers) > 1 for layers in config.layers_per_scale) and config.group_size < 2:
+    if any(len(layers) > 1 for layers in config.layers_per_scale) and config.group_size < 2 and config.lambda_route != 0:
         raise ValueError("group_size must be at least two for learned boundaries")
     if getattr(config, "log_details_every", 0) < 0:
         raise ValueError("log details interval must be nonnegative")
@@ -536,8 +581,10 @@ def train(config, out, device):
     config.coarse_graph_cache = coarse_cache
     forward_replay = getattr(config, "cuda_graph_forward", False)
     selected_replay = getattr(config, "cuda_graph_selected", False)
-    if forward_replay and not any(len(layers) == 1 for layers in config.layers_per_scale):
-        raise ValueError("--cuda-graph-forward requires a deterministic single-scale model")
+    if forward_replay:
+        raise ValueError('--cuda-graph-forward is retired; use whole-baseline compilation and complete-step replay')
+    if use_graph and not selected_replay:
+        raise ValueError('stage-only replay is retired; use --cuda-graph-selected with single-route NTP, or static whole-baseline replay')
     if selected_replay and not (use_graph and getattr(config, "single_route_ntp", False)
                                 and getattr(config, "optimize_routes", False)
                                 and any(len(layers) > 1 for layers in config.layers_per_scale)):
@@ -572,6 +619,8 @@ def train(config, out, device):
         raise ValueError("cosine schedule steps must cover the requested training steps")
     torch.manual_seed(config.seed)
     instances = models(config, device)
+    initialization = (initialize_tokenizer(instances, config.init_tokenizer_from)
+                      if getattr(config, 'init_tokenizer_from', None) else None)
     cpu_threads = getattr(config, "cpu_threads", None)
     if cpu_threads is not None:
         if cpu_threads < 1:
@@ -589,6 +638,8 @@ def train(config, out, device):
     with (out / "config.json").open("x") as file:
         json.dump(vars(config), file, indent=2)
         file.write("\n")
+    if initialization is not None:
+        (out/'initialization.json').write_text(json.dumps(initialization,indent=2)+'\n')
     opts = {name: make_optimizer(model, config.lr, config.gate_lr_multiplier, config.tokenizer_lr_multiplier,
                                  getattr(config, "gate_output_weight_decay", None),
                                  weight_decay=getattr(config, "weight_decay", .01),
@@ -617,19 +668,14 @@ def train(config, out, device):
                 raise ValueError("whole baseline compile requires a baseline and no manual replay")
             from experiments.compiled_baseline import compile_baseline
             execution_models[name] = compile_baseline(model, config.length)
-        elif forward_replay and not model.gates:
-            from experiments.region_graph import WholeModelGraphs
-            graphs[name]["whole_model"] = WholeModelGraphs(model)
-            execution_models[name] = graphs[name]["whole_model"]
         elif use_graph:
-            graphs[name]["stage_backbone"] = AttentionBackboneGraphs(model, coarse_cache, post_replay=getattr(config, "cuda_graph_post", False), reward_replay=getattr(config, "cuda_graph_reward", False), routing_replay=getattr(config, "cuda_graph_routing", False),
+            graphs[name]["stage_backbone"] = AttentionBackboneGraphs(model, coarse_cache, reward_replay=getattr(config, "cuda_graph_reward", False), routing_replay=getattr(config, "cuda_graph_routing", False),
                 coarse_bucket_size=getattr(config, "coarse_bucket_size", 128),
                 reward_cache=getattr(config, "reward_graph_cache", None),
-                reward_cache_policy=getattr(config, "reward_cache_policy", "retained"),
+                reward_cache_policy=getattr(config, "reward_cache_policy", "bucket"),
                 bucket_reward_rows=getattr(config, "bucket_reward_rows", False),
                 reward_cache_gib=getattr(config, "reward_graph_cache_gib", None),
                 reward_admission_hits=getattr(config, "reward_graph_admission_hits", None),
-                coarse_admission_delay=getattr(config, "coarse_replay_delay", 0),
                 selected_replay=selected_replay and bool(model.gates))
         execution_kwargs[name] = ({"stage_backbone": graphs[name]["stage_backbone"]}
                                   if "stage_backbone" in graphs[name] else {})
@@ -706,7 +752,7 @@ def train(config, out, device):
             if logging:
                 report = dict(step=step, elapsed_seconds=time.perf_counter() - training_started, **learning_rate_metrics(config, lr),
                               models={n: m.summary() for n, m in metrics.items()},
-                              replay={n: (runtime["whole_model"].stats() if "whole_model" in runtime else runtime["stage_backbone"].stats())
+                              replay={n: runtime["stage_backbone"].stats()
                                       for n, runtime in graphs.items() if runtime})
                 row = json.dumps(report, allow_nan=False)
                 print(row, flush=True)
@@ -721,9 +767,8 @@ def train(config, out, device):
     if loader is not None:
         loader.close()
     for runtime in graphs.values():
-        for key in ("stage_backbone", "whole_model"):
-            if key in runtime:
-                runtime[key].clear()
+        if "stage_backbone" in runtime:
+            runtime["stage_backbone"].clear()
     if tail_steps:
         save_json(out / "training-tail.json", dict(steps=min(tail_steps, config.steps), models={n: float(tail_sums[n] / tail_counts[n]) for n in instances}))
     return evaluate_models(config, instances, reference, device)
@@ -743,18 +788,13 @@ def main():
     training.add_argument("--cuda-graph-train-step", action="store_true", help="capture complete static baseline forward/backward/fused-AdamW step; requires whole-baseline compile and full batches")
     training.add_argument("--compile-whole-baseline", action="store_true", help="compile the complete fixed-shape baseline and byte CE; validation uses the native model")
     training.add_argument("--cuda-graph-backbone", action=argparse.BooleanOptionalAction, default=None,
-                          help="replay captured attention stages on full training batches")
-    training.add_argument("--cuda-graph-forward", action="store_true",
-                          help="capture deterministic single-scale model loss forward/backward; optimizer stays outside")
+                          help="enable hierarchy encoder/gate and decoder region replay")
     training.add_argument("--cuda-graph-selected", action="store_true",
                           help="replay encoder, policy preparation, selected predictor and joint loss; requires --single-route-ntp --optimize-routes")
-    training.add_argument("--cuda-graph-post", action=argparse.BooleanOptionalAction, default=False,
-                          help="include post-fusion blocks and final normalization in stage replay")
     training.add_argument("--cpu-threads", type=int, help="CPU workers after seeded model initialization")
-    training.add_argument("--coarse-replay-delay", type=int, default=0)
     training.add_argument("--coarse-bucket-size", type=int, default=128)
     training.add_argument("--reward-graph-cache-gib", type=float)
-    training.add_argument("--reward-cache-policy", choices=["legacy", "retained", "coverage", "bucket"], default="retained")
+    training.add_argument("--reward-cache-policy", choices=["bucket"], default="bucket", help="Adaptive bucket scheduling for reward, selected and backbone caches")
     training.add_argument("--reward-graph-cache", type=int)
     training.add_argument("--reward-graph-admission-hits", type=int,
                           help="recent occurrences before reward capture; omitted preserves existing admission policy")
@@ -782,6 +822,12 @@ def main():
                           help="only the SWA attention hierarchy is active; GDN, conv and hybrid models are archived")
     training.add_argument("--scale-integration", choices=["concat", "film", "slot-flex", "slot-direct"], default=None,
                           help="coarse-to-fine integration (default film)")
+    training.add_argument("--init-tokenizer-from", help="initialize embedding, first fine stage, gate and pooling from checkpoint; downstream stays random")
+    training.add_argument('--scale-widths',type=int,nargs='+',help='channel widths from fine to coarsest')
+    training.add_argument('--post-scale-layers',type=int,nargs=2,help='three-scale decoder depths: middle then byte')
+    training.add_argument('--stage-mixers',nargs='+',choices=['swa','global-rope'],help='independent middle/coarsest encoder mixers; middle decoder follows middle choice')
+    training.add_argument("--coarse-mixer", choices=["swa", "global-rope"], default="swa",
+                          help="coarse-stage mixer: existing SWA or global Flash SDPA with coarse-index RoPE")
     training.add_argument("--coarse-width", type=int, help="coarse channel width for a two-scale hierarchy; fine/post width follows --width")
     training.add_argument("--layer-widths", type=int, nargs="+", help="per-block widths for a single-scale baseline; normalized linear projections at width changes")
     training.add_argument("--attention-window", type=int, default=128)

@@ -10,7 +10,7 @@ pytestmark = pytest.mark.compile
 def test_attention_replay_changed_shapes_and_updated_weights():
     torch.manual_seed(1234)
     m = AttentionHierarchy((1, 1)).cuda()
-    graphs = AttentionBackboneGraphs(m, 2)
+    graphs = AttentionBackboneGraphs(m, 2, reward_cache_policy="retained")
     optimizer = torch.optim.SGD(m.stages[1].parameters(), lr=.001)
     # Capture both shapes, then revisit each after weight updates and mask replacement.
     for length in (128, 128, 256, 256, 128):
@@ -45,7 +45,7 @@ def test_replay_cache_is_bounded_and_never_evicts():
             self.stages = torch.nn.ModuleList([torch.nn.Linear(8, 8)])
 
     model = Model().cuda()
-    graphs = AttentionBackboneGraphs(model, 1)
+    graphs = AttentionBackboneGraphs(model, 1, reward_cache_policy="retained")
     first = torch.randn(2, 16, 8, device="cuda", requires_grad=True)
     second = torch.randn(2, 24, 8, device="cuda", requires_grad=True)
 
@@ -79,7 +79,7 @@ def test_post_replay_gradients_and_adamw():
     model = AttentionHierarchy((1, 2), post_depth=1).cuda()
     reference = copy.deepcopy(model)
     graphs = AttentionBackboneGraphs(model, 0, post_replay=True)  # Fine/post capture survive coarse-cache=0.
-    modules = [torch.nn.Sequential(m.post, m.post_norm) for m in (model, reference)]
+    modules = [m.post for m in (model, reference)]
     optimizers = [torch.optim.AdamW(m.parameters(), lr=1e-3) for m in modules]
     for length in (128, 128, 256, 256, 128):
         inputs = torch.randn(4, length, 64, device='cuda')
