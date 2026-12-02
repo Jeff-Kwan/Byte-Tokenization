@@ -1,3 +1,5 @@
+> Historical snapshot, archived 2026-12-02. It may describe retired code or deleted run artifacts. Current execution guidance: [execution/README.md](../../../execution/README.md).
+
 # Three-scale PG19 preparation
 
 The prepared architecture is `[1,1,2]+[1,1]`, with widths32/64/128 and two heads

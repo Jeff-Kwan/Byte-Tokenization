@@ -33,6 +33,20 @@ where $W_a$ and $W_v$ are bias-free and the scalar $\eta$ is initialized to one.
 
 ## Coarse stage and fusion
 
+Optional `--scale-integration co-modulation` independently RMS-normalizes coarse
+and fine states and applies bias-free, standard-initialized projections:
+`[u1,u2] = Wc RMSNorm(c)`, `[v1,v2] = Wf RMSNorm(h)`, each pair having the
+fine/target width. Fusion is `(1+u1)*v1 + (1+v2)*u2`, with elementwise products.
+Coarse projections run once per coarse token, then align to the latest completed
+patch using the same causal indexing as FiLM; fine projections preserve shared
+route broadcasting. Before the first emission, with empty coarse input, or under
+coarse ablation, `u1=u2=0` and the output is `v1`. There is no additional skip
+residual or output norm. Different coarse/fine widths and both fusion levels of
+three-scale models use the same factory. FiLM and slot-Flex remain selectable.
+The module supports the existing regional compile switch and enclosing captures;
+verification includes native versus compiled/replayed gradients and own-gradient
+AdamW transitions. Current controls and limits are in [execution/README.md](../execution/README.md).
+
 $n_1$ blocks of the same construction consume the pooled tokens in order. FiLM fusion uses only the latest completed coarse token:
 
 $$
@@ -106,7 +120,27 @@ These are correlated exploration targets, not the independent on-policy estimato
 
 Correlated REINFORCE pilots can use the same `--route-flip-probability EPS` with `--rl-objective reinforce --route-exclude-reference --single-route-ntp`. Route zero supplies the on-policy byte-NTP gradient; only the remaining G-1 routes enter leave-one-out cost centering, log probabilities, and optional efficiency statistics. Group-size5 thus supplies G4 policy learning plus one reference. The loss retains `log Bernoulli(a;p)` with the unperturbed gate probability p; it does not differentiate the sampling reference or apply importance correction. This is an intentionally experimental, biased policy surrogate: perturbed trajectories have different marginals, share a latent reference, and their peer baselines are correlated with their actions. It is not the gradient of the actual correlated sampling distribution. Efficiency modulation, when selected, retains the existing on-policy Bernoulli variance heuristic rather than modeling the perturbation distribution. Predictive-only controls explicitly disable all efficiency/count terms. Native evaluation still samples independent on-policy routes. Multiscale correlated sampling is rejected.
 
-For selective readout regularization, combine `--emission-gate mlp-centered --gate-output-weight-decay 0.1`. The existing centered gate subtracts the post-SiLU channel mean and applies L2 normalization before an ordinary scalar linear readout. The override applies AdamW decay only to each gate's final projection vector; its bias, normalization scales, first affine layer and all other model parameters retain default decay0.01. It preserves the gate/tokenizer learning-rate multiplier and cosine schedule. Omission preserves existing optimizer grouping and defaults. Run configuration records the override. This is weight decay, not a norm constraint: neither final weight norm nor bias is bounded. At gateLR.001, decay0.1 alone multiplies the vector by.9999 per update (~.905 over1000steps), compared with.99999 for default0.01 (~.990 over1000steps).
+For selective readout regularization, combine `--emission-gate mlp-centered`
+with `--gate-output-weight-decay 0.1`. The override affects only scalar gate
+readout weights and preserves their gate/tokenizer LR multiplier. Biases and
+normalization parameters always have zero decay. Other weights retain the
+configured AdamW decay (CLI default0.01; PG19 presets0.1). This is decay, not a
+norm or confidence bound. Historical pilots decayed biases/norms too and are
+not exact controls for the corrected optimizer.
+
+### Optimizer decay groups
+
+`make_optimizer` splits every existing LR group into decay/no-decay parameters.
+Bias parameters and affine parameters of RMSNorm, LayerNorm, GroupNorm, BatchNorm
+and InstanceNorm get zero decay, including gate norms/biases. Classification is
+by module role, not tensor rank: ordinary vector weights and pooling mixture
+parameters retain configured decay. Explicit gate-output decay applies only to
+readout weights; the no-decay exclusions take precedence. Parameters appear once,
+and parameters with `grad=None` remain skipped by AdamW. Model/checkpoint tensor
+names are unchanged, but optimizer parameter-group layouts have changed: old
+optimizer states are not directly loadable into the new grouping. Weight-only
+loading/evaluation is unaffected. Existing frozen training runs retain their
+original optimizer and algorithm; no running process is migrated.
 
 A truncated diagnostic can preserve the parent run's learning-rate schedule with `--cosine-schedule-steps N`: it stops at the requested training steps while computing cosine LR against N. Omission preserves the existing full-duration schedule. The original-config centered-head PG19 pilot uses1000updates of the83818-step cosine schedule, independent G5, sign-massT4, and the original[2,4]settings; only the gate activation normalization and output-vector decay differ scientifically.
 
@@ -116,7 +150,33 @@ The corrected compressive variation is `--gate-policy-link asinh-sigmoid`: p=sig
 
 ### Squared mean-probability penalty
 
-`--emit-penalty-power 2 --lambda-emit 0.1` adds `0.1 * mean(p)**2` to predictive REINFORCE and byte NTP. The mean covers eligible positions across the complete batch (and trajectory axes), before squaring; it is not the mean of squared probabilities. The default power remains 1. Squared penalties reject microbatching because independently squared microbatch means would change the objective. No efficiency modulation or count penalty is implied. Its local probability pressure is `0.2 * mean(p)`, compared with constant 0.01 in the previous runs.
+`--emit-penalty-power 2` adds
+`sum_level(lambda_level * mean_window(rate_window_level ** 2))`, with
+`rate_window_level = sum_{g,t}(p * eligible) / max(1, sum_{g,t}(eligible))`.
+Every emission scale has its own eligible denominator, window rate and lambda;
+there is no pooling of decisions across scales or windows before squaring.
+A window with no eligible decisions at a level contributes a connected zero to
+that level's equally weighted batch mean. Original trajectory multiplicities are
+preserved. For an eligible probability at level `l`, window `b`, the derivative
+is `2 * lambda_l * rate_bl / (B * eligible_count_bl)`.
+
+`--lambda-emit L` broadcasts L to all emission scales. Alternatively,
+`--lambda-emit-levels L0 L1` supplies independent fine-to-coarse weights for a
+three-scale hierarchy and overrides the scalar. The list must match the number
+of gates and contain finite nonnegative weights. These weights are saved in
+configuration; scalar-only old configs now use independent penalties per level.
+For a two-scale hierarchy, the corrected squared objective is unchanged.
+Neither the old cross-scale pooled penalty nor batch-global square remains an
+alternative. Earlier multiscale results using the pooled reduction optimize a
+different objective. Use `--emit-penalty-power 2` for this squared formulation;
+the existing default power1 remains a linear eligible-weighted mean independently
+at each level. No efficiency modulation or sampled-count penalty is implied.
+
+The squared penalty is separable: microbatch means weighted by their window
+counts have the same objective and gradients. The multiscale linear variant
+retains its microbatch restriction because global eligible-count weighting at
+each level is not generally separable. Existing G1 behavior still skips direct
+penalties; this correction does not change it.
 
 ### Gate confidence excess penalty
 
@@ -198,10 +258,9 @@ linear sigmoid gate, and independent G5 sampling. Its loss is single-route byte
 NTP + group-relative predictive REINFORCE (discount0.999) +0.5*mean(p)^2
 +0.5*mean(relu(abs(logit)-4)^2). There is no efficiency/count modulation or mean
 pooling residual. The PG19 short protocol applies (B16/T16384, one epoch,
-LR0.001->0.0001 cosine, decay0.1). Exact settings and unexecuted readiness checks
-are in `configs/pg19-hierarchy-attnonly.json` and PG19_HIERARCHY_READINESS.md.
-Only CPU preparation checks have been executed; no GPU readiness or hierarchy
-training result is claimed for this configuration.
+LR0.001->0.0001 cosine, decay0.1). This is a historical narrow-model preset in `configs/pg19-hierarchy-attnonly.json`,
+not the current128D protocol. Readiness reports are in the documentation archive;
+current settings are described in [PG19_PROTOCOL.md](PG19_PROTOCOL.md).
 
 ## hg38 data contract
 
@@ -262,7 +321,7 @@ it does not change optimizer gradients or normal logging/checkpoint cadence.
 
 ### Global-attention feasibility prototype
 
-[GLOBAL_ATTENTION.md](GLOBAL_ATTENTION.md) describes the causal global SDPA
+[the global-attention investigation](../archive/docs/2026-12-02-cleanup/GLOBAL_ATTENTION.md) describes the causal global SDPA
 mixer, no-position/RoPE versus ALiBi-preserving global Flex controls, and the
 coarse-only integration contract. Current SWA training defaults are unchanged.
 
@@ -274,8 +333,9 @@ coarse layer; V is unchanged. Positions reset per training window/trajectory,
 without normalization by eventual sequence length or byte offsets. Fine and
 post-fusion layers retain their existing mixers. Causal right padding cannot
 affect preceding valid outputs. The option is saved/reloaded with the model;
-old configurations default to SWA. See [GLOBAL_ATTENTION.md](GLOBAL_ATTENTION.md)
-for compiled/cached execution and measured overhead.
+old configurations default to SWA. See [the global-attention investigation](../archive/docs/2026-12-02-cleanup/GLOBAL_ATTENTION.md)
+for historical overhead measurements; current compilation and replay contracts
+are in [execution/README.md](../execution/README.md).
 
 ### Pure byte NTP with a pretrained tokenizer
 
@@ -298,7 +358,7 @@ fit or a continuation of the old optimizer/LR schedule.
 
 ### Updated three-scale preparation
 
-See [MULTISCALE.md](MULTISCALE.md) for `[1,1,2]+[1,1]` widths32/64/128,
+See [the three-scale preparation report](../archive/docs/2026-12-02-cleanup/MULTISCALE.md) for `[1,1,2]+[1,1]` widths32/64/128,
 independent middle/top SWA or global coarse-index-RoPE mixers, conditional
 raw-byte policy credit and exact prefix/joint-route deduplication. Gate1 remains
 fully differentiable through first pooling and the middle encoder for all
@@ -353,3 +413,63 @@ Block-mask and kernel tile dimensions are configured together; backward subtiles
 satisfy both sparse-block divisibility and the kernel's internal divisibility
 constraints. Fully masked query rows remain permitted; no safe-row assumption is
 made. KV-index capacity still covers the full input, including a single long patch.
+
+## Expanded global middle:128→256→128
+
+Prepared configs `pg19-baseline-128-256-128.json` and
+`pg19-hierarchy-128-256-128.json` keep four blocks and four heads throughout.
+Both use SWA512/ALiBi outside and causal Flash MHA with index RoPE in the middle.
+The baseline is128/256/256/128, with RMSNorm and bias-free linear projections
+at channel changes; `layer_mixers` selects each block's mixer and is serialized.
+The hierarchy is `[1,2]+[1]`:128-wide fine encoder/decoder and256-wide coarse
+blocks. Flex mean-query pooling projects128→256; separately pre-normalized
+1+scale FiLM projects coarse256→two128-wide modulation vectors. Coarse RoPE
+uses emitted-token indices; baseline middle RoPE uses byte indices. Fine and
+coarse head dimensions are32 and64 respectively. Final RMSNorm/readout uses128.
+Hierarchy keeps G3, single-route NTP, deduplication and the existing objectives.
+These are prepared variants, not launched training or new performance claims.
+
+The six-model PG19 width queue orders128 baseline/hierarchy,256 baseline/hierarchy,
+then128→256→128 baseline/hierarchy. All use B16×16384, one epoch, seed5678,
+cosine LR0.001→0.0001 and AdamW decay0.1. Baselines use whole-step replay and
+one NTP route; hierarchies use G3, fast single-route NTP, Flex pooling, FiLM,
+0.5*mean(p)^2 and no confidence/efficiency modulation. Logs are every200 steps
+plus first/final; rolling checkpoints every1000. Validation is full/deterministic.
+`experiments/pg19_queue.py` runs each model in a separate worker, saves its return
+status and continues after training/validation failures. Each hierarchy first
+runs the existing warmed60% advisory capacity check at its exact batch/context/G;
+OOM warnings do not block training, while correctness failures skip that model.
+Launch manifests, configs, frozen source hashes and per-model logs live under
+ignored `runs/pg19-16k/width-queue-*/`; later workspace edits do not change queued
+code. The queue is a fresh-run launcher, not a checkpoint-resume mechanism.
+
+
+## Sampled emission compute ceiling
+
+Current hierarchy presets use `emission_ceiling=0.5`. For each window and gate,
+compare each trajectory's mean sampled action over eligible positions with the
+ceiling. If any trajectory exceeds it, reject that window's whole group from
+remaining prediction/coarse computation and policy learning. Keep its independent
+per-scale probability-squared penalty. Other batch windows remain active. At a
+later gate, the preceding encoder work has necessarily already happened; reject
+before subsequent pooling/decoding. Whole-group rejection keeps original G and
+peer membership for accepted windows.
+
+Prediction/RL terms retain the original batch denominator, rather than increasing
+accepted windows' weight. Rejected windows receive no prediction or confidence
+penalty gradients; their emission-probability penalty remains. For a first-gate
+rejection, later gates have no eligible decisions. All-rejected batches still
+backpropagate the direct probability penalty. Gate reports retain actual sampled
+masks; predictive NLL reports only executed windows and is null when none execute.
+Logged metrics include rejected-window counts and prediction bytes.
+
+This is a practical computational ceiling. Recommend a threshold above the normal
+compression operating point. Tune `--emission-ceiling X` or disable with `none`;
+disabling permits dense outliers to exhaust VRAM. It does not constrain evaluation
+routing or establish a target compression rate. Omitted fields in historical
+saved configs keep ceiling disabled; current CLI and hierarchy presets choose50%.
+
+Tiled within-book training filters **all-NUL windows only** before shuffling and
+epoch-size calculation. Source bytes, book boundaries, mixed-content windows and
+validation remain unchanged. Baselines and hierarchies share this selection;
+`training_filter.json` lists excluded offsets. Partial corruption is retained.

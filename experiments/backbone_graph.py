@@ -4,6 +4,7 @@ import gc
 import time
 
 import torch
+from experiments.training_telemetry import record_capacity
 from execution.cache import ReplayCache
 from execution.staging import binding_key,retire_dependents
 
@@ -57,17 +58,17 @@ class RewardGraphs:
 
     def __init__(self, model, max_shapes, coarse_bucket_size=128, bucket_rows=False, cache_gib=None,
                  admission_hits=None, cache_policy="bucket"):
+        if admission_hits is not None and (type(admission_hits) is not int or not 1<=admission_hits<=32):
+            raise ValueError('reward admission hits must be a positive integer between 1 and 32')
         if cache_policy != "bucket":
             raise ValueError("historical replay policies are archived; use bucket")
         self.cache_policy = cache_policy
-        self.cache=ReplayCache(max_shapes,training=False,entries=OrderedDict())
+        self.cache=ReplayCache(max_shapes,admission_hits=admission_hits or 4,training=False,entries=OrderedDict())
         self.demand=self.cache.demand
         self.compatible_hits = self.pressure_releases = self.capture_attempts = 0
         self.capture_ms = 0.
         self.last_capture_call = -64
         self.retry_after = {}
-        if admission_hits is not None and admission_hits < 1:
-            raise ValueError('reward admission hits must be positive')
         self.model = model
         self.admission_hits = admission_hits
         self.max_shapes = max_shapes
@@ -81,6 +82,7 @@ class RewardGraphs:
         self.shared_inputs = {}
         self.shared_refs = {}
         self.entry_shared_key = {}
+        self.input_contracts = {}
         self.recent = deque(maxlen=32)
         self.calls = self.hits = self.replays = self.captures = self.evictions = 0
         self.logical_rows = self.physical_rows = 0
@@ -89,11 +91,12 @@ class RewardGraphs:
         self.last_budget_decision=None
         self.input_sources=None
 
-    def _evict(self, key):
+    def _evict(self, key,*,synchronize=True):
         # Only forward-only workspaces are released here. Group costs already
         # own copies; training pools retire separately at completed-step boundaries.
-        torch.cuda.synchronize()
+        if synchronize:torch.cuda.synchronize()
         del self.graphs[key]
+        self.input_contracts.pop(key,None)
         shared = self.entry_shared_key.pop(key)
         self.shared_refs[shared] -= 1
         if not self.shared_refs[shared]:
@@ -103,6 +106,7 @@ class RewardGraphs:
         self.pool_shapes.pop(key)
         self.evictions += 1
         if self.demand:self.demand.forget(key)
+        if self.cache.residency is not None:self.cache.residency.dirty=True
 
     def cache_footprint(self):
         from execution.accounting import cache_footprint
@@ -148,6 +152,21 @@ class RewardGraphs:
                                    self._signature, lambda k:(k[0][2][2][0],k[1]),
                                    lambda k:k[0][2][2][0]*(k[1]+key[0][3][2][1]))
 
+    @staticmethod
+    def _copy_inputs(static, inputs, count, target_rows, contract):
+        # Validate every borrowed alias before ANY staging write. A changed
+        # source must never be copied over a producer's persistent output.
+        contract.check(inputs)
+        borrowed={index for index,_,_ in contract.borrowed}
+        for index,(destination,source) in enumerate(zip(static,inputs)):
+            if index in borrowed:
+                continue
+            if index in (2,3):
+                destination[:count].copy_(source)
+                if count<target_rows:destination[count:].zero_()
+            elif destination.data_ptr()!=source.data_ptr():
+                destination.copy_(source)
+
     @torch.no_grad()
     def __call__(self, tokens, fine, rows, masks, ablate, prepared=None, *, max_rows=None, emission_count=None):
         from model.local_attention import LocalAttention
@@ -167,8 +186,18 @@ class RewardGraphs:
         key = (tuple(metadata), slots, ablate)
 
         request_key=key
+        self.cache.describe(key,(target_rows,tokens.size(1),slots),semantic=(ablate,bool(borrowed),slots==0))
         admit = self.cache.observe(key, self.admission_hits or 4) if self.demand else False
-        key=self.cache.resolve(key,admit,signature=self._signature,
+        eligible=(self.max_shapes>0 and self.model.training and fine.is_cuda
+                  and torch.is_autocast_enabled('cuda')
+                  and torch.get_autocast_dtype('cuda')==torch.bfloat16 and self.cache.replay_allowed)
+        # Adapter cooldown/retry gates decide capture admission, not replay
+        # eligibility. Resolve must see these vetoes before leaving a compatible
+        # resident graph, or it can skip native headroom then fall back anyway.
+        capture_ready=(self.calls>=self.retry_after.get(request_key,0)
+                       and self.calls-self.last_capture_call>=64)
+        capture_admit=admit and capture_ready
+        key=self.cache.resolve(key,capture_admit,enabled=eligible,signature=self._signature,
             minimum=(count,key[1]),capacity=lambda k:(k[0][2][2][0],k[1]),
             cost=lambda k:k[0][2][2][0]*(k[1]+request_key[0][3][2][1]),prefer_admitted=True)
         if key!=request_key:
@@ -186,6 +215,7 @@ class RewardGraphs:
             self.physical_rows += target_rows if self.bucket_rows else count
             self.logical_token_slots += count * n
             self.physical_token_slots += (target_rows if self.bucket_rows else count) * slots
+            record_capacity(self.model,'reward_level0',target_rows if self.bucket_rows else count, self.model.coarse_slots(slots if self.bucket_rows else n,tokens.size(1),128))
             if self.bucket_rows:
                 padded_rows = torch.nn.functional.pad(rows, (0, target_rows - count))
                 padded_masks = torch.nn.functional.pad(masks, (0, 0, 0, target_rows - count))
@@ -199,30 +229,20 @@ class RewardGraphs:
         def ordinary():
             return ordinary_impl()
 
-        def copy_inputs(static):
-            for index, (destination, source) in enumerate(zip(static, inputs)):
-                if index in (2, 3):
-                    destination[:count].copy_(source)
-                    if count < target_rows:
-                        destination[count:].zero_()
-                else:
-                    if destination.data_ptr()!=source.data_ptr():destination.copy_(source)
-
         if (not self.max_shapes or not self.model.training or not fine.is_cuda
                 or not torch.is_autocast_enabled("cuda")
                 or torch.get_autocast_dtype("cuda") != torch.bfloat16):
             return ordinary()
+        if not self.cache.replay_allowed:return ordinary()
         needed = 2
         if self.bucket_rows:
             needed = 8 if self.byte_budget is not None else 4
         if self.admission_hits is not None:
             needed = self.admission_hits
-        seen = admit if self.demand else self.recent.count(key) >= needed - 1
+        seen = capture_admit if self.demand else (capture_ready and self.recent.count(key) >= needed - 1)
         self.recent.append(key)
         was_cached = key in self.graphs
-        if key not in self.graphs and seen:
-            if self.calls<self.retry_after.get(key,0):return ordinary()
-            if self.calls-self.last_capture_call<64:return ordinary()
+        if key not in self.graphs and seen and self.cache.allow_capture(key):
             if not self._reserve_for(target_rows, slots, key):
                 self.retry_after[key]=self.calls+64
                 return ordinary()
@@ -257,18 +277,13 @@ class RewardGraphs:
             static = tuple(shared[i] if i in shared else
                            torch.empty(metadata[i][2], dtype=x.dtype, device=x.device)
                            for i, x in enumerate(inputs))
-            copy_inputs(static)
-            stream = torch.cuda.Stream(device=fine.device)
-            stream.wait_stream(torch.cuda.current_stream(fine.device))
-            with torch.cuda.stream(stream), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-                for _ in range(3):
-                    forward(*static)
-            torch.cuda.current_stream(fine.device).wait_stream(stream)
-            torch.cuda.empty_cache()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-                output = forward(*static)
+            from execution.staging import BorrowedInputs
+            contract=BorrowedInputs.capture(inputs,borrowed)
+            self._copy_inputs(static,inputs,count,target_rows,contract)
+            from execution.capture import capture_forward
+            graph,output=capture_forward(forward,static,dtype=torch.bfloat16)
             self.graphs[key] = (graph, static, output, resources)
+            self.input_contracts[key] = contract
             self.entry_shared_key[key] = shared_key
             self.shared_refs[shared_key] = self.shared_refs.get(shared_key, 0) + 1
             self.captures += 1
@@ -276,6 +291,9 @@ class RewardGraphs:
             self.pool_bytes[key] = sum(segment["total_size"] for segment in torch.cuda.memory_snapshot()
                                        if segment["segment_pool_id"] == pool)
             self.pool_shapes[key] = (target_rows, slots)
+            # Finish candidate measurement before unrelated budget retirements.
+            elapsed_capture_ms=self.cache.capture_finished(capture_started)
+            self.capture_ms+=elapsed_capture_ms
             # Enforce measured retained cache cost, never total GPU usage.
             while self.byte_budget is not None and self.cache_footprint()['total_bytes']>self.byte_budget and len(self.graphs)>1:
                 victims=[k for k in self.graphs if k!=key]
@@ -295,22 +313,28 @@ class RewardGraphs:
                 torch.cuda.empty_cache()
                 self.logical_rows+=count;self.physical_rows+=target_rows
                 self.logical_token_slots+=count*n;self.physical_token_slots+=target_rows*slots
-                elapsed_capture_ms=self.cache.capture_finished(capture_started)
-                self.capture_ms+=elapsed_capture_ms
+                record_capacity(self.model,'reward_level0',target_rows,self.model.coarse_slots(slots,tokens.size(1),128))
                 return value
-            elapsed_capture_ms = self.cache.capture_finished(capture_started)
-            self.capture_ms += elapsed_capture_ms
-        if key in self.graphs:
+        if key in self.graphs and self.cache.replay_allowed:
             self.hits += int(was_cached)
             self.replays += 1
             self.logical_rows += count
             self.physical_rows += target_rows
             self.logical_token_slots += count * n
             self.physical_token_slots += target_rows * slots
+            record_capacity(self.model,'reward_level0',target_rows,self.model.coarse_slots(slots,tokens.size(1),128))
             self.graphs.move_to_end(key)
             if self.demand:self.cache.accessed(key)
             graph, static, output, _ = self.graphs[key]
-            copy_inputs(static)
+            contract=self.input_contracts.get(key)
+            if contract is None:
+                # The captured key, not only today's registry lookup, proves
+                # whether this entry aliases producer storage.
+                if borrowed or any(len(value)>3 for value in key[0]):
+                    raise RuntimeError('borrowed reward replay has no capture-time input contract')
+                from execution.staging import BorrowedInputs
+                contract=BorrowedInputs.capture(inputs,{})
+            self._copy_inputs(static,inputs,count,target_rows,contract)
             graph.replay()
             return output[:count]
         return ordinary()
@@ -327,6 +351,8 @@ class AttentionBackboneGraphs:
     def __init__(self, model, max_shapes=2, *, reward_replay=False, routing_replay=False,
                  coarse_bucket_size=128, reward_cache=None, bucket_reward_rows=False, reward_cache_gib=None,
                  selected_replay=False, reward_admission_hits=None, reward_cache_policy="bucket"):
+        if reward_admission_hits is not None and (type(reward_admission_hits) is not int or not 1<=reward_admission_hits<=32):
+            raise ValueError('reward admission hits must be a positive integer between 1 and 32')
         if reward_cache_policy!='bucket':
             raise ValueError('historical replay policies are archived; use bucket')
         if not selected_replay or not getattr(model,'gates',None):
@@ -361,7 +387,8 @@ class AttentionBackboneGraphs:
             from experiments.multiscale_graph import NestedDecoderGraphs
             self.nested=NestedDecoderGraphs(model,selected_max=max_shapes,
                 reward_max=(16 if reward_cache is None else reward_cache) if requested_reward else 0,
-                bucket=coarse_bucket_size,reward_gib=reward_cache_gib or 16,bucket_rows=bucket_reward_rows)
+                bucket=coarse_bucket_size,reward_gib=reward_cache_gib or 16,bucket_rows=bucket_reward_rows,
+                reward_admission_hits=reward_admission_hits)
         # Multilevel routing/layout stays outside capture. Only deterministic
         # policy-producing regions and post-final-gate decoding replay.
         self.layout = PolicyLayoutGraphs(model) if requested_selected and not multiscale else None
@@ -371,9 +398,11 @@ class AttentionBackboneGraphs:
                                     admission_hits=reward_admission_hits, cache_policy=reward_cache_policy) if two_scale_reward else None)
         if self.selected:self.selected.input_sources=self.upstream
         if self.reward:self.reward.input_sources=self.upstream
+        from experiments.residency_adapter import attach_residency
+        attach_residency(self)
 
     def stats(self):
-        return dict(backend='per-level-regions',prefix_work=getattr(self.model,'prefix_work',None),nested=None if self.nested is None else self.nested.stats(),
+        return dict(residency=self.residency.stats(),backend='per-level-regions',prefix_work=getattr(self.model,'prefix_work',None),nested=None if self.nested is None else self.nested.stats(),
                     upstream=None if self.upstream is None else self.upstream.stats(),
                     levels=[level.stats() for level in self.levels],
                     result=None if self.result is None else self.result.stats(),
@@ -400,6 +429,7 @@ class AttentionBackboneGraphs:
 
     def step_boundary(self):
         """Caller has completed backward/optimizer and released result tensors."""
+        self.residency.end_step()
         if self.layout is not None:self.layout.step_boundary()
         if self.result is not None:self.result.step_boundary()
         if self.selected:self.selected.step_boundary()
@@ -408,7 +438,8 @@ class AttentionBackboneGraphs:
             resident=set().union(*(level.resident_owners() for level in self.levels))
             retired=0
             if self.selected is not None:
-                retired=retire_dependents(self.selected.graphs,resident,self.selected.demand,collect=False)
+                retired=retire_dependents(self.selected.graphs,resident,self.selected.demand,
+                    owner=lambda entry:self.selected.cache.resources(entry).owner,collect=False)
                 self.selected.bucket_evictions+=retired
             if self.reward is not None:
                 from execution.lifetime import OwnedReplay
@@ -419,6 +450,7 @@ class AttentionBackboneGraphs:
         if self.nested is not None:self.nested.step_boundary()
 
     def encode(self, tokens):
+        if tokens.is_cuda and self.model.training and torch.is_grad_enabled():self.residency.begin_chunk()
         if self.upstream is not None:
             return self.upstream(tokens)
         fine = self.model.stages[0](self.model.embedding(tokens))[:, None]
@@ -432,6 +464,16 @@ class AttentionBackboneGraphs:
 
     def encode_level(self,level,hidden,rows,masks,slots,prepared=None):
         return self.levels[level].encode_routes(hidden,rows,masks,slots,prepared)
+
+    def reserve_level_input(self,level,hidden,logical,physical,slots,prepared=None):
+        self.levels[level].reserve_inputs(hidden,logical,physical,slots,prepared)
+
+    def reserve_level_restore(self,level,hidden,logits,rows,native_length,source_length):
+        from execution.spec import Allocation
+        cache=self.levels[level].cache
+        staged=rows*native_length*(hidden.size(-1)*hidden.element_size()+logits.element_size())
+        allocation=Allocation((rows,source_length,hidden.size(-2)),(hidden.requires_grad,logits.requires_grad))
+        self.residency.reserve(cache,allocation,staged,stage='prefix_restore',after=True)
 
     def post(self, sequence):
         return self.model.post(sequence)
@@ -461,10 +503,12 @@ class AttentionBackboneGraphs:
             self.reward.shared_inputs.clear()
             self.reward.shared_refs.clear()
             self.reward.entry_shared_key.clear()
+            self.reward.input_contracts.clear()
             self.reward.pool_bytes.clear()
             self.reward.pool_shapes.clear()
             self.reward.too_large.clear()
-        gc.collect()
+        self.residency.clear_step()
+        gc.collect();torch.cuda.empty_cache()
 
     def __call__(self, scale_index, sequence):
         """Native evaluation/reference dispatch; training replay is region-only."""

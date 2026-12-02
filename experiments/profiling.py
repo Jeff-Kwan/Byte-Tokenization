@@ -6,6 +6,24 @@ import threading
 import time
 import numpy as np
 
+
+class CallProxy:
+    """Instrument calls while forwarding region state reads AND writes."""
+
+    def __init__(self, value, call):
+        object.__setattr__(self, '_value', value)
+        object.__setattr__(self, '_call', call)
+
+    def __getattr__(self, name):
+        return getattr(self._value, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._value, name, value)
+
+    def __call__(self, *args, **kwargs):
+        return self._call(*args, **kwargs)
+
+
 def window_average(samples, start, end, key='gpu'):
     """Time-weighted nearest-sample estimate over exactly [start, end]."""
     ordered = sorted((r for r in samples if start <= r['time'] <= end), key=lambda r:r['time'])

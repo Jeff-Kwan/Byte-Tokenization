@@ -1,3 +1,5 @@
+> Historical snapshot, archived 2026-12-02. It may describe retired code or deleted run artifacts. Current execution guidance: [execution/README.md](../../../execution/README.md).
+
 # Model probes
 
 The active models are the SWA attention hierarchy; the GDN, convolutional and hybrid probes are archived with their models. Use these diagnostics to separate prediction quality, boundary placement, routing incentives, and execution cost. Most are frozen-checkpoint analyses, not training experiments. Record the checkpoint step, config, split, sampled windows, precision, seed, and actual normalization rule. Keep reports and plots under the relevant `runs/` directory.

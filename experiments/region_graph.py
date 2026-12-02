@@ -3,8 +3,11 @@ from collections import deque
 import gc
 import time
 import torch
+from experiments.training_telemetry import record_capacity
 from execution.cache import ReplayCache
 from execution.staging import OutputRegistry,binding_key,retire_dependents
+from experiments.residency_adapter import training_resources
+from execution.spec import Allocation,TensorSpec
 
 
 def attention_owners(module):
@@ -66,8 +69,8 @@ class UpstreamGraphs:
         self.graphs = {}; self.preparation_graphs = {}
         self.recent = deque(maxlen=32); self.preparation_recent = deque(maxlen=32)
         self.calls = self.hits = self.preparation_calls = self.preparation_hits = 0
-        self.cache=ReplayCache(max_shapes,admission_hits=2 if level==0 else 4,entries=self.graphs)
-        self.preparation_cache=ReplayCache(max_shapes,admission_hits=2,entries=self.preparation_graphs)
+        self.cache=ReplayCache(max_shapes,admission_hits=2 if level==0 else 4,entries=self.graphs,resources=training_resources)
+        self.preparation_cache=ReplayCache(max_shapes,admission_hits=2,entries=self.preparation_graphs,resources=training_resources)
         self.demand=self.cache.demand;self.preparation_demand=self.preparation_cache.demand
         self.retirement=self.cache.retirement;self.preparation_retirement=self.preparation_cache.retirement
         self.shared_replay_inputs=True
@@ -90,6 +93,24 @@ class UpstreamGraphs:
         if not self.level or slots<=0:raise ValueError('nonempty intermediate policy level required')
         return self._encode((hidden,rows,masks,*(prepared or ())),slots)
 
+    def reserve_inputs(self,hidden,logical,physical,slots,prepared=None):
+        manager=self.cache.residency
+        if manager is None or not manager.active:return
+        length=hidden.size(-2);projected=(TensorSpec.contiguous(hidden.device,torch.long,(physical,)),
+            TensorSpec.contiguous(hidden.device,torch.bool,(physical,length)))
+        inputs=(hidden,*projected,*(prepared or ()))
+        borrowed={}
+        if self.input_sources is not None:
+            source=self.input_sources.borrowed((hidden,*(prepared or ())))
+            borrowed={i if i==0 else i+2:binding for i,binding in source.items()}
+        key=(tuple((x.device,x.dtype,x.shape,x.stride(),x.requires_grad) for x in inputs),slots,binding_key(borrowed))
+        semantic=(bool(borrowed),tuple(x.requires_grad for x in inputs))
+        allocation=Allocation((physical,length,slots),semantic)
+        serving=self.cache.serving_key(key,enabled=self._eligible(hidden) and self.cache.replay_allowed,
+            signature=lambda k:(k[0],k[2]),minimum=(slots,),capacity=lambda k:(k[1],),cost=lambda k:k[1])
+        staged=logical*(length+8)+(physical*(length+8) if physical!=logical else 0)
+        manager.reserve(self.cache,allocation,staged,stage='route_input',serving=serving)
+
     def _encode(self,inputs,slots):
         self.sources.clear()
         self.calls += 1
@@ -98,17 +119,19 @@ class UpstreamGraphs:
         key = (tuple((x.device,x.dtype,x.shape,x.stride(),x.requires_grad) for x in inputs),
                slots,binding_key(borrowed))
         request=key
+        self.cache.describe(key,(value.size(0),value.size(1)) if self.level==0 else (inputs[1].numel(),value.size(-2),slots),semantic=(bool(borrowed),tuple(x.requires_grad for x in inputs)))
         seen=self.cache.observe(key);self.recent.append(key)
-        eligible = self._eligible(value)
+        eligible = self._eligible(value) and self.cache.replay_allowed
         key=self.cache.resolve(request,seen,enabled=eligible,
             signature=(lambda k:(k[0],k[2])) if self.level else None,
             minimum=(slots,),capacity=lambda k:(k[1],),cost=lambda k:k[1])
-        if eligible and key not in self.graphs and seen and len(self.graphs) < self.max_shapes:
-            self.cache.captured()
+        if eligible and key not in self.graphs and seen and len(self.graphs) < self.max_shapes and self.cache.allow_capture(key):
+            began=self.cache.captured()
             resources = attention_resources([self.model.stages[self.level]],
                 value.size(1) if self.level==0 else slots,value.device)
             region=EncoderGateRegion(self.model,self.level,slots)
             self.graphs[key] = (capture_region(region,inputs,borrowed), resources)
+            self.cache.capture_finished(began)
         if eligible and key in self.graphs:
             self.hits += 1;self.cache.accessed(key); fine, logits = self.graphs[key][0](*inputs)
             self.sources.publish(fine,self.graphs[key][0],'hidden')
@@ -124,12 +147,14 @@ class UpstreamGraphs:
         borrowed=self.borrowed((fine,))
         key = (fine.device, fine.dtype, fine.shape, fine.stride(), fine.requires_grad,
                binding_key(borrowed) if borrowed else None)
+        self.preparation_cache.describe(key,(fine.size(0),fine.size(-2)),semantic=(bool(borrowed),fine.requires_grad))
         seen=self.preparation_cache.observe(key);self.preparation_recent.append(key)
-        eligible = self._eligible(fine)
+        eligible = self._eligible(fine) and self.preparation_cache.replay_allowed
         self.preparation_cache.resolve(key,seen,enabled=eligible)
-        if eligible and key not in self.preparation_graphs and seen and len(self.preparation_graphs) < self.max_shapes:
-            self.preparation_cache.captured()
+        if eligible and key not in self.preparation_graphs and seen and len(self.preparation_graphs) < self.max_shapes and self.preparation_cache.allow_capture(key):
+            began=self.preparation_cache.captured()
             self.preparation_graphs[key] = capture_region(self.preparation_region, (fine,),borrowed)
+            self.preparation_cache.capture_finished(began)
         if eligible and key in self.preparation_graphs:
             self.preparation_hits += 1;self.preparation_cache.accessed(key)
             result=self.preparation_graphs[key](fine)
@@ -141,7 +166,7 @@ class UpstreamGraphs:
         self.cache.finish()
         if self.input_sources is not None:
             self.retirement.evictions+=retire_dependents(self.graphs,
-                self.input_sources.resident_owners(),self.demand)
+                self.input_sources.resident_owners(),self.demand,owner=lambda entry:self.cache.resources(entry).owner)
         self.preparation_cache.finish(owner=lambda entry:entry)
         resident={entry[0] for entry in self.graphs.values()}
         self.preparation_retirement.evictions+=retire_dependents(
@@ -202,7 +227,7 @@ class ResultGraphs:
         self.model, self.max_shapes = model, max_shapes
         self.graphs = {}; self.recent = deque(maxlen=32)
         self.calls = self.hits = 0
-        self.cache=ReplayCache(max_shapes,entries=self.graphs)
+        self.cache=ReplayCache(max_shapes,entries=self.graphs,resources=training_resources)
         self.demand=self.cache.demand;self.retirement=self.cache.retirement
 
     def __call__(self, scores, selected_costs, costs, policies, skip_routing):
@@ -216,15 +241,17 @@ class ResultGraphs:
         inputs = (selected_costs, costs.detach(), *compact)
         key = (tuple((x.device, x.dtype, x.shape, x.stride(), x.requires_grad) for x in inputs),
                tuple(sharing), skip_routing)
+        self.cache.describe(key,tuple(costs.shape),semantic=(tuple(sharing),skip_routing,tuple(x.requires_grad for x in inputs)))
         seen=self.cache.observe(key);self.recent.append(key)
         eligible = (self.model.training and torch.is_grad_enabled() and selected_costs.is_cuda
                     and torch.is_autocast_enabled('cuda')
-                    and torch.get_autocast_dtype('cuda') == torch.bfloat16)
+                    and torch.get_autocast_dtype('cuda') == torch.bfloat16 and self.cache.replay_allowed)
         self.cache.resolve(key,seen,enabled=eligible)
-        if eligible and key not in self.graphs and seen and len(self.graphs) < self.max_shapes:
-            self.cache.captured()
+        if eligible and key not in self.graphs and seen and len(self.graphs) < self.max_shapes and self.cache.allow_capture(key):
+            began=self.cache.captured()
             region = ResultRegion(self.model, tuple(sharing), skip_routing)
             self.graphs[key] = (capture_region(region, inputs), region)
+            self.cache.capture_finished(began)
         if eligible and key in self.graphs:
             self.hits += 1;self.cache.accessed(key)
             replay, region = self.graphs[key]
@@ -286,7 +313,7 @@ class SelectedGraphs:
     """
     def __init__(self, model, max_shapes, coarse_bucket_size):
         self.input_sources=None
-        self.cache=ReplayCache(max_shapes)
+        self.cache=ReplayCache(max_shapes,resources=training_resources)
         self.demand=self.cache.demand
         self.bucket_evictions = 0
         self.boundary_eviction=self.cache.retirement
@@ -313,15 +340,17 @@ class SelectedGraphs:
         key = (tuple((x.device, x.dtype, x.shape, x.stride(), x.requires_grad) for x in inputs), slots, ablate, identity_rows,
                binding_key(borrowed))
         request_key=key
+        self.cache.describe(key,(rows.numel(),tokens.size(1),slots),semantic=(ablate,identity_rows,bool(borrowed),slots==0,tuple(x.requires_grad for x in inputs)))
         seen = self.cache.observe(key)
         self.recent.append(key)
         eligible = (self.model.training and torch.is_grad_enabled() and fine.is_cuda
-                    and torch.is_autocast_enabled('cuda') and torch.get_autocast_dtype('cuda') == torch.bfloat16)
+                    and torch.is_autocast_enabled('cuda') and torch.get_autocast_dtype('cuda') == torch.bfloat16 and self.cache.replay_allowed)
         def signature(k):return (k[0],k[2:],k[1] == 0)
         key=self.cache.resolve(key,seen,enabled=eligible,signature=signature,
             minimum=(slots,),capacity=lambda k:(k[1],),cost=lambda k:k[1])
         self.compatible_hits+=int(key!=request_key)
-        if eligible and key not in self.graphs and seen and len(self.graphs) < self.max_shapes:
+        was_cached = key in self.graphs
+        if eligible and key not in self.graphs and seen and len(self.graphs) < self.max_shapes and self.cache.allow_capture(key):
             if self.demand:self.cache.captured()
             capture_started=time.perf_counter()
             # Packed predictor rounds its internal coarse sequence to 128.
@@ -336,13 +365,16 @@ class SelectedGraphs:
             self.capture_ms += elapsed_capture_ms
             self.captures += 1
         if eligible and key in self.graphs:
-            self.hits += 1
+            # Match reward-cache hits: first execution after capture is not a hit.
+            self.hits += int(was_cached)
             if self.demand:self.cache.accessed(key)
             replay, _, region = self.graphs[key]
             costs = replay(*inputs)
+            record_capacity(self.model,'selected_level0',rows.numel(),self.model.coarse_slots(key[1],tokens.size(1),128))
             return region.scores, costs
         # Ordinary coarse calls avoid retaining overlapping stage and region pools.
         scores, costs = self.model._packed_route_objective(tokens, fine, rows, masks,
             lambda i, x: self.model.stages[i](x), ablate, slots=slots,
             prepared=prepared, identity_rows=identity_rows)
+        record_capacity(self.model,'selected_level0',rows.numel(),self.model.coarse_slots(slots,tokens.size(1),128))
         return scores.detach(), costs

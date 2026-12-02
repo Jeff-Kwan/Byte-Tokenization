@@ -1,4 +1,6 @@
 """Random-init PG19 training-step comparison with two global middle layers."""
+from execution import memory_metrics
+
 import argparse
 import copy
 import json
@@ -137,13 +139,13 @@ def main():
             for rate, count in stress_phases(a.stress_rate):
                 report['active_phase'] = dict(rate=rate, steps=count)
                 (out/'report.json').write_text(json.dumps(report, indent=2))
-                torch.cuda.reset_peak_memory_stats()
+                memory_metrics.reset_peak_memory_stats()
                 for _ in range(count):
                     last = step(rate)
                 torch.cuda.synchronize()
                 row = dict(rate=rate, steps=count, nll=float(last),
-                           allocated_GiB=torch.cuda.max_memory_allocated()/2**30,
-                           reserved_GiB=torch.cuda.max_memory_reserved()/2**30,
+                           allocated_GiB=memory_metrics.max_memory_allocated()/2**30,
+                           reserved_GiB=memory_metrics.max_memory_reserved()/2**30,
                            replay=graph.stats())
                 report['phases'].append(row)
                 print(json.dumps({k:v for k,v in row.items() if k != 'replay'}), flush=True)
@@ -156,7 +158,7 @@ def main():
             before = copy.deepcopy(graph.stats()) if graph else None
             sampler = NvmlSampler(interval=.05)
             sampler.start()
-            torch.cuda.reset_peak_memory_stats()
+            memory_metrics.reset_peak_memory_stats()
             events = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(a.steps)]
             began = time.perf_counter()
             for start, end in events:
@@ -169,8 +171,8 @@ def main():
             ms = [s.elapsed_time(e) for s,e in events]
             report.update(mean_ms=(ended-began)*1000/a.steps, median_ms=statistics.median(ms),
                           p95_ms=float(np.quantile(ms,.95)), gpu_utilization=window_average(sampler.samples,began,ended),
-                          peak_allocated_GiB=torch.cuda.max_memory_allocated()/2**30,
-                          peak_reserved_GiB=torch.cuda.max_memory_reserved()/2**30,
+                          peak_allocated_GiB=memory_metrics.max_memory_allocated()/2**30,
+                          peak_reserved_GiB=memory_metrics.max_memory_reserved()/2**30,
                           last_nll=float(last), replay_before=before, replay_after=graph.stats() if graph else None,
                           mean_unique_routes=sum(unique)/len(unique)/c.batch_size if unique else None)
             sampler = None
@@ -186,10 +188,10 @@ def main():
                 try:
                     for rate in [.6,.1,.6]:
                         report['stress_active_rate']=rate
-                        torch.cuda.reset_peak_memory_stats()
+                        memory_metrics.reset_peak_memory_stats()
                         for _ in range(80):step(rate)
                         torch.cuda.synchronize()
-                        row=dict(rate=rate,steps=80,peak_reserved_GiB=torch.cuda.max_memory_reserved()/2**30,
+                        row=dict(rate=rate,steps=80,peak_reserved_GiB=memory_metrics.max_memory_reserved()/2**30,
                                  replay=graph.stats())
                         report['stress_phases'].append(row)
                         print(json.dumps({k:v for k,v in row.items() if k!='replay'}),flush=True)

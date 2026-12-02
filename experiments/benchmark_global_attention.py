@@ -1,4 +1,6 @@
 """Global-vs-windowed block benchmark; isolated processes, exact requested shapes."""
+from execution import memory_metrics
+
 import argparse,json,statistics,subprocess,sys,time
 from pathlib import Path
 
@@ -64,16 +66,16 @@ def case(a):
                 def step():graph.replay()
             for _ in range(20):step()
             torch.cuda.synchronize();row['setup_seconds']=time.perf_counter()-start
-            row['setup_peak_allocated_GiB']=torch.cuda.max_memory_allocated()/2**30
-            row['setup_peak_reserved_GiB']=torch.cuda.max_memory_reserved()/2**30
-            torch.cuda.reset_peak_memory_stats()
+            row['setup_peak_allocated_GiB']=memory_metrics.max_memory_allocated()/2**30
+            row['setup_peak_reserved_GiB']=memory_metrics.max_memory_reserved()/2**30
+            memory_metrics.reset_peak_memory_stats()
             events=[(torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)) for _ in range(a.steps)]
             start=time.perf_counter()
             for s,e in events:s.record();step();e.record()
             torch.cuda.synchronize();elapsed=time.perf_counter()-start
             timings=[s.elapsed_time(e) for s,e in events]
             row.update(status='ok',mean_ms=elapsed*1000/a.steps,median_ms=statistics.median(timings),p95_ms=sorted(timings)[int(.95*(a.steps-1))],
-                       allocated_GiB=torch.cuda.max_memory_allocated()/2**30,reserved_GiB=torch.cuda.max_memory_reserved()/2**30,
+                       allocated_GiB=memory_metrics.max_memory_allocated()/2**30,reserved_GiB=memory_metrics.max_memory_reserved()/2**30,
                        flash_forced=a.kind.startswith('sdpa') and a.kind!='sdpa-cudnn',forced_backend='cudnn' if a.kind=='sdpa-cudnn' else 'flash' if a.kind.startswith('sdpa') else 'flex')
             if (a.width==32 and a.kind in ('global-none','sdpa-none','sdpa-cudnn')) or a.kind=='sdpa-cudnn':
                 with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,torch.profiler.ProfilerActivity.CUDA]) as prof:
@@ -83,8 +85,8 @@ def case(a):
 
     except Exception as e:
         row.update(status='kernel_resource_limit' if 'out of resource' in str(e) else 'oom' if isinstance(e,torch.OutOfMemoryError) else 'error',error=repr(e),
-                   failure_peak_allocated_GiB=torch.cuda.max_memory_allocated()/2**30,
-                   failure_peak_reserved_GiB=torch.cuda.max_memory_reserved()/2**30)
+                   failure_peak_allocated_GiB=memory_metrics.max_memory_allocated()/2**30,
+                   failure_peak_reserved_GiB=memory_metrics.max_memory_reserved()/2**30)
     Path(a.output).write_text(json.dumps(row,indent=2)+'\n');print(json.dumps(row),flush=True)
     return row
 

@@ -48,6 +48,15 @@ def book_windows(data, split, stream_size, length, *, drop_tails=False):
             if not drop_tails or start + length <= end}
 
 
+def filter_all_nul_windows(stream, lengths):
+    """Exclude only windows entirely equal to byte0; never rewrite source bytes."""
+    kept = {}; excluded = []
+    for start, length in lengths.items():
+        if np.any(stream[start:start + length]): kept[start] = length
+        else: excluded.append(start)
+    return kept, excluded
+
+
 def training_batches(config, stream, rng, starts=None):
     if config.epochs is None and starts is None:
         for _ in range(config.steps):
@@ -119,6 +128,29 @@ def _gate_output_decay(groups, model, weight_decay):
     return result
 
 
+def _exclude_bias_norm_decay(groups, model):
+    """Split decay within each LR group by module role, not tensor rank."""
+    norm_types = (torch.nn.LayerNorm, torch.nn.RMSNorm, torch.nn.GroupNorm,
+                  torch.nn.modules.batchnorm._NormBase,
+                  torch.nn.modules.instancenorm._InstanceNorm)
+    exempt = set()
+    for module in model.modules():
+        for name, parameter in module.named_parameters(recurse=False):
+            if name == "bias" or isinstance(module, norm_types):
+                exempt.add(id(parameter))
+    result = []
+    for group in groups:
+        for no_decay in (False, True):
+            parameters = [p for p in group['params'] if (id(p) in exempt) == no_decay]
+            if parameters:
+                result.append(dict(group, params=parameters, **({'weight_decay': 0.} if no_decay else {})))
+    return result
+
+
+def _optimizer_groups(groups, model, gate_output_weight_decay):
+    return _exclude_bias_norm_decay(_gate_output_decay(groups, model, gate_output_weight_decay), model)
+
+
 def make_optimizer(model, lr, gate_lr_multiplier=DEFAULT_GATE_LR_MULTIPLIER,
                    tokenizer_lr_multiplier=None, gate_output_weight_decay=None, weight_decay=.01,
                    fused=None, capturable=False):
@@ -140,7 +172,7 @@ def make_optimizer(model, lr, gate_lr_multiplier=DEFAULT_GATE_LR_MULTIPLIER,
             raise ValueError("tokenizer LR multiplier found no tokenizer parameters")
         groups = [dict(params=rest, lr=lr, lr_multiplier=1.),
                   dict(params=tokenizer, lr=lr * tokenizer_lr_multiplier, lr_multiplier=tokenizer_lr_multiplier)]
-        return torch.optim.AdamW(_gate_output_decay(groups, model, gate_output_weight_decay), lr=lr, weight_decay=weight_decay, fused=fused, capturable=capturable)
+        return torch.optim.AdamW(_optimizer_groups(groups, model, gate_output_weight_decay), lr=lr, weight_decay=weight_decay, fused=fused, capturable=capturable)
     gate_ids = {id(p) for gate in getattr(model, "gates", ()) for p in gate.parameters()}
     gate, rest = [], []
     for parameter in model.parameters():
@@ -148,7 +180,7 @@ def make_optimizer(model, lr, gate_lr_multiplier=DEFAULT_GATE_LR_MULTIPLIER,
     groups = [dict(params=rest, lr=lr, lr_multiplier=1.)]
     if gate:
         groups.append(dict(params=gate, lr=lr * gate_lr_multiplier, lr_multiplier=gate_lr_multiplier))
-    return torch.optim.AdamW(_gate_output_decay(groups, model, gate_output_weight_decay), lr=lr, weight_decay=weight_decay, fused=fused, capturable=capturable)
+    return torch.optim.AdamW(_optimizer_groups(groups, model, gate_output_weight_decay), lr=lr, weight_decay=weight_decay, fused=fused, capturable=capturable)
 
 
 def optimizer_step(model, optimizer, max_grad_norm=None):
@@ -186,6 +218,9 @@ def autocast(device):
 
 
 def models(config, device):
+    if torch.device(device).type == 'cuda':
+        from execution.backend_lifetime import install_backend_lifetime_guards
+        install_backend_lifetime_guards()
     models_by_name = {}
     compile_objective = getattr(config, "compile", False)
     if getattr(config, "architecture", "attention") != "attention":
@@ -227,6 +262,9 @@ def models(config, device):
             from model.variable_width_attention import VariableWidthAttentionBaseline
             constructor = partial(VariableWidthAttentionBaseline, widths=layer_widths)
         extra={}
+        if getattr(config,'layer_mixers',None):
+            if not layer_widths:raise ValueError('layer-mixers requires a variable-width baseline')
+            extra['layer_mixers']=config.layer_mixers
         if len(layers)==3:
             extra=dict(scale_widths=scale_widths,post_depths=getattr(config,'post_scale_layers',None) or (1,1))
             if coarse_width is not None:raise ValueError('three scales use scale-widths, not coarse-width')
@@ -246,6 +284,8 @@ def models(config, device):
             value_huber_delta=getattr(config, "value_huber_delta", 1.),
             lambda_count_advantage=getattr(config, "lambda_count_advantage", 0.),
             lambda_emit=getattr(config, "lambda_emit", 0.),
+            lambda_emit_levels=getattr(config, "lambda_emit_levels", None),
+            emission_ceiling=getattr(config, "emission_ceiling", None),
             emit_penalty_power=getattr(config, "emit_penalty_power", 1),
             lambda_gate_confidence=getattr(config, "lambda_gate_confidence", 0.),
             gate_confidence_bound=getattr(config, "gate_confidence_bound", 4.),
@@ -272,7 +312,7 @@ def models(config, device):
         elif getattr(config,'coarse_mixer','swa')=='global-rope':
             from model.global_attention import use_coarse_rope
             use_coarse_rope(model)
-        if getattr(config, "scale_integration", None) == "film" and getattr(model, "merge", None) is not None:
+        if getattr(config, "scale_integration", None) in ("film", "co-modulation", "slot-flex") and getattr(model, "merge", None) is not None:
             model.merge.use_compile = bool(getattr(config, "compile", False))
             if hasattr(model,'middle_merge'):model.middle_merge.use_compile=bool(getattr(config,'compile',False))
         if getattr(config,"group_size",2) == 1 and config.lambda_route == 0:
@@ -353,6 +393,8 @@ class Metrics:
         self.details = details
         self.bytes = self.windows = 0
         self.has_ntp = False
+        self.prediction_bytes = 0
+        self.ceiling_rejected = 0
         self._values = None
         self._histograms = []
         self._gate_count = None
@@ -362,6 +404,11 @@ class Metrics:
         self.bytes += tokens.numel()
         self.windows += tokens.size(0)
         self.has_ntp |= "ntp_loss" in result
+        active = result.get('prediction_active')
+        accepted = result.get('prediction_windows', tokens.size(0) if active is None else None)
+        if accepted is None: raise ValueError('ceiling result lacks host prediction-window count')
+        self.prediction_bytes += accepted * tokens.size(1)
+        self.ceiling_rejected += tokens.size(0) - accepted
         device = result["byte_loss"].device
         def scalar(value):
             return (value.detach().double() if isinstance(value, torch.Tensor) else
@@ -398,8 +445,8 @@ class Metrics:
         # Histograms join the same transfer; only small count arrays reach Python.
         packed = torch.cat([self._values, *(h.double() for h in self._histograms)])
         values = packed.cpu().tolist()
-        byte_nll = values[0] / self.bytes
-        metrics = dict(byte_nll=byte_nll, byte_perplexity=math.exp(byte_nll), gates=[])
+        byte_nll = values[0] / self.prediction_bytes if self.prediction_bytes else None
+        metrics = dict(byte_nll=byte_nll, byte_perplexity=math.exp(byte_nll) if byte_nll is not None else None, gates=[], ceiling_rejected_windows=self.ceiling_rejected, prediction_bytes=self.prediction_bytes)
         cursor = self._values.numel()
         for i in range(self._gate_count):
             eligible, emitted, probability = values[5+3*i:8+3*i]
@@ -415,7 +462,7 @@ class Metrics:
         if values[4]:
             metrics["executed_routes_per_window"] = values[4] / self.windows
         if self.has_ntp:
-            metrics["ntp_nll"] = values[3] / self.bytes
+            metrics["ntp_nll"] = values[3] / self.prediction_bytes if self.prediction_bytes else None
         if self._gate_count:
             if self.coarse_key:
                 metrics[self.coarse_key] = values[1] / self.windows
@@ -605,6 +652,9 @@ def train(config, out, device):
             raise ValueError("--within-book requires full validation")
         train_lengths = book_windows(config.data, "train", len(train_bytes), config.length,
                                      drop_tails=drop_book_tails)
+    excluded_nul = []
+    if train_lengths is not None and getattr(config, 'filter_all_nul_windows', True):
+        train_lengths, excluded_nul = filter_all_nul_windows(train_bytes, train_lengths)
     if config.epochs is not None:
         if config.epochs < 1:
             raise ValueError("epochs must be positive")
@@ -626,15 +676,17 @@ def train(config, out, device):
         if cpu_threads < 1:
             raise ValueError("CPU thread count must be positive")
         torch.set_num_threads(cpu_threads)
-    if microbatch_size and getattr(config, "lambda_emit", 0.) and getattr(config, "emit_penalty_power", 1) != 1:
-        raise ValueError("squared mean-probability penalty requires an unsplit batch")
-    if microbatch_size and getattr(config, "lambda_emit", 0.) and any(
-            len(getattr(model, "gates", ())) > 1 for model in instances.values()):
-        raise ValueError("microbatching the mean-probability penalty currently requires a single gate")
+    if microbatch_size and any(getattr(model, "lambda_emit", 0.) and len(getattr(model, "gates", ())) > 1
+                               and getattr(model, "emit_penalty_power", 1) == 1
+                               for model in instances.values()):
+        raise ValueError("microbatching the linear mean-probability penalty currently requires a single gate")
     out.mkdir(parents=True, exist_ok=True)
     filenames = ("config.json", "initial_routes.pt", "heldout.pt", "weights.pt", "training.jsonl", "evaluation.json")
     if any((out / name).exists() for name in filenames):
         raise FileExistsError(f"run artifacts already exist in {out}")
+    (out / 'training_filter.json').write_text(json.dumps(dict(
+        rule='exclude all-NUL tiled training windows only', excluded_starts=excluded_nul,
+        excluded_windows=len(excluded_nul)))+'\n')
     with (out / "config.json").open("x") as file:
         json.dump(vars(config), file, indent=2)
         file.write("\n")
@@ -689,8 +741,14 @@ def train(config, out, device):
     if tail_steps < 0:raise ValueError("loss-tail-steps must be nonnegative")
     tail_sums = {n: torch.zeros((), device=device, dtype=torch.float64) for n in instances} if tail_steps else {}
     tail_counts = {n: 0 for n in instances}
+    from experiments.training_telemetry import TrainingTelemetry, compact_replay_stats, buffered_telemetry
+    book_boundaries=(np.load(Path(config.data)/'train_offsets.npy').tolist() if getattr(config,'within_book',False) else [])
+    telemetry={n:TrainingTelemetry(out/'ceiling_events.jsonl',model_name=n,book_offsets=book_boundaries,levels=len(m.gates))
+               for n,m in instances.items() if getattr(m,'gates',())}
+    for n,tracker in telemetry.items():instances[n].training_observer=tracker
+    previous_log_step=0;previous_log_elapsed=0.
     training_started = time.perf_counter()
-    with (out / "training.jsonl").open("w") as log:
+    with (out / "training.jsonl").open("w") as log, buffered_telemetry(telemetry):
         for step, batch in enumerate(training_batches(config, train_bytes, rng, train_starts), 1):
             lr = cosine_lr(step, schedule_steps, config.lr, minimum_lr) if config.cosine else config.lr
             for name, opt in opts.items():
@@ -712,6 +770,11 @@ def train(config, out, device):
                 for name, model in instances.items():
                     for offset in range(0, len(tokens), execution_batch):
                         part = tokens[offset:offset + execution_batch]
+                        if name in telemetry:
+                            source_starts=starts[offset:offset+len(part)]
+                            # Batch identity survives length grouping and microbatching.
+                            locations=[i for i,start in enumerate(batch) if (train_lengths[start] if train_lengths is not None else min(config.length,len(train_bytes)-start)) == length]
+                            telemetry[name].begin(step,[dict(batch_row=locations[offset+j],source_byte_offset=int(start)) for j,start in enumerate(source_starts)])
                         with autocast(device):
                             if full_step_replay:
                                 if part.shape != batch_shape:
@@ -723,7 +786,7 @@ def train(config, out, device):
                             elif part.shape == batch_shape:
                                 result = score(execution_models[name], part, config, **execution_kwargs[name])
                             else:
-                                result = score(model, part, config)
+                                result = score(model, part, config, **execution_kwargs[name])
                         processed[name] += len(part)
                         if not full_step_replay:
                             backward_microbatch(result["loss"], model, weight=len(part) / len(batch),
@@ -754,6 +817,13 @@ def train(config, out, device):
                               models={n: m.summary() for n, m in metrics.items()},
                               replay={n: runtime["stage_backbone"].stats()
                                       for n, runtime in graphs.items() if runtime})
+                if not getattr(config,'detailed_replay_logging',False):
+                    report['replay']={n:compact_replay_stats(v) for n,v in report['replay'].items()}
+                elapsed=report['elapsed_seconds']
+                report['mean_step_wall_ms']=1000*(elapsed-previous_log_elapsed)/(step-previous_log_step)
+                report['ceiling']={n:t.summary() for n,t in telemetry.items()}
+                previous_log_step,previous_log_elapsed=step,elapsed
+                for tracker in telemetry.values():tracker.flush()
                 row = json.dumps(report, allow_nan=False)
                 print(row, flush=True)
                 log.write(row + "\n")
@@ -764,6 +834,12 @@ def train(config, out, device):
                 save_json(out / f"evaluation-epoch-{step // per_epoch}.json", report)
                 for model in instances.values():
                     model.train()
+    for tracker in telemetry.values():tracker.flush()
+    save_json(out/'training-summary.json',dict(steps=config.steps,elapsed_seconds=time.perf_counter()-training_started,
+              ceiling={n:t.summary() for n,t in telemetry.items()},
+              replay={n:compact_replay_stats(v['stage_backbone'].stats()) for n,v in graphs.items() if v}))
+    for model in instances.values():
+        if hasattr(model,'training_observer'):del model.training_observer
     if loader is not None:
         loader.close()
     for runtime in graphs.values():
@@ -820,7 +896,7 @@ def main():
                           help="retain diagnostic weight snapshots every N steps (default disabled)")
     training.add_argument("--architecture", choices=["attention"], default="attention",
                           help="only the SWA attention hierarchy is active; GDN, conv and hybrid models are archived")
-    training.add_argument("--scale-integration", choices=["concat", "film", "slot-flex", "slot-direct"], default=None,
+    training.add_argument("--scale-integration", choices=["concat", "film", "co-modulation", "slot-flex", "slot-direct"], default=None,
                           help="coarse-to-fine integration (default film)")
     training.add_argument("--init-tokenizer-from", help="initialize embedding, first fine stage, gate and pooling from checkpoint; downstream stays random")
     training.add_argument('--scale-widths',type=int,nargs='+',help='channel widths from fine to coarsest')
@@ -829,6 +905,7 @@ def main():
     training.add_argument("--coarse-mixer", choices=["swa", "global-rope"], default="swa",
                           help="coarse-stage mixer: existing SWA or global Flash SDPA with coarse-index RoPE")
     training.add_argument("--coarse-width", type=int, help="coarse channel width for a two-scale hierarchy; fine/post width follows --width")
+    training.add_argument("--layer-mixers", nargs="+", choices=["swa","global-rope"], help="per-block mixers for a variable-width baseline")
     training.add_argument("--layer-widths", type=int, nargs="+", help="per-block widths for a single-scale baseline; normalized linear projections at width changes")
     training.add_argument("--attention-window", type=int, default=128)
     training.add_argument("--post-fine-layers", type=int, default=0,
@@ -858,6 +935,13 @@ def main():
     training.add_argument("--gate-confidence-bound", type=float, default=4., help="absolute policy-logit bound for confidence penalty")
     training.add_argument("--emit-penalty-power", type=int, choices=[1, 2], default=1, help="power of the eligible-position mean emission probability")
     training.add_argument("--lambda-emit", type=float, default=0., help="direct loss weight on mean emission probability")
+    training.add_argument("--detailed-replay-logging", action="store_true", help="opt-in full residency/scheduling diagnostics in training logs")
+    training.add_argument("--emission-ceiling", type=lambda x: None if x.lower() == 'none' else float(x), default=.5,
+                          help="training per-window sampled emission ceiling; 'none' disables")
+    training.add_argument("--filter-all-nul-windows", action=argparse.BooleanOptionalAction, default=True,
+                          help="exclude all-NUL tiled within-book training windows")
+    training.add_argument("--lambda-emit-levels", type=float, nargs="+", default=None,
+                          help="per-emission-scale weights, fine to coarse; overrides --lambda-emit")
     training.add_argument("--token-count-penalty", action="store_true", help="add each route's normalized emitted count to every byte routing cost")
     training.add_argument("--init-emit-prob", type=float)
     training.add_argument("--emission-gate", choices=["linear", "mlp", "mlp-softnorm", "mlp-centered-softnorm", "mlp-centered"])
@@ -923,7 +1007,7 @@ def main():
         if (args.rl_objective == "action-value" or args.count_modulated_advantage or args.count_standardized_advantage) and args.lambda_count_advantage is None:
             args.lambda_count_advantage = 0.
         args.lambda_count_advantage = count_advantage_weight(
-            args.lambda_count_advantage, args.lambda_emit, args.token_count_penalty)
+            args.lambda_count_advantage, (max(args.lambda_emit_levels) if args.lambda_emit_levels else args.lambda_emit), args.token_count_penalty)
         args.scale_integration = args.scale_integration or ("concat" if args.coarse_width is not None else "film")
         args.pooling = args.pooling or "projected-residual-attention"
         args.emission_gate = args.emission_gate or "mlp"

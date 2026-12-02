@@ -1,3 +1,5 @@
+> Historical snapshot, archived 2026-12-02. It may describe retired code or deleted run artifacts. Current execution guidance: [execution/README.md](../../../execution/README.md).
+
 # Width256 hierarchy execution audit
 
 This is the pre-change audit. Whole-preparation/whole-byte-block compilation

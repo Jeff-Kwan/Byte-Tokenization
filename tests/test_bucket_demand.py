@@ -73,7 +73,7 @@ def test_owned_replay_pins_resources_until_autograd_graph_is_released(monkeypatc
     assert owner.in_use
     eviction=BoundaryEviction();d=BucketDemand()
     for _ in range(4):d.observe('new')
-    graphs={'old':(owner,)};eviction.propose('new')
+    graphs={'old':owner};eviction.propose('new')
     monkeypatch.setattr(torch.cuda,'synchronize',lambda:None)
     assert not eviction.finish(graphs,d,1)
     y.sum().backward()

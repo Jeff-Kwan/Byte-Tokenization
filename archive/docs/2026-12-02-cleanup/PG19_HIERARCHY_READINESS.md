@@ -1,10 +1,12 @@
+> Historical snapshot, archived 2026-12-02. It may describe retired code or deleted run artifacts. Current execution guidance: [execution/README.md](../../../execution/README.md).
+
 # PG19 hierarchy readiness checks
 
 The initial confidence-penalized configuration below is a historical readiness
 record. Its compiler-context issue was fixed and dense-emission/shape checks
 passed, as recorded at the end. Full hierarchy training subsequently completed.
 The current canonical configuration (`configs/pg19-hierarchy-attnonly.json`)
-disables the confidence penalty; see [PG19_PROTOCOL.md](PG19_PROTOCOL.md).
+disables the confidence penalty; see [PG19_PROTOCOL.md](../../../docs/PG19_PROTOCOL.md).
 The reusable check commands remain applicable to new configurations. They do
 not automatically authorize training or prove an untested variant ready.
 

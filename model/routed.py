@@ -360,8 +360,66 @@ class RoutedByteModel(nn.Module):
                                  optimize_shared_variance=getattr(self, "optimize_routes", False))
                     for policy in policies)
 
+    def _route_observation_payload(self, policy, first):
+        if getattr(self, 'training_observer', None) is None:
+            return policy[1].new_empty(0, dtype=torch.int64)
+        return torch.cat((policy[1].sum(-1).flatten(),policy[2].sum(-1).flatten(),first.flatten()))
+
+    def _observe_route_metadata(self, policy, info, offset, level, rejected_flags, *, volume_only=False):
+        observer=getattr(self,'training_observer',None)
+        if observer is None:return
+        b,g=policy[1].shape[:2];width=b*g
+        values=info[offset:offset+3*width]
+        if len(values)!=3*width:raise ValueError('missing routing telemetry metadata')
+        arrays=[[[int(v) for v in values[k*width+i*g:k*width+(i+1)*g]] for i in range(b)] for k in range(3)]
+        if volume_only:observer.volumes(level,*arrays,rejected_flags)
+        else:observer.observe(level,*arrays,rejected_flags,getattr(self,'emission_ceiling',None) or 1.)
+
+    def _ceiling_policy(self, policy, rejected=None):
+        """Keep sampled policy for reporting/penalties; mask execution separately."""
+        z, actions, eligible = policy
+        ceiling = getattr(self, 'emission_ceiling', None)
+        if ceiling is None or not self.training or not torch.is_grad_enabled():
+            return policy, rejected
+        over = (actions.sum(-1) > (eligible.sum(-1) * ceiling).floor()).any(1)
+        rejected = over if rejected is None else rejected | over
+        return (z, actions & ~rejected[:, None, None], eligible), rejected
+
+    def _ceiling_decode(self, function, rows, rejected, length, *, scores=True):
+        """Filter before adapter/capture; restore zeros for original loss denominator."""
+        if rejected is None:
+            return function(None)
+        keep = (~rejected.index_select(0, rows)).nonzero().flatten()
+        if keep.numel() == rows.numel():
+            return function(None)
+        cost = torch.zeros(rows.numel(), 1, length, device=rows.device)
+        output = torch.zeros(rows.numel(), 1, length, 256, device=rows.device) if scores else None
+        if keep.numel():
+            value, losses = function(keep)
+            cost = cost.index_copy(0, keep, losses.to(cost.dtype))
+            if scores: output = output.index_copy(0, keep, value.to(output.dtype))
+        return output, cost
+
+    def _emission_penalty(self, policies):
+        """Independent per-level rates; empty eligible windows contribute zero."""
+        weights = getattr(self, 'lambda_emit_levels', None)
+        if weights is None:
+            weights = (self.lambda_emit,) * len(policies)
+        if len(weights) != len(policies):
+            raise ValueError("one emission penalty weight per policy required")
+        terms = []
+        for weight, (logits, _, eligible) in zip(weights, policies):
+            probability = self.policy_probability(logits)
+            if getattr(self, 'emit_penalty_power', 1) == 2:
+                rate = (probability * eligible).sum((-2, -1)) / eligible.sum((-2, -1)).clamp_min(1)
+                penalty = rate.square().mean()
+            else:
+                penalty = (probability * eligible).sum() / eligible.sum().clamp_min(1)
+            terms.append(weight * penalty)
+        return sum(terms)
+
     def _result(self, features, tokens, policies, coarse_loss=None, byte_objective=None, byte_loss=None, routing_objective=None,
-                skip_routing=False):
+                skip_routing=False, prediction_active=None):
         scores, costs = self._byte_objective(features, tokens) if byte_objective is None else byte_objective
         reported_byte = costs.mean()
         byte = reported_byte if byte_loss is None else byte_loss
@@ -377,20 +435,22 @@ class RoutedByteModel(nn.Module):
                 # AdamW still needs to decay/update existing gate moments.
                 route = sum(logits.sum() * 0 for logits, _, _ in policies)
             else:
-                route = objective(costs, policies)
+                route = objective(costs, policies if prediction_active is None else
+                                  [(z, a, e & prediction_active[:, None, None]) for z, a, e in policies])
             if coarse_loss is not None:
                 total = total + self.lambda_coarse * coarse_loss
             total = total + self.lambda_route * route
             if self.lambda_emit:
-                expected_count = sum((self.policy_probability(logits) * eligible).sum() for logits, _, eligible in policies)
-                opportunities = sum(eligible.sum() for _, _, eligible in policies)
-                mean_probability = expected_count / opportunities.clamp_min(1)
-                total = total + self.lambda_emit * mean_probability.pow(getattr(self, "emit_penalty_power", 1))
+                total = total + self._emission_penalty(policies)
             if getattr(self, "lambda_gate_confidence", 0.):
                 excess = sum(((self.policy_logits(logits).abs() - self.gate_confidence_bound).relu().square() * eligible).sum()
-                             for logits, _, eligible in policies)
+                             for logits, _, eligible in (policies if prediction_active is None else
+                                 [(z,a,e & prediction_active[:,None,None]) for z,a,e in policies]))
                 opportunities = sum(eligible.sum() for _, _, eligible in policies)
                 total = total + self.lambda_gate_confidence * excess / opportunities.clamp_min(1)
+        if policies and costs.size(1) == 1 and prediction_active is not None:
+            total = total + self._emission_penalty([
+                (z,a,e & ~prediction_active[:,None,None]) for z,a,e in policies])
         return dict(loss=total, byte_loss=reported_byte, coarse_loss=coarse_loss,
                     route_loss=route, byte_costs=costs, logits=scores,
                     actions=tuple(action for _, action, _ in policies),

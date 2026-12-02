@@ -33,7 +33,7 @@ def cpu_attention(model):
 
 
 def configuration(mixers=('swa','swa')):
-    c=config();c.layers_per_scale=[[1,1,2]];c.width=32;c.head_dim=16
+    c=config();c.emission_ceiling=None;c.layers_per_scale=[[1,1,2]];c.width=32;c.head_dim=16
     c.coarse_width=None;c.scale_widths=[32,64,128];c.post_scale_layers=[1,1]
     c.stage_mixers=list(mixers);c.coarse_mixer='swa';c.scale_integration='film'
     c.compile=False;c.fused_regions=False;c.group_size=3;c.coarse_bucket_size=128
@@ -99,7 +99,7 @@ def test_joint_two_gate_reinforce_matches_exact_expected_cost_gradient():
 
 @pytest.mark.parametrize('pooling',['projected-attention-only','mean','mean-query-attention'])
 def test_fast_multiscale_matches_explicit_selected_ntp_and_both_policies(pooling):
-    c=configuration();c.lambda_emit=.5;c.emit_penalty_power=2;c.pooling=pooling
+    c=configuration();c.lambda_emit=.5;c.lambda_emit_levels=[.2,.7];c.emit_penalty_power=2;c.pooling=pooling
     if pooling=='mean':c.scale_widths=[32,32,32]
     torch.manual_seed(92);_,ref=next(iter(models(c,torch.device('cpu')).items()));cpu_attention(ref)
     for gate in ref.gates:torch.nn.init.normal_(gate.weight,std=.05)
@@ -121,8 +121,9 @@ def test_fast_multiscale_matches_explicit_selected_ntp_and_both_policies(pooling
         # materialize zero gradients for modules used only by reward routes.
         selected=ref(x,1,actions=(aa[:,:1],bb[:,:1]),threshold=.5)
         terms=policies['p']
-        probability=sum((z.sigmoid()*e).sum() for z,_,e in terms)/sum(e.sum() for _,_,e in terms)
-        loss=selected['byte_costs'].mean()+original['route_loss']+.5*probability.square()
+        penalty=sum(weight*((z.sigmoid()*e).sum((-2,-1))/e.sum((-2,-1)).clamp_min(1)).square().mean()
+                    for weight,(z,_,e) in zip((.2,.7),terms))
+        loss=selected['byte_costs'].mean()+original['route_loss']+penalty
         loss.backward();candidate['loss'].backward()
         for (name,p),q in zip(ref.named_parameters(),fast.parameters()):
             assert (p.grad is None)==(q.grad is None),name
@@ -174,3 +175,16 @@ def test_decoder_depth_order_is_middle_then_byte():
     c=configuration();c.post_scale_layers=[2,1]
     m=next(iter(models(c,torch.device('cpu')).values()))
     assert len(m.middle_post)==3 and len(m.post)==1
+
+
+def test_per_scale_penalty_factory_validation_and_reload():
+    c=configuration();c.lambda_emit_levels=[.1,.3];c.emit_penalty_power=2
+    model=next(iter(models(c,'cpu').values()))
+    assert model.lambda_emit_levels==(.1,.3)
+    restored=next(iter(models(c,'cpu').values()));restored.load_state_dict(model.state_dict())
+    assert restored.lambda_emit_levels==model.lambda_emit_levels
+    for weights in ([.1], [.1,.2,.3],[-.1,.2],[float('nan'),.2],[.1,float('inf')]):
+        c.lambda_emit_levels=weights
+        with pytest.raises(ValueError):models(c,'cpu')
+    c.lambda_emit_levels=[.1,.2];c.count_standardized_advantage=True
+    with pytest.raises(ValueError,match='efficiency modulation'):models(c,'cpu')

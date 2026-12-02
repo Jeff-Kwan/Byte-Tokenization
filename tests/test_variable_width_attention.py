@@ -19,3 +19,8 @@ def test_layout_and_factory():
     assert m.embedding.embedding_dim==32 and m.readout.in_features==32
     assert not m.gates and all(b.bias is None for b in m.stages[0] if isinstance(b,nn.Linear))
     with pytest.raises(ValueError):VariableWidthAttentionBaseline((3,))
+
+
+def test_invalid_layer_mixers():
+    with pytest.raises(ValueError,match='one swa/global-rope'):
+        VariableWidthAttentionBaseline((4,),layer_mixers=['swa'])

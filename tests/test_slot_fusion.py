@@ -69,3 +69,54 @@ def test_replay_handles_changing_boundaries_at_fixed_capacity(backend):
         torch.testing.assert_close(actual,expected,atol=.02,rtol=.02)
         torch.testing.assert_close(gx,a.grad,atol=.0003,rtol=.03)
         torch.testing.assert_close(gc,b.grad,atol=.0003,rtol=.03)
+
+
+def test_flex_preparation_matches_native_projections_and_sparse_ranges():
+    from model.slot_fusion import _slot_prepare
+    torch.manual_seed(29)
+    m=SlotCrossAttentionFusion(16,24,heads=2,backend='native')
+    for t,n in ((129,32),(257,64),(129,0)):
+        x=torch.randn(2,1,t,16);c=torch.randn(2,3,n,24)
+        mask=torch.zeros(2,3,t,dtype=torch.bool)
+        if n:mask[:,:,-n:]=True
+        fine,q,k,v,patch,count,index=_slot_prepare(x,c,mask.unsqueeze(-1),m.skip_norm.weight,
+            m.coarse_norm.weight,m.slot_norm.weight,m.memory.weight,m.query.weight,
+            m.key_value.weight,m.heads,m.skip_norm.eps)
+        torch.testing.assert_close(fine,m.skip_norm(x).expand_as(fine))
+        expected=m.query(fine).reshape(6,t,2,8).transpose(1,2)
+        torch.testing.assert_close(q,expected)
+        slots=m.slot_norm(m.memory(m.coarse_norm(c)).unflatten(-1,(4,16)))
+        kv=m.key_value(slots).unflatten(-1,(2,2,8))
+        for actual,ref in zip((k,v),kv.unbind(-3)):
+            ref=torch.nn.functional.pad(ref.reshape(6,-1,2,8).transpose(1,2),(0,0,4,0))
+            torch.testing.assert_close(actual,ref)
+        torch.testing.assert_close(patch[:,:,0],mask.reshape(6,t).long().cumsum(-1))
+        for batch in range(6):
+            for tile in range((t+127)//128):
+                needed=set((patch[batch,tile*128:min(t,(tile+1)*128),0]*4//128).tolist())
+                needed.update(((patch[batch,tile*128:min(t,(tile+1)*128),0]*4+3)//128).tolist())
+                served=set(index[batch,0,tile,:count[batch,0,tile]].tolist())
+                assert needed <= served
+
+
+@pytest.mark.parametrize('scales',[2,3])
+@pytest.mark.parametrize('heads',[2,4])
+def test_fusion_factory_inherits_each_fine_decoder_heads(scales,heads):
+    import argparse
+    from experiments.experiment import models
+    c=argparse.Namespace(layers_per_scale=[[1]*scales],width=16,head_dim=16//heads,
+        scale_widths=[16,32,64][:scales],scale_integration='slot-flex',
+        lambda_byte=1.,lambda_route=1.,compile=False,fused_regions=False,
+        pooling='projected-residual-attention',post_fine_layers=1)
+    m=next(iter(models(c,'cpu').values()))
+    assert m.merge.heads==m.post[0].attention.heads==heads
+    if scales==3:assert m.middle_merge.heads==m.middle_post[0].attention.heads==heads
+
+
+def test_standalone_direct_flex_keeps_its_native_projection_path():
+    m=SlotCrossAttentionFusion(16,24,heads=1,backend='flex',direct=True)
+    ref=copy.deepcopy(m);ref.backend='native'
+    x=torch.randn(1,1,16,16);c=torch.randn(1,1,2,24)
+    closed=torch.zeros(1,1,16,dtype=torch.bool);closed[...,3]=True;closed[...,9]=True
+    m.attention=lambda q,k,v,**kwargs:_fourway(q,k,v,closed.reshape(1,16).long().cumsum(-1))
+    torch.testing.assert_close(m(x,c,closed),ref(x,c,closed))

@@ -29,10 +29,11 @@ class _KeepReplayAlive(torch.autograd.Function):
 
 class OwnedReplay:
     """An autograd edge pins graphs AND attention buffers until its graph dies."""
-    def __init__(self, replay, parameters=(), resources=()):
+    def __init__(self, replay, parameters=(), resources=(), *, input_contract=None):
         self.replay=replay;self.parameters=tuple(parameters)
         self.resources=tuple(resources);self.contexts=weakref.WeakSet();self.borrowers=weakref.WeakSet()
         self.identity=next(_IDENTITIES);self._sentinel=torch.empty(0);self.producers=()
+        self.input_contract=input_contract
 
     @property
     def in_use(self):return bool(self.contexts or self.borrowers)
@@ -56,6 +57,7 @@ class OwnedReplay:
             raise RuntimeError('replay buffer is still needed by unfinished or retained backward')
 
     def __call__(self,*inputs):
+        if self.input_contract is not None:self.input_contract.check(inputs)
         self.assert_reusable()
         outputs=self.replay(*inputs,*self.parameters)
         single=isinstance(outputs,torch.Tensor)
@@ -77,7 +79,7 @@ class BoundaryEviction:
     """
     def __init__(self):self.pending=None;self.evictions=0;self.blocked=0
     def propose(self,request):self.pending=request
-    def finish(self,graphs,demand,limit,owner=lambda entry:entry[0]):
+    def finish(self,graphs,demand,limit,owner=lambda entry:entry):
         request=self.pending
         if request is None:return False
         if limit<1:

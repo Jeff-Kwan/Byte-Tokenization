@@ -7,6 +7,8 @@ from model.scale_integration import make_scale_integration
 
 
 class MultiscaleAttentionHierarchy(AttentionHierarchy):
+    emission_scale_count = 2
+
     def __init__(self, depths, dim=64, heads=2, window=128, mlp_ratio=4, *,
                  post_depths=(1, 1), scale_widths=None, **kwargs):
         if len(depths) != 3 or len(post_depths) != 2 or any(type(n) is not int or n < 1 for n in (*depths, *post_depths)):
@@ -43,7 +45,7 @@ class MultiscaleAttentionHierarchy(AttentionHierarchy):
         else:self.pooling.append(factory(widths[1],**pool_heads))
         self.pool_norms.append(nn.RMSNorm(widths[2],eps=1e-5))
         kind=kwargs.get('scale_integration') or 'film'
-        self.middle_merge=make_scale_integration(widths[1],kind,widths[2])
+        self.middle_merge=make_scale_integration(widths[1],kind,widths[2],heads=heads)
         self.middle_post=nn.Sequential(*(LocalAttentionBlock(widths[1],heads,window,mlp_ratio) for _ in range(post_depths[0])),nn.RMSNorm(widths[1],eps=1e-5))
         self.coarse_bucket_size=1024
         self.prefix_work=dict(logical_rows=0,unique_rows=0,physical_rows=0,physical_slots=0)
@@ -62,8 +64,8 @@ class MultiscaleAttentionHierarchy(AttentionHierarchy):
         if not metadata.is_cuda:return metadata.tolist
         from model.attention_hierarchy import _RouteMetadataTransfer
         cache=getattr(self,'_route_metadata_transfer',None)
-        if cache is None or cache.device!=metadata.device:
-            cache=_RouteMetadataTransfer(metadata.device,torch.empty(3,dtype=metadata.dtype,pin_memory=True),torch.cuda.Event())
+        if cache is None or cache.device!=metadata.device or cache.host.numel()!=metadata.numel():
+            cache=_RouteMetadataTransfer(metadata.device,torch.empty(metadata.numel(),dtype=metadata.dtype,pin_memory=True),torch.cuda.Event())
             self._route_metadata_transfer=cache
         cache.host.copy_(metadata,non_blocking=True);cache.event.record(torch.cuda.current_stream(metadata.device))
         def finish():
@@ -109,24 +111,34 @@ class MultiscaleAttentionHierarchy(AttentionHierarchy):
             p0,prefix_first,prefix_compact,prefix_metadata=layout(logits,available,actions[0],threshold,dedup)
         else:
             p0,_,_,_=self._emit_intervals(0,fine,actions[0],available,endpoints,available,threshold=threshold,pool=False,precomputed_logits=logits)
+        original_p0 = p0
+        p0, rejected = self._ceiling_policy(p0)
+        if rejected is not None: prefix_metadata = None
         prefix_indices=prefix_inverse=None;known_n=None
-        if dedup:
+        observe_prefix=dedup or getattr(self,'training_observer',None) is not None
+        if observe_prefix:
             with torch.no_grad():
-                if prefix_metadata is None:prefix_first,prefix_compact,prefix_metadata=route_layout(p0[1],True)
+                if prefix_metadata is None:prefix_first,prefix_compact,prefix_metadata=route_layout(p0[1],dedup)
+                if rejected is not None: prefix_metadata=torch.cat((prefix_metadata,rejected.to(prefix_metadata.dtype)))
+                prefix_metadata=torch.cat((prefix_metadata,self._route_observation_payload(original_p0,prefix_first)))
                 finish_prefix=self._begin_metadata_transfer(prefix_metadata)
         # Shared projections do not need routing capacities. Queue them while
         # the small prefix metadata transfer is in flight, as in two scales.
         prepare=getattr(run,'prepare_pool',None) if encoder is not None else None
         prepared=prepare(fine) if prepare is not None else None
-        if dedup:
+        if observe_prefix:
             with torch.no_grad():
-                extra,left,right=finish_prefix()
+                info=finish_prefix();extra,left,right=info[:3]
+                flags=info[3:3+b] if rejected is not None else [False]*b
+                self._observe_route_metadata(original_p0,info,3+(b if rejected is not None else 0),0,flags)
+                if rejected is not None and not any(flags): rejected=None
                 known_n=max(left,right)
-                selected=torch.arange(b,device=tokens.device)*g
-                prefix_indices=torch.cat((selected,prefix_compact[:extra]))
-                positions=torch.empty(b*g,dtype=torch.long,device=tokens.device)
-                positions.scatter_(0,prefix_indices,torch.arange(prefix_indices.numel(),device=tokens.device))
-                prefix_inverse=positions[(prefix_first+selected[:,None]).flatten()]
+                if dedup:
+                    selected=torch.arange(b,device=tokens.device)*g
+                    prefix_indices=torch.cat((selected,prefix_compact[:extra]))
+                    positions=torch.empty(b*g,dtype=torch.long,device=tokens.device)
+                    positions.scatter_(0,prefix_indices,torch.arange(prefix_indices.numel(),device=tokens.device))
+                    prefix_inverse=positions[(prefix_first+selected[:,None]).flatten()]
         middle_logits=None
         if split:
             from model.routed import interval_offsets
@@ -139,21 +151,27 @@ class MultiscaleAttentionHierarchy(AttentionHierarchy):
                 physical=0
             else:
                 representatives=(torch.arange(b*g,device=tokens.device) if prefix_indices is None else prefix_indices)
-                rows=representatives//g
-                masks=p0[1].flatten(0,1).index_select(0,representatives)
-                unique=rows.numel();physical=unique
+                unique=representatives.numel();physical=unique
                 if tokens.is_cuda:
                     physical=min(b*g,1 << (unique-1).bit_length())
+                slots=self.coarse_slots(n,l,self.coarse_bucket_size) if tokens.is_cuda else n
+                reserve_input=getattr(run,'reserve_level_input',None)
+                if reserve_input is not None:reserve_input(1,fine,unique,physical,slots,prepared)
+                rows=representatives//g
+                masks=p0[1].flatten(0,1).index_select(0,representatives)
+                if tokens.is_cuda:
                     if physical!=unique:
                         rows=torch.nn.functional.pad(rows,(0,physical-unique))
                         masks=torch.nn.functional.pad(masks,(0,0,0,physical-unique))
-                slots=self.coarse_slots(n,l,self.coarse_bucket_size) if tokens.is_cuda else n
                 encode_level=getattr(run,'encode_level',None)
                 if encode_level is not None:
                     encoded,middle_logits,_=encode_level(1,fine,rows,masks,slots,prepared)
                 else:
                     encoded,middle_logits=self.encode_policy_level(1,fine,rows,masks,slots,prepared)
                 executed_slots=encoded.size(2)
+                reserve_restore=getattr(run,'reserve_level_restore',None)
+                if prefix_inverse is not None and reserve_restore is not None:
+                    reserve_restore(1,encoded,middle_logits,b*g,n,l)
                 encoded=encoded[:unique,0,:n];middle_logits=middle_logits[:unique,:,:n]
                 if prefix_inverse is not None:
                     encoded=encoded.index_select(0,prefix_inverse)
@@ -181,9 +199,12 @@ class MultiscaleAttentionHierarchy(AttentionHierarchy):
         # All routes remain differentiable through the second policy's states.
         p1,_,_,_=self._emit_intervals(1,middle,actions[1],p0[1],ends,valid,threshold=threshold,pool=False,
                                     precomputed_logits=middle_logits)
+        original_p1 = p1
+        p1, rejected = self._ceiling_policy(p1, rejected)
         native_second=p1[1].gather(2,ends)&valid
         flat_middle=middle.flatten(0,1)
-        def decode(indices,top_count):
+        def decode_active(indices,top_count):
+            if nested is not None:nested.reserve_sources(tokens,fine,middle,indices.numel(),top_count,ablate_coarse)
             rows=indices//g
             values=(tokens.index_select(0,rows),fine.index_select(0,rows),
                     flat_middle.index_select(0,indices)[:,None],
@@ -195,8 +216,20 @@ class MultiscaleAttentionHierarchy(AttentionHierarchy):
             from torch.nn import functional as F
             t,f,h,a,c=values
             return self.decode_nested(t,f,F.pad(h,(0,0,0,n1-n)),a,F.pad(c,(0,n1-n)),n2,ablate_coarse)
+        def decode(indices,top_count):
+            return self._ceiling_decode(lambda keep: decode_active(indices if keep is None else indices.index_select(0,keep),top_count),
+                                        indices//g,rejected,l)
         if not split:
-            count=int(native_second.sum(-1).max())
+            first,_,_=route_layout(torch.cat((p0[1],p1[1]),-1),dedup)
+            metadata=native_second.sum(-1).max().reshape(1)
+            if rejected is not None:metadata=torch.cat((metadata,rejected.to(metadata.dtype)))
+            metadata=torch.cat((metadata,self._route_observation_payload(original_p1,first),self._route_observation_payload(original_p0,first)))
+            info=self._metadata_to_host(metadata);count=info[0]
+            flags=info[1:1+b] if rejected is not None else [False]*b
+            offset=1+(b if rejected is not None else 0)
+            self._observe_route_metadata(original_p1,info,offset,1,flags)
+            self._observe_route_metadata(original_p0,info,offset+3*b*g,0,flags,volume_only=True)
+            if rejected is not None and not any(flags):rejected=None
             indices=torch.arange(b*g,device=tokens.device)
             inverse=None
             if dedup:
@@ -209,22 +242,34 @@ class MultiscaleAttentionHierarchy(AttentionHierarchy):
                 indices=reps
             scores,costs=decode(indices,count)
             if inverse is not None:scores=scores.index_select(0,inverse);costs=costs.index_select(0,inverse)
-            return self._result([],tokens,[p0,p1],byte_objective=(scores.unflatten(0,(b,g)).squeeze(2),costs[:,0].unflatten(0,(b,g))))
+            result = self._result([],tokens,[original_p0,original_p1],byte_objective=(scores.unflatten(0,(b,g)).squeeze(2),costs[:,0].unflatten(0,(b,g))), prediction_active=None if rejected is None else ~rejected)
+            result["prediction_active"] = None if rejected is None else ~rejected
+            result["prediction_windows"]=b-sum(flags)
+            return result
         with torch.no_grad():
             first,compact,layout_meta=route_layout(torch.cat((p0[1],p1[1]),-1),dedup)
             keep=(first==torch.arange(g,device=tokens.device))&(torch.arange(g,device=tokens.device)>0)
             counts=native_second.sum(-1)
             metadata=torch.stack((layout_meta[0],counts[:,0].max(),torch.where(keep,counts,0).max()))
-            reward_count,selected_n,reward_n=self._metadata_to_host(metadata)
+            if rejected is not None: metadata=torch.cat((metadata,rejected.to(metadata.dtype)))
+            metadata=torch.cat((metadata,self._route_observation_payload(original_p1,first),self._route_observation_payload(original_p0,first)))
+            info=self._metadata_to_host(metadata);reward_count,selected_n,reward_n=info[:3]
+            flags=info[3:3+b] if rejected is not None else [False]*b
+            offset=3+(b if rejected is not None else 0)
+            self._observe_route_metadata(original_p1,info,offset,1,flags)
+            self._observe_route_metadata(original_p0,info,offset+3*b*g,0,flags,volume_only=True)
+            if rejected is not None and not any(flags): rejected=None
         chosen=torch.arange(b,device=tokens.device)*g
         scores,selected=decode(chosen,selected_n)
         with torch.no_grad():
             reward=None if not reward_count else decode(compact[:reward_count],reward_n)[1]
             costs=restore_route_costs(selected,reward,first,compact)
-        builder=getattr(run,'result',None) if nested is not None else None
-        if builder is not None:result=builder(scores,selected,costs,[p0,p1],reward_count==0)
+        builder=getattr(run,'result',None) if nested is not None and rejected is None else None
+        if builder is not None:result=builder(scores,selected,costs,[original_p0,original_p1],reward_count==0)
         else:
-            result=self._result([],tokens,[p0,p1],byte_objective=(scores,costs),byte_loss=selected.mean(),skip_routing=reward_count==0)
+            result=self._result([],tokens,[original_p0,original_p1],byte_objective=(scores,costs),byte_loss=selected.mean(),skip_routing=reward_count==0, prediction_active=None if rejected is None else ~rejected)
             result['ntp_loss']=selected.mean()
-        result['unique_routes']=b+reward_count
+        result['prediction_active']=None if rejected is None else ~rejected
+        result['prediction_windows']=b-sum(flags)
+        result['unique_routes']=b+reward_count-(0 if rejected is None else rejected.sum()+rejected.index_select(0,compact[:reward_count]//g).sum())
         return result

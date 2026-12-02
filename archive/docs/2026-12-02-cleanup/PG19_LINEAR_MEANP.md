@@ -1,3 +1,5 @@
+> Historical snapshot, archived 2026-12-02. It may describe retired code or deleted run artifacts. Current execution guidance: [execution/README.md](../../../execution/README.md).
+
 # PG19 linear-gate mean-probability runs
 
 Launched on 2026-11-30 in tmux session `pg19-linear-meanp001`.

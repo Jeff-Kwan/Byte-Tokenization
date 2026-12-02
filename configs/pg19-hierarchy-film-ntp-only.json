@@ -97,5 +97,7 @@
   "lr": 0.001,
   "seed": 5678,
   "coarse_mixer": "swa",
-  "init_tokenizer_from": "runs/pg19-16k/hier-film-g5-p05-conf0-1epoch/weights.pt"
+  "init_tokenizer_from": "runs/pg19-16k/hier-film-g5-p05-conf0-1epoch/weights.pt",
+  "emission_ceiling": 0.5,
+  "filter_all_nul_windows": true
 }

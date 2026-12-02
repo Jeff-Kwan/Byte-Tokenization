@@ -53,7 +53,7 @@ def main():
         '', 'Selected training graphs retain bounded residency. Reward graphs own copied costs and permit safe eviction.',
         'The dense reward fallback preserves the requested batch, group, precision and objective.',
         'Credit tests verify predictive REINFORCE; mean(p)^2 remains a direct conditional regularizer.',
-        'See docs/MULTISCALE.md for controls, assumptions and status definitions.',
+        'See execution/README.md and docs/METHOD.md for current controls and assumptions.',
     ]
     (root / 'SUMMARY.md').write_text('\n'.join(lines) + '\n')
     (root / 'summary.json').write_text(json.dumps(results, indent=2) + '\n')

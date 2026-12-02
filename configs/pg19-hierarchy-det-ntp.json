@@ -95,5 +95,7 @@
   "weight_decay": 0.1,
   "lr": 0.001,
   "seed": 5678,
-  "deterministic_ntp_route": true
+  "deterministic_ntp_route": true,
+  "emission_ceiling": 0.5,
+  "filter_all_nul_windows": true
 }

@@ -35,6 +35,32 @@ class BufferBinding:
         return self.owner.identity,self.slot,self.metadata
 
 
+@dataclass(frozen=True)
+class BorrowedInputs:
+    """Capture-time aliases that a replay must read without staging writes.
+
+    Snapshot actual inputs, not published producer metadata: a valid detached
+    reward input intentionally has a different requires_grad flag. Storage tokens
+    distinguish separate empty allocations whose data pointers are both zero.
+    """
+    count: int
+    borrowed: tuple
+
+    @classmethod
+    def capture(cls, inputs, bindings):
+        return cls(len(inputs), tuple((index, TensorMetadata.of(inputs[index]),
+                    inputs[index].untyped_storage()._cdata) for index in bindings))
+
+    def check(self, inputs):
+        if len(inputs)!=self.count:
+            raise RuntimeError('borrowed replay input count differs from capture')
+        for index,metadata,storage in self.borrowed:
+            value=inputs[index]
+            if (not isinstance(value,torch.Tensor) or TensorMetadata.of(value)!=metadata
+                    or value.untyped_storage()._cdata!=storage):
+                raise RuntimeError(f'borrowed replay input {index} differs from captured storage/layout/dtype/gradient flags')
+
+
 class OutputRegistry:
     def __init__(self):self.outputs={}
     def clear(self):self.outputs.clear()
@@ -50,7 +76,7 @@ class OutputRegistry:
             metadata=None
             if value is not None and value[0]() is tensor and value[1].metadata==TensorMetadata.of(tensor):
                 result[i]=value[1]
-            elif not tensor.requires_grad and tensor._base is None:
+            elif not tensor.requires_grad and tensor._base is None and tensor.numel()>0:
                 # Reward adapters explicitly detach whole persistent outputs.
                 # Support those read-only aliases, not arbitrary views/offsets.
                 metadata=TensorMetadata.of(tensor)
@@ -70,7 +96,7 @@ def binding_key(borrowed):
     return tuple((i,binding.key) for i,binding in borrowed.items())
 
 
-def retire_dependents(entries,resident,demand,owner=lambda entry:entry[0],*,collect=True):
+def retire_dependents(entries,resident,demand,owner=lambda entry:entry,*,collect=True):
     """Retain the existing sync/collection boundary; never retire live consumers."""
     stale=[key for key,entry in entries.items() if not owner(entry).in_use and
            any(p not in resident for p in getattr(owner(entry),'producers',()))]

@@ -5,6 +5,8 @@ hierarchy uses its deterministic 0.5 threshold. Generation recomputes the whole
 prefix for every byte (no KV cache), so its bytes/s is a recompute-decoding
 measurement, not a cached-decoding one.
 """
+from execution import memory_metrics
+
 import argparse
 import json
 import statistics
@@ -61,7 +63,7 @@ def main():
         for _ in range(2):
             forward(tokens)
         torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
+        memory_metrics.reset_peak_memory_stats()
         times = []
         for _ in range(5):
             torch.cuda.synchronize()
@@ -72,7 +74,7 @@ def main():
         median = statistics.median(times)
         prefill = dict(ms=median * 1e3, batch=args.batch, length=args.length,
                        bytes_per_second=args.batch * args.length / median,
-                       peak_reserved_GiB=torch.cuda.max_memory_reserved() / 2**30)
+                       peak_reserved_GiB=memory_metrics.max_memory_reserved() / 2**30)
 
         prompt = windows(data, [prompt_start], args.prefix, device)
         forward(prompt)

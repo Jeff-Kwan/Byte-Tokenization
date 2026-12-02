@@ -1,8 +1,21 @@
+> Historical snapshot, archived 2026-12-02. It may describe retired code or deleted run artifacts. Current execution guidance: [execution/README.md](../../../execution/README.md).
+
 # Execution optimizations
 
 Current reference, updated 2026-12-02. This document describes execution and its
-verification. Model objectives belong in [METHOD.md](METHOD.md); training settings
-are in [PG19_PROTOCOL.md](PG19_PROTOCOL.md).
+verification. Model objectives belong in [METHOD.md](../../../docs/METHOD.md); training settings
+are in [PG19_PROTOCOL.md](../../../docs/PG19_PROTOCOL.md).
+
+Latest CUDA failure investigation: [CUDA_MEMORY_AUDIT.md](CUDA_MEMORY_AUDIT.md)
+records confirmed ownership/admission/measurement fixes, affected results,
+targeted stress controls and the still-unconfirmed original error700 cause.
+
+The current opt-in diagnostic retry uses
+`train_with_diagnostics --synchronize-regions --trace-window-lengths`: fences
+bracket selected/reward forward, backward and optimizer, while a per-batch journal
+records every window/trajectory count and requested/served padding capacities.
+It deliberately changes timing; do not compare this run's step time directly with
+asynchronous benchmarks. Count copies reuse the existing route-metadata event.
 
 ## Start here
 
@@ -22,12 +35,148 @@ Rolling `weights.pt` is overwritten every **1,000 steps**, plus first/final.
 Retained diagnostic snapshots remain opt-in. Keep requested batch and trajectory
 counts; microbatching or a different gradient estimator is not a performance fix.
 
+Optional `co-modulation` fusion uses the existing native/regional-compile
+dispatch and enclosing decoder replay, with no scheduler changes. Coarse
+RMSNorm/projection runs at patch resolution before causal alignment; fine
+RMSNorm/projection preserves shared-route broadcasting. CPU formula, gradient,
+empty-context, factory and CPU full-graph tracing controls are in
+`tests/test_co_modulation.py` (8 focused checks passed including existing fusion
+defaults). GPU
+compilation/replay and throughput measurements are pending; no speed claim is
+made. See METHOD.md for the fusion equation.
+
+## Shared hierarchy memory planning
+
+All hierarchy replay caches now share a residency coordinator in
+`execution/residency.py`; `experiments/residency_adapter.py` supplies the model's
+capacity schemas and release callbacks. Admission still uses four requests in
+32 calls and a64-call cooldown (existing byte-region two-hit exceptions remain).
+Memory pressure can reclaim idle selected, reward or upstream owners **below
+their local entry limits**, preserving live backward and producer dependencies.
+Compatible replay hits perform no fallback-memory planning.
+
+The manager calibrates a native complete optimizer step initially and on new
+execution-mode/capacity coverage. Replay/capture is temporarily bypassed for the
+calibration step only; all native optimizations and the actual update remain.
+Phase envelopes include the rest of forward, backward and optimizer. Separate
+measurements track capture transients and retained physical cache cost. Admission
+preserves remaining-step and subsequent native-fallback headroom without counting
+already-live ordinary activations twice. Cache allowance follows measured demand,
+not an arbitrary fraction of device memory.
+
+Physical accounting excludes private graph-pool slack from reusable allocator
+reserve and deduplicates shared pools/static storage. Reclamation ranks eligible
+dependency closures by stale demand/global LRU, synchronizes at actual pressure
+points, then checks the bytes actually released. Steady hits and unchanged
+boundaries add no snapshot or GPU synchronization. Peak measurements use
+`execution/memory_metrics.py` so calibration does not erase profiler high waters.
+Cached private live-byte counters cannot establish current ordinary reserve.
+Use a conservative scalar bound first, then refresh partition accounting for a
+memory decision. Calibration removes each interval's cache baseline separately
+so eviction does not hide part of the native complete-step requirement.
+
+Audit fixes: owner indexes are weak and clear before final collection; local
+count retirement and global pressure share one quiescent release transaction.
+Forecasts honor nearby measured requirements instead of selecting the cheapest
+extrapolation. Candidate residency uses isolated pool/storage growth rather than
+net free-memory change across unrelated evictions. Declared attention resources
+are counted, while model-shared buffers remain separate. Unchanged unsuccessful
+fallback reservations back off for64 calls, retrying sooner after relevant
+allocator, residency or lifetime changes. Pre-staging reservations retain cheap
+allocator checks; compatible cache lookup itself adds no snapshot/synchronization.
+
+Unknown first shapes/captures, extrapolation and allocator fragmentation remain
+uncertainties. A forecast may defer capture; it never vetoes native execution or
+silently changes B/G/precision. Actual OOMs propagate without an application retry.
+See [REPLAY_POLICY.md](../../../execution/README.md)
+for the contract and [TO_OPTIMIZE.md](../../../docs/TO_OPTIMIZE.md) for historical failures and
+remaining validation scope. Full-size stress results are recorded below.
+
+### Shared-residency verification (2026-12-02)
+
+Focused CPU controls: **73 passed**, one compile-marked test deselected. The
+five independent audit counterexamples are regressions: reset/clear releases
+cyclic owners; pressure collects one sufficient victim before choosing another;
+10 unchanged advisory shortages cause one sync/collection instead of10; an
+unseen21 request honors the20→300 measurement and forecasts315; a200-byte new
+owner remains200 despite an unrelated150-byte release; retained attention
+resources count once and shared model storage is separate.
+
+CUDA controls: **3 passed** in288.93s, including compiler setup. A strict FP32
+two-region control has bitwise-identical own gradients, parameters, AdamW steps
+and both moments through shape changes and forced pressure retirement. Actual
+two-/three-scale BF16 models use their own computed gradients and optimizer
+updates, variable128/192 lengths, empty stages, duplicate routes and cross-cache
+retirement. None patterns and optimizer step counters agree exactly.
+
+Worst per-module relative L2 differences across those BF16 checks:
+
+| Model | Gate gradient | Pool gradient | Gate first/second moment | Pool first/second moment |
+|---|---:|---:|---:|---:|
+| 256D two-scale |0.731%|0.502%|0.382% /0.321%|0.421% /0.604%|
+| Three-scale global/global |0%|0.549%|0% /0%|0.549% /0.729%|
+
+These are numerical agreement, not BF16 bitwise optimizer equality. At the first
+AdamW update, near-zero gradient/sign differences yield up to6.86% relative pool
+update difference (8.07% in the coarse-backbone group); maximum absolute
+parameter difference is2.00e-4 at LR1e-4. The FP32 scheduling control is exact;
+do not hide small-module behavior behind an aggregate tolerance or replace one
+model's computed gradients with the other's. Raw controls:
+`runs/shared-residency/audit-cpu.log`, `gpu-audit-fixed.log`.
+
+Exact256D hierarchy, RTX5090 (31.36GiB), B16×16,384, G3, BF16, compiled
+pooling/byte blocks, FiLM and global coarse attention. Independent forced masks
+use gradual ramps with0.2-percentage-point Gaussian noise, shuffled training
+bytes, and real configured AdamW updates. No batch/G substitution or application
+OOM retry. The832-step20%→2%→30% diagnostic **passed** in214.48s:
+
+| Phase | Steps | Wall ms/step, including adaptation | Peak allocated GiB | Peak reserved GiB |
+|---|---:|---:|---:|---:|
+| Initial20% hold |320|383.71|9.905|19.773|
+|20%→2% ramp |128|135.24|8.053|24.025|
+|2% hold |96|140.61|7.297|20.934|
+|2%→30% ramp |192|152.53|13.525|29.904|
+|30% hold |96|251.09|13.525|27.529|
+
+Initial hold includes compilation; other phases include captures, calibration
+and reclamation. These are diagnostic wall times, **not** a matched throughput
+benchmark. PyTorch emitted one failed1GiB-allocation warning during densification
+and recovered internally; no OOM exception reached the application. Unknown
+workspace and allocator fragmentation remain relevant limitations.
+
+Selected/reward captures:8/8; evictions:8/7. Shared pressure retired27 entries
+across caches, and21 measurement steps covered native/mixed contexts. Reward
+replayed726/832 steps. Final30% retained one reward graph and no selected/upstream
+graphs after pressure reclamation. Conservative extrapolation can therefore
+still cost replay coverage and repeated calibration/capture time; this repair
+does not establish a speedup or eliminate that performance tradeoff. Admission
+remains adaptive; no graph family is disabled or permanently capped. Raw report:
+`runs/shared-residency/shift256-audit-fixed/report.json`.
+
+A separate process passed320 warm20% steps followed by80 steps at60% with the
+same noise/configuration: **14.851GiB peak allocated /24.996GiB reserved** in
+the dense hold (29.14s including adaptation;159.70s total). No allocation warning
+or OOM exception. Selected/reward captures3/3, evictions2/3; upstream had zero
+evictions. The final state retained the upstream and10240-capacity selected
+graph; reward replay had reclaimed its entries. There were14 cross-cache
+pressure retirements and10 native/mixed measurement steps. After runtime.clear,
+the owner index is empty;22MiB private reserve (13.5MiB allocated) remains while
+the model/optimizer are live, so clearing runtime is not a claim that every CUDA
+allocation disappears. Cyclic-owner destruction is covered directly by the
+finalizer/weak-reference regressions. Report:
+`runs/shared-residency/dense256-audit-fixed/report.json`.
+
+Neither diagnostic restarts full training or proves arbitrary future shapes,
+expanded-width/three-scale full-size workloads, or the exact historical
+60%→10% retained-residency history will fit. Those remain separate follow-on
+coverage, as do paired throughput measurements.
+
 Current three-scale execution and controls are summarized in
 [per-level replay](#per-level-encodergate-replay-2026-12-01). The old stage-only
 backend is archived; its historical profiles below do not measure this path.
 Shared ownership, staging, cache orchestration and accounting now live under
 `execution/`; see [the extraction controls](#shared-execution-infrastructure-2026-12-02)
-and [the reusable contracts](REPLAY_POLICY.md).
+and [the reusable contracts](../../../execution/README.md).
 
 ## Static baseline: complete-step replay
 
@@ -63,9 +212,9 @@ fixed buffer and replays that graph. Important invariants:
   no microbatching and no gradient clipping. Validation uses the native model.
   Do not stack it with the older backbone/forward replay wrappers.
 
-Implementation: [compiled_baseline.py](../experiments/compiled_baseline.py),
-[static_baseline_step.py](../experiments/static_baseline_step.py), and
-[training integration](../experiments/experiment.py).
+Implementation: [compiled_baseline.py](../../../experiments/compiled_baseline.py),
+[static_baseline_step.py](../../../experiments/static_baseline_step.py), and
+[training integration](../../../experiments/experiment.py).
 
 ### Verified baseline measurements
 
@@ -104,11 +253,11 @@ identity. Raw controls, snapshots and traces:
 
 ## Hierarchy: current execution and results
 
-Current checked model: [1,2]+[1], fine/post width 32, coarse width 64, two heads,
+Historical narrow reference: [1,2]+[1], fine/post width32, coarse width64, two heads,
 window 512, independent G5. It uses attention-only pooling, concat fusion,
 single-route NTP, predictive REINFORCE with discount 0.999, and both 0.5 penalties
 specified in [PG19_HIERARCHY_READINESS.md](PG19_HIERARCHY_READINESS.md).
-The exact configuration is [pg19-hierarchy-attnonly.json](../configs/pg19-hierarchy-attnonly.json).
+The exact configuration is [pg19-hierarchy-attnonly.json](../../../configs/pg19-hierarchy-attnonly.json).
 
 The hierarchy uses these complementary controls:
 
@@ -197,14 +346,14 @@ Reproducible trace analysis and tables:
 ### Bucket-demand replay policy
 
 The model-independent scheduling API now lives in
-[execution/replay_policy.py](../execution/replay_policy.py). See
-[REPLAY_POLICY.md](REPLAY_POLICY.md) for the adapter contract, key semantics and
+[execution/replay_policy.py](../../../execution/replay_policy.py). See
+[REPLAY_POLICY.md](../../../execution/README.md) for the adapter contract, key semantics and
 safe retirement responsibilities. CUDA capture and memory ownership remain in
 the model-specific adapters.
 
 `--reward-cache-policy bucket --coarse-bucket-size 1024` enables simple
 shape admission for both reward and selected-route caches. `retained` and
-`coverage` remain available as controls. There is no scoring/timing estimator
+`coverage` are archived historical controls. There is no scoring/timing estimator
 in the bucket policy.
 
 - Record the **requested** bucket before looking up a compatible larger graph.
@@ -302,7 +451,7 @@ concat/cast/alignment intermediates. These changes still need numerical and
 optimizer verification. This profile implements no model optimization. Its GPU
 utilization is below the strict 99% hierarchy gate.
 
-Reproduce with [profile_random_init_fwb.py](../experiments/profile_random_init_fwb.py).
+Reproduce with [profile_random_init_fwb.py](../../execution_legacy/experiments/profile_random_init_fwb.py).
 Saved traces, kernel attribution and controls:
 `runs/pg19-16k/random-init-fwb/{REPORT.md,analyze.py}`.
 
@@ -320,7 +469,7 @@ Replay capture legitimately disables autocast caching. The aggregate exhausted
 the eight-variant limit despite `dynamic=True`. This was a compiler failure,
 not an OOM. The same design defect applied to the MLP helper.
 
-[model/fused_regions.py](../model/fused_regions.py) now uses `_CompiledRegion`:
+[model/fused_regions.py](../../../model/fused_regions.py) now uses `_CompiledRegion`:
 
 1. Partition by stable execution semantics: architectural parameter shapes,
    tensor kind, dtype/layout, grad flags and autocast settings.
@@ -338,8 +487,8 @@ it does not promise zero compilation for every future layout or dtype.
 Regression checks passed: 16 CUDA RMSNorm contexts across three lengths with
 native output/input/weight gradients; nine CPU sequence lengths without adding
 semantic variants; and both FP32/BF16 fused-MLP gradient/AdamW checks. Tests:
-[test_fused_region_variants.py](../tests/test_fused_region_variants.py) and
-[test_fused_regions.py](../tests/test_fused_regions.py).
+[test_fused_region_variants.py](../../../tests/test_fused_region_variants.py) and
+[test_fused_regions.py](../../../tests/test_fused_regions.py).
 
 ## Replay correctness and memory rules
 
@@ -423,12 +572,12 @@ remaining launch conditions are described in [PG19_HIERARCHY_READINESS.md](PG19_
 
 Optional action-value, correlated sampling, transformed gate links, selective
 gate decay and clipping reuse parts of the hierarchy execution path. Their
-algorithmic meaning is documented in [METHOD.md](METHOD.md). They are not the
+algorithmic meaning is documented in [METHOD.md](../../../docs/METHOD.md). They are not the
 current protocol. Recreate replay wrappers after changing objective settings;
 use `model.policy_probability(raw_logits)` rather than assuming raw sigmoid.
 Matched-cost replay checks do not prove identical end-to-end BF16 optimizer
 trajectories. Multiscale runtime optimization remains deferred; see
-[TO_OPTIMIZE.md](TO_OPTIMIZE.md).
+[TO_OPTIMIZE.md](../../../docs/TO_OPTIMIZE.md).
 
 Older architecture comparisons and the isolated SWA sweep are not repeated here:
 some were CPU-limited, used different compilation/warmup states, or omitted full
@@ -558,7 +707,7 @@ emission plus all-off/dense revisits: peak reserved13.96 GiB, no OOM. Controls:
 
 ### Four-slot fusion prototype execution
 
-See [SLOT_FUSION.md](SLOT_FUSION.md). FlexAttention avoids expanded per-byte K/V
+See [SLOT_FUSION.md](../../../docs/SLOT_FUSION.md). FlexAttention avoids expanded per-byte K/V
 and constructs conservative sparse128-query/128-key block metadata on-device;
 exact masking allows only four slots from the latest completed patch. Fixed
 shape metadata supports CUDA replay with changed boundary values. Compiled native
@@ -1433,10 +1582,11 @@ cannot admit a second capture during the64-call cooldown. Removed that assertion
 its numerical/optimizer controls remain, while dedicated tests cover additional
 variants and adaptive replacement. No production behavior changed for this fix.
 
-Logs: `runs/per-level-replay/`. No full-size throughput/utilization benchmark or
-new memory-fit claim is made. The width256 aggregate regime-change memory warning
-above remains open; small correctness controls do not resolve it. No training was
-launched. See [MULTISCALE.md](MULTISCALE.md) for architecture and remaining checks.
+Logs: `runs/per-level-replay/`. This historical extraction did not establish
+full-size throughput or resolve the aggregate regime-change memory failure.
+The newer shared-residency controls at the top of this document supersede its
+memory-status statement; small correctness controls alone do not prove capacity.
+No training was launched. See [MULTISCALE.md](MULTISCALE.md) for remaining checks.
 
 ## Shared execution infrastructure (2026-12-02)
 
@@ -1501,9 +1651,11 @@ copies, excluding gather/index kernels. Selected/reward replay each covers all
 500 timed calls, with zero measured captures, evictions or compatible hits.
 Both implementations pass warmed60% stress:30.234GiB reserved for width256.
 Both then OOM on the10% transition with24.24GiB in private pools and a failing
-384MiB allocation. That existing aggregate cache/capture headroom warning remains
-open; this extraction neither worsens nor solves it. The small three-scale
-fixture also passes its80-step60% conditional-emission optimizer hold.
+384MiB allocation. These are historical pre-residency-manager results; the
+extraction itself did not fix that failure. Current20%→2%→30% stress and its
+coverage limits are recorded at the top, rather than treating the old failure
+as a current rerun. The small three-scale fixture also passes its80-step60%
+conditional-emission optimizer hold.
 
 ### Verification
 
@@ -1543,3 +1695,25 @@ patterns match. After moving the ownership marker to outputs,12 focused checks
 pass, including CPU/CUDA parameter-only probes, retained backward, multilevel
 actual optimizer transitions and gradient accumulation. Compact numerical,
 timing and trace evidence is retained under `runs/execution-refactor/`.
+
+## 128D hierarchy matched replay recheck (2026-12-02)
+
+Current shared-residency execution versus the earlier global128 profile, same
+random-init seed5678, B16×16384/G3, BF16, LR0 AdamW, varying PG19 training
+windows,320 warmup and500 measured steps; no checkpoints/logging in timing.
+
+| Metric | Earlier | Current |
+|---|---:|---:|
+| Mean ms/step |50.439|44.554|
+| Median ms |50.431|44.544|
+| P95 ms |50.645|44.750|
+| NVML GPU utilization |100%|98.756%|
+| Peak allocated GiB |2.748|1.873|
+| Peak reserved GiB |9.588|10.301|
+
+Current mean time is11.67% lower (1.132× throughput). Both are isolated historical
+measurements, not interleaved repetitions or a causal attribution to one change.
+All three routes remain unique and weights unchanged. Current cold warmup110.43s
+is excluded. This fixed-policy profile does not establish long-run adaptation
+performance. Reports: `runs/pg19-16k/global128-hierarchy-profile/report.json` and
+`runs/shared-residency/profile128-matched/report.json`.

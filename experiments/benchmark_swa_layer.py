@@ -1,4 +1,6 @@
 """Isolated fixed-shape SWA-block training-step sweep using native compiled regions."""
+from execution import memory_metrics
+
 import argparse
 import itertools
 import json
@@ -50,7 +52,7 @@ def case(args):
         for _ in range(20):loss=step()
         torch.cuda.synchronize()
         report['preparation_and_warmup_seconds']=time.perf_counter()-start
-        torch.cuda.reset_peak_memory_stats()
+        memory_metrics.reset_peak_memory_stats()
         events=[(torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)) for _ in range(100)]
         began=time.perf_counter()
         for a,b in events:
@@ -60,8 +62,8 @@ def case(args):
         ms=[a.elapsed_time(b) for a,b in events]
         report.update(status='ok',mean_stream_ms=statistics.mean(ms),median_stream_ms=statistics.median(ms),
                       p95_stream_ms=sorted(ms)[94],min_stream_ms=min(ms),max_stream_ms=max(ms),
-                      peak_allocated_GiB=torch.cuda.max_memory_allocated()/2**30,
-                      peak_reserved_GiB=torch.cuda.max_memory_reserved()/2**30,
+                      peak_allocated_GiB=memory_metrics.max_memory_allocated()/2**30,
+                      peak_reserved_GiB=memory_metrics.max_memory_reserved()/2**30,
                       loss=float(loss.detach()),steps_per_second=1000/report['mean_wall_ms'])
     except Exception as error:
         message=str(error)

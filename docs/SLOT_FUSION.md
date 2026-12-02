@@ -1,6 +1,6 @@
 # Four-slot cross-attention fusion prototype
 
-Selectable modes: `--scale-integration slot-flex` (two-head FlexAttention) and
+Selectable modes: `--scale-integration slot-flex` (FlexAttention using the fine decoder head count) and
 `slot-direct` (direct single-head formulation below, compiled native operations).
 The non-Flex two-head prototype was removed; native four-way arithmetic remains
 only as a test oracle and as the direct single-head implementation.
@@ -14,12 +14,15 @@ emission, four zero keys/values yield exactly zero contribution. The output is
 `RMSNorm(fine) + attention_contribution`; all linear maps are bias-free.
 `ablate=True` removes the contribution while preserving normalized fine features.
 
-## Two-head FlexAttention module
+## FlexAttention module
 
-Normalize coarse64, project64→4×32, normalize each32-channel slot, and project
-slots to keys/values. Normalize fine32 then project queries. Split channels into
-two16-channel heads, attend over four keys per head with dot-product scaling
-1/sqrt(16), concatenate heads, and apply a32→32 output projection before addition.
+Normalize coarse states, project each into four fine-width slots, normalize each
+slot, and project slots to keys/values. Normalize fine states and project queries.
+Split channels across the fine decoder's head count, use scaled dot products,
+concatenate heads and apply a fine-width output projection before residual addition.
+The model factory passes the decoder head count at each fusion level; it has no
+independent fusion-head setting. Current128D/256D four-head backbones therefore
+use four fusion heads. Earlier narrow two-head experiments keep two heads.
 Intermediate slot normalization makes this different from direct linear K/V.
 
 ## Direct single-head formulation
@@ -57,6 +60,16 @@ data-dependent host .item(), or create_block_mask scan is used. Backward metadat
 is constructed by native BlockMask.from_kv_blocks. The existing context-isolated
 FlexAttention wrapper handles grad/no-grad and capture variants.
 
+Preparation and output arithmetic now compile in separate context-isolated
+native regions: RMSNorm/projections, padded K/V, patch prefix and sparse metadata,
+then output projection/residual. Fine queries project before route broadcasting;
+coarse projections remain at patch resolution. BlockMask construction stays
+outside these arithmetic regions; attention uses its existing isolated compiler.
+`use_compile` controls arithmetic fusion and follows the model compile setting.
+All operations remain inside enclosing selected/reward CUDA graphs. No per-fusion
+scheduler, resource-lifetime exception or new capture limit is introduced.
+
+
 ## Controls and limits
 
 Tests compare four-way attention with SDPA, direct single-head algebra, future
@@ -65,8 +78,9 @@ input/parameter gradients, and replay with changed masks at fixed capacity.
 This is a prototype. Fusion-only capacity/performance does not establish full
 hierarchy training OOM safety or training quality. Full-model preflight is still
 required before launching any large training configuration with these modes.
-Benchmark: experiments/benchmark_slot_fusion.py; logs under
-runs/pg19-16k/slot-fusion/. Width32/coarse64, heads2 (direct heads1), window16384,
-coarse capacity4096 and synthetic20% emission. B16 F+B and B64 no-grad forward;
-20 warmups then100 measured steps, CUDA replay. Compilation is outside timing.
-These short synthetic checks are not a full-run throughput claim.
+The legacy `experiments/benchmark_slot_fusion.py` uses a fixed narrow two-head
+preset. Current128D four-head replay controls and compiler tradeoffs are documented
+in the execution README; do not treat the old preset as current-model geometry. Historical narrow-model measurements
+are in the [optimization archive](../archive/docs/2026-12-02-cleanup/OPTIMIZATIONS.md).
+They do not establish current full-model training speed or quality. Shared
+compilation, ownership and replay rules are in [execution/README.md](../execution/README.md).

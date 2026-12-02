@@ -1,4 +1,6 @@
 """Exact-size matched-routing training-step profiles, without model fitting."""
+from execution import memory_metrics
+
 import argparse,collections,copy,functools,json,statistics,time
 from pathlib import Path
 import numpy as np
@@ -6,7 +8,7 @@ import torch
 from experiments.experiment import models,make_optimizer,open_bytes,book_windows
 from experiments.hierarchy_readiness import runtime
 from experiments.input_pipeline import PinnedWindowLoader
-from experiments.profiling import NvmlSampler,window_average
+from experiments.profiling import CallProxy,NvmlSampler,window_average
 
 
 def main():
@@ -39,21 +41,20 @@ def main():
                 with torch.profiler.record_function(label):return fn(*args,**kw)
             return fn(*args,**kw)
         return wrapped
-    class Region:
-        def __init__(self,value,label):self.value,self.label=value,label
-        def __getattr__(self,key):return getattr(self.value,key)
-        def __call__(self,*args,**kw):
-            if self.label=='region/selected' and phase=='measured':
+    def region(value,label):
+        def call(*args,**kw):
+            if label=='region/selected' and phase=='measured':
                 slot=m.coarse_slots(kw['emission_count'],c.length,c.coarse_bucket_size)
-                hits=self.value.hits
-                result=tagged(self.value,self.label)(*args,**kw)
-                slots[slot]+=1;misses[slot]+=int(self.value.hits==hits)
+                hits=value.hits
+                result=tagged(value,label)(*args,**kw)
+                slots[slot]+=1;misses[slot]+=int(value.hits==hits)
                 return result
-            return tagged(self.value,self.label)(*args,**kw)
+            return tagged(value,label)(*args,**kw)
+        return CallProxy(value,call)
     for key in ('encode','prepare_pool'):setattr(graph,key,tagged(getattr(graph,key),'region/'+key))
     for key in ('selected','reward','result','layout','routing'):
         value=getattr(graph,key,None)
-        if value is not None:setattr(graph,key,Region(value,'region/'+key))
+        if value is not None:setattr(graph,key,region(value,'region/'+key))
     def step():
         nonlocal stepnum
         offset=(25600+stepnum)*c.batch_size;starts=order[offset:offset+c.batch_size].tolist();stepnum+=1
@@ -69,7 +70,7 @@ def main():
     for _ in range(320):last=step()
     torch.cuda.synchronize();warm=time.perf_counter()-began
     before=copy.deepcopy(graph.stats());sampler=NvmlSampler(interval=.05);sampler.start()
-    phase='measured';torch.cuda.reset_peak_memory_stats();events=[];began=time.perf_counter()
+    phase='measured';memory_metrics.reset_peak_memory_stats();events=[];began=time.perf_counter()
     for _ in range(500):
         start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
         start.record();last=step();end.record();events.append((start,end))
@@ -79,8 +80,8 @@ def main():
     captures=[k[1] for k in selected.graphs]
     report=dict(pool=a.pool,config=vars(c),warmup_steps=320,measured_steps=500,warmup_seconds=warm,
         mean_ms=(ended-began)*2,median_ms=statistics.median(timings),p95_ms=float(np.quantile(timings,.95)),
-        gpu_utilization=window_average(sampler.samples,began,ended),peak_allocated_GiB=torch.cuda.max_memory_allocated()/2**30,
-        peak_reserved_GiB=torch.cuda.max_memory_reserved()/2**30,replay_before=before,replay_after=after,
+        gpu_utilization=window_average(sampler.samples,began,ended),peak_allocated_GiB=memory_metrics.max_memory_allocated()/2**30,
+        peak_reserved_GiB=memory_metrics.max_memory_reserved()/2**30,replay_before=before,replay_after=after,
         selected_capacities=captures,selected_requests=dict(slots),selected_misses=dict(misses),
         mean_unique_routes_per_window=sum(unique)/len(unique)/c.batch_size,
         last_nll=float(last),controls=f'B16x16384/G{c.group_size}. Fixed matched non-pooling weights from step37000 checkpoint; original trained channel pool versus optimized Flex mean-query weights. LR0 AdamW executes without fitting. Same real training windows and RNG; on-policy masks match. Input/copy included, logging/checkpoint writes excluded. NLL is not a quality comparison after swapping pooling.')

@@ -1,3 +1,5 @@
+> Historical snapshot, archived 2026-12-02. It may describe retired code or deleted run artifacts. Current execution guidance: [execution/README.md](../../../execution/README.md).
+
 # Global-attention feasibility investigation
 
 The experimental `model.global_attention.GlobalAttention` replaces the mixer,

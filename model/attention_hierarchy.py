@@ -70,14 +70,17 @@ class AttentionHierarchy(RoutedByteModel):
     def __init__(self, depths=(2,), dim=64, heads=2, window=128, mlp_ratio=4, *,
                  pooling_factory=ProjectedResidualAttentionPool, emission_gate="mlp",
                  init_emit_prob=.5, routing_decay=.95, lambda_byte=1., lambda_route=1.,
-                 gate_weight_limit=4., coarse_dim=None,
-                 lambda_count_advantage=None, lambda_emit=0., token_count_penalty=False, emit_penalty_power=1, lambda_gate_confidence=0., gate_confidence_bound=4.,
+                 gate_weight_limit=4., coarse_dim=None, emission_ceiling=None,
+                 lambda_count_advantage=None, lambda_emit=0., lambda_emit_levels=None, token_count_penalty=False, emit_penalty_power=1, lambda_gate_confidence=0., gate_confidence_bound=4.,
                  count_modulated_advantage=False, count_horizon_prior=False,
                  count_standardized_advantage=None, efficiency_temperature=8.,
                  efficiency_normalization="sign-mass", scale_integration=None, post_depth=0,
                  rl_objective="reinforce", policy_temperature=1., value_loss="mse", value_huber_delta=1.,
                  route_flip_probability=None, value_exclude_reference=False, route_exclude_reference=False, deterministic_ntp_route=False, gate_policy_link="sigmoid"):
         super().__init__()
+        if emission_ceiling is not None and (not math.isfinite(emission_ceiling) or not 0 < emission_ceiling <= 1):
+            raise ValueError("emission ceiling must be in (0,1] or None")
+        self.emission_ceiling = emission_ceiling
         if not depths or len(depths) > 2 or any(type(n) is not int or n < 1 for n in depths):
             raise ValueError("supply one or two positive scale depths")
         if type(post_depth) is not int or post_depth < 0:
@@ -86,6 +89,14 @@ class AttentionHierarchy(RoutedByteModel):
             raise ValueError("post-fusion blocks require a coarse scale")
         if not 0 < init_emit_prob < 1 or not 0 <= routing_decay <= 1:
             raise ValueError("invalid initial emission probability or routing decay")
+        emission_scales = getattr(self, 'emission_scale_count', len(depths) - 1)
+        if lambda_emit_levels is not None:
+            if len(lambda_emit_levels) != emission_scales:
+                raise ValueError("one emission penalty weight per emission scale required")
+            if any(not math.isfinite(w) or w < 0 for w in lambda_emit_levels):
+                raise ValueError("emission penalty weights must be finite and nonnegative")
+            lambda_emit = max(lambda_emit_levels, default=0.)
+        self.lambda_emit_levels = tuple(lambda_emit_levels) if lambda_emit_levels is not None else None
         if rl_objective not in ("reinforce", "action-value"):
             raise ValueError("RL objective must be reinforce or action-value")
         if not math.isfinite(policy_temperature) or policy_temperature <= 0:
@@ -163,7 +174,7 @@ class AttentionHierarchy(RoutedByteModel):
             LocalAttentionBlock(width, heads, window, mlp_ratio) for _ in range(depth))) for width, depth in zip(scale_dims, depths))
         self.out_norm = nn.RMSNorm(dim, eps=1e-5) if len(depths) == 1 else nn.Identity()
         scale_integration = scale_integration or ("concat" if self.coarse_dim != dim else "film")
-        self.merge = make_scale_integration(dim, scale_integration, self.coarse_dim) if len(depths) > 1 else None
+        self.merge = make_scale_integration(dim, scale_integration, self.coarse_dim, heads=heads) if len(depths) > 1 else None
         self.post = (nn.Sequential(*(LocalAttentionBlock(dim, heads, window, mlp_ratio)
                                      for _ in range(post_depth))) if post_depth else None)
         self.post_norm = nn.RMSNorm(dim, eps=1e-5) if post_depth else None
@@ -233,6 +244,35 @@ class AttentionHierarchy(RoutedByteModel):
             return self._split_result(tokens, fine, routes, actions[0], run_stage,
                                       ablate_coarse, threshold, use_dedup,
                                       prepared=prepared, precomputed_logits=precomputed_logits)
+        if self.gates and self.training and torch.is_grad_enabled() and self.emission_ceiling is not None:
+            available = torch.ones(batch, routes, length, dtype=torch.bool, device=tokens.device)
+            endpoints = torch.arange(length, device=tokens.device).expand_as(available)
+            policy, _, _, _ = self._emit_intervals(0, fine, actions[0], available, endpoints, available,
+                                                  threshold=threshold, pool=False)
+            _, rejected = self._ceiling_policy(policy)
+            skip_any=False
+            if rejected is not None:
+                if getattr(self,'training_observer',None) is not None:
+                    from model.route_dedup import route_layout
+                    first,_,_=route_layout(policy[1],use_dedup)
+                    metadata=torch.cat((rejected.to(torch.int64),self._route_observation_payload(policy,first)))
+                    # Replaces the existing native .any() scalar host read.
+                    info=metadata.tolist()
+                    self._observe_route_metadata(policy,info,batch,0,info[:batch])
+                    skip_any=any(info[:batch])
+                else:skip_any=bool(rejected.any())
+            if skip_any:
+                keep = (~rejected).nonzero().flatten()
+                costs = fine.new_zeros(batch, routes, length)
+                if keep.numel():
+                    partial = self._deduplicated_result(tokens.index_select(0,keep), fine.index_select(0,keep),
+                        routes, policy[1].index_select(0,keep), run_stage, ablate_coarse, threshold)
+                    costs = costs.index_copy(0,keep,partial['byte_costs'])
+                result = self._result([],tokens,[policy],byte_objective=(None,costs),prediction_active=~rejected)
+                result['prediction_active'] = ~rejected
+                result['prediction_windows'] = keep.numel()
+                return result
+            actions = (policy[1],)
         if self.gates and use_dedup:
             return self._deduplicated_result(tokens, fine, routes, actions[0], run_stage, ablate_coarse, threshold)
         if self.gates:
@@ -349,6 +389,10 @@ class AttentionHierarchy(RoutedByteModel):
             policy, _, _, _ = self._emit_intervals(
                 0, fine, actions, available, endpoints, available, threshold=threshold, pool=False,
                 precomputed_logits=precomputed_logits)
+        original_policy = policy
+        policy, rejected = self._ceiling_policy(policy)
+        if rejected is not None:
+            metadata = None  # execution layout excludes rejected groups
         masks = policy[1]
         rows = torch.arange(batch, device=tokens.device)
         pool = self.pooling[0]
@@ -362,11 +406,14 @@ class AttentionHierarchy(RoutedByteModel):
                     # One reusable pinned transfer. The event precedes pooling
                     # preparation in the stream, so preparation may run while
                     # the host waits only for route metadata.
+                    if rejected is not None:
+                        metadata = torch.cat((metadata, rejected.to(metadata.dtype)))
+                    metadata = torch.cat((metadata,self._route_observation_payload(original_policy,first)))
                     device = masks.device
                     cached = getattr(self, '_route_metadata_transfer', None)
-                    if cached is None or cached.device != device:
+                    if cached is None or cached.device != device or cached.host.numel() != metadata.numel():
                         cached = _RouteMetadataTransfer(
-                            device, torch.empty(3, dtype=metadata.dtype, pin_memory=True), torch.cuda.Event())
+                            device, torch.empty(metadata.numel(), dtype=metadata.dtype, pin_memory=True), torch.cuda.Event())
                         self._route_metadata_transfer = cached
                     host, event = cached.host, cached.event
                     host.copy_(metadata, non_blocking=True)
@@ -377,24 +424,40 @@ class AttentionHierarchy(RoutedByteModel):
         # MeanPool prepares one tensor; projected pools prepare a tuple.
         if isinstance(prepared, torch.Tensor):
             prepared = (prepared,)
+        flags = [False]*batch
         if optimized:
             if masks.is_cuda:
                 event.synchronize()
-                reward_count, selected_n, reward_n = host.tolist()
+                info = host.tolist()
+                reward_count, selected_n, reward_n = info[:3]
+                flags=info[3:3+batch] if rejected is not None else [False]*batch
+                offset=3+(batch if rejected is not None else 0)
+                self._observe_route_metadata(original_policy,info,offset,0,flags)
+                if rejected is not None and not any(flags): rejected = None
             else:
-                reward_count, selected_n, reward_n = metadata.tolist()
+                flags=[bool(v) for v in rejected.tolist()] if rejected is not None else [False]*batch
+                observation=torch.cat((metadata,self._route_observation_payload(original_policy,first))).tolist()
+                reward_count, selected_n, reward_n=observation[:3]
+                self._observe_route_metadata(original_policy,observation,3,0,flags)
+                if rejected is not None and not any(flags): rejected = None
             remaining = compact[:reward_count]
-            selected_replay = getattr(run_stage, 'selected', None)
-            if selected_replay is not None:
-                scores, selected_costs = selected_replay(tokens, fine, rows, masks[:, 0], ablate, prepared,
-                                                       emission_count=selected_n, identity_rows=True)
-            else:
-                scores, selected_costs = self._packed_route_objective(
-                    tokens, fine, rows, masks[:, 0], run_stage, ablate, prepared=prepared,
-                    slots=selected_n, identity_rows=True)
-        else:
-            scores, selected_costs = self._packed_route_objective(
-                tokens, fine, rows, masks[:, 0], run_stage, ablate, prepared=prepared)
+        if not optimized and getattr(self,'training_observer',None) is not None:
+            first=first_occurrences(masks) if dedup else torch.arange(routes,device=masks.device).expand(batch,-1)
+            head=rejected.to(torch.int64) if rejected is not None else torch.zeros(batch,dtype=torch.int64,device=masks.device)
+            info=torch.cat((head,self._route_observation_payload(original_policy,first))).tolist()
+            flags=info[:batch];self._observe_route_metadata(original_policy,info,batch,0,flags)
+            if rejected is not None and not any(flags):rejected=None
+        elif not optimized and rejected is not None and not bool(rejected.any()): rejected = None
+        def selected_call(keep):
+            selected_rows = rows if keep is None else rows.index_select(0, keep)
+            selected_masks = masks[:, 0] if keep is None else masks[:, 0].index_select(0, keep)
+            replay = getattr(run_stage, 'selected', None) if optimized else None
+            options = dict(emission_count=selected_n, identity_rows=keep is None) if optimized else {}
+            if replay is not None:
+                return replay(tokens, fine, selected_rows, selected_masks, ablate, prepared, **options)
+            return self._packed_route_objective(tokens, fine, selected_rows, selected_masks, run_stage, ablate,
+                prepared=prepared, slots=selected_n if optimized else None, identity_rows=keep is None)
+        scores, selected_costs = self._ceiling_decode(selected_call, rows, rejected, length)
         # Slot zero is an original iid sample, preserving multiplicity-weighted
         # sampling even when its mask has duplicates elsewhere in the group.
         with torch.no_grad():
@@ -410,14 +473,16 @@ class AttentionHierarchy(RoutedByteModel):
                 reward_masks = masks.flatten(0, 1).index_select(0, remaining)
                 reward_prepared = None if prepared is None else tuple(x.detach() for x in prepared)
                 reward_replay = getattr(run_stage, "reward", None)
-                if reward_replay is None:
-                    _, reward_costs = self._packed_route_objective(
-                        tokens, fine.detach(), reward_rows, reward_masks, run_stage, ablate, prepared=reward_prepared,
-                        slots=reward_n if optimized else None)
-                else:
+                def reward_call(keep):
+                    rr = reward_rows if keep is None else reward_rows.index_select(0, keep)
+                    rm = reward_masks if keep is None else reward_masks.index_select(0, keep)
+                    if reward_replay is None:
+                        return self._packed_route_objective(tokens, fine.detach(), rr, rm, run_stage, ablate,
+                            prepared=reward_prepared, slots=reward_n if optimized else None)
                     options = dict(emission_count=reward_n) if optimized else {}
-                    reward_costs = reward_replay(tokens, fine.detach(), reward_rows, reward_masks, ablate, reward_prepared,
-                                                 max_rows=batch * (routes - 1), **options)
+                    return None, reward_replay(tokens, fine.detach(), rr, rm, ablate, reward_prepared,
+                        max_rows=batch * (routes - 1), **options)
+                _, reward_costs = self._ceiling_decode(reward_call, reward_rows, rejected, length, scores=False)
                 if not optimized:
                     table[remaining] = reward_costs[:, 0]
             if optimized:
@@ -426,14 +491,16 @@ class AttentionHierarchy(RoutedByteModel):
             else:
                 inverse = (first + rows[:, None] * routes).flatten()
                 costs = table.index_select(0, inverse).unflatten(0, (batch, routes))
-        result_builder = getattr(run_stage, 'result', None) if optimized else None
+        result_builder = getattr(run_stage, 'result', None) if optimized and rejected is None else None
         if result_builder is not None:
-            result = result_builder(scores, selected_costs, costs, [policy], remaining.numel() == 0)
+            result = result_builder(scores, selected_costs, costs, [original_policy], remaining.numel() == 0)
         else:
             ntp_loss = selected_costs.mean()
-            result = self._result([], tokens, [policy], byte_objective=(scores, costs),
-                                  byte_loss=ntp_loss, routing_objective=getattr(run_stage, "routing", None),
+            result = self._result([], tokens, [original_policy], byte_objective=(scores, costs),
+                                  prediction_active=None if rejected is None else ~rejected, byte_loss=ntp_loss, routing_objective=getattr(run_stage, "routing", None),
                                   skip_routing=optimized and remaining.numel() == 0)
             result["ntp_loss"] = ntp_loss
-        result["unique_routes"] = batch + remaining.numel()
+        result["prediction_active"] = None if rejected is None else ~rejected
+        result["prediction_windows"] = batch - sum(flags) if optimized or getattr(self,'training_observer',None) is not None else (batch if rejected is None else batch-int(rejected.sum()))
+        result["unique_routes"] = batch + remaining.numel() - (0 if rejected is None else rejected.sum() + rejected.index_select(0, remaining // routes).sum())
         return result

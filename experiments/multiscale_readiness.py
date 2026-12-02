@@ -1,4 +1,6 @@
 """Checks and profiles for prepared three-scale PG19 models; never full training."""
+from execution import memory_metrics
+
 import argparse,json,time,statistics,traceback
 from pathlib import Path
 import numpy as np
@@ -55,7 +57,7 @@ def main():
             result['active_phase']=dict(rates=rates,steps=count)
             measured=a.check=='profile' and bool(result['phases'])
             if measured:sampler=NvmlSampler(interval=.05);sampler.start()
-            torch.cuda.synchronize();torch.cuda.reset_peak_memory_stats();start=time.perf_counter()
+            torch.cuda.synchronize();memory_metrics.reset_peak_memory_stats();start=time.perf_counter()
             events=[(torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)) for _ in range(count)]
             for begin,end in events:begin.record();step(rates);end.record()
             torch.cuda.synchronize();stop=time.perf_counter()
@@ -65,8 +67,8 @@ def main():
             ms=[begin.elapsed_time(end) for begin,end in events]
             row=dict(rates=rates,steps=count,mean_wall_ms=(stop-start)*1000/count,
                      median_stream_ms=statistics.median(ms),p95_stream_ms=float(np.quantile(ms,.95)),
-                     peak_allocated_GiB=torch.cuda.max_memory_allocated()/2**30,
-                     peak_reserved_GiB=torch.cuda.max_memory_reserved()/2**30,
+                     peak_allocated_GiB=memory_metrics.max_memory_allocated()/2**30,
+                     peak_reserved_GiB=memory_metrics.max_memory_reserved()/2**30,
                      gpu_utilization=window_average(samples,start,stop) if samples else None,replay=graph.stats())
             result['phases'].append(row);result['status']='running'
             (out/'report.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps(row),flush=True)

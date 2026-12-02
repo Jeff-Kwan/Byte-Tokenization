@@ -9,14 +9,11 @@ attention with index RoPE.
 ## Start here
 
 - [METHOD.md](docs/METHOD.md): architectures, pooling/fusion and routing objectives.
-- [OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md): current execution, numerical controls,
-  measured speed/memory and limitations.
-- [REPLAY_POLICY.md](docs/REPLAY_POLICY.md): reusable bucket admission, safe graph
-  retirement and buffer ownership.
-- [PG19_PROTOCOL.md](docs/PG19_PROTOCOL.md): training/data protocol and historical
-  reproduction presets. Exact run settings belong in saved configs.
-- [TO_OPTIMIZE.md](docs/TO_OPTIMIZE.md): outstanding work, including aggregate
-  replay-cache/capture memory under emission-regime changes.
+- [Execution README](execution/README.md): reusable replay, ownership, shared
+  headroom, script roles, numerical controls and measured limits.
+- [PG19_PROTOCOL.md](docs/PG19_PROTOCOL.md): current training/data protocol. Exact run settings
+  belong in saved configs.
+- [TO_OPTIMIZE.md](docs/TO_OPTIMIZE.md): remaining execution work and validation gaps.
 
 `model/` holds model code; `execution/` holds shared replay ownership, staging,
 cache bookkeeping and scheduling. `experiments/` holds training, profiling and
@@ -80,7 +77,8 @@ The separate stage-only replay backend and its obsolete tests are archived under
 # Use baseline instead of hierarchy for [4]. --stress-after adds advisory stress.
 ```
 
-- `experiments.profile_pool_training`: G3/G5 channel/Flex matched-route timing.
+- `experiments.profile_pool_training`: historical checkpoint-dependent pooling
+  control; deleted run paths must be supplied/replaced before reuse.
 - `experiments.benchmark_pool_preparation`: isolated preparation compiler control.
 - `experiments.benchmark_global_attention`: attention backend/width comparisons.
 - `experiments.profile_attention_inference`: prefill/generation profiling.
@@ -100,3 +98,40 @@ reference control. It does not expose retired runtime scheduling policies.
 
 Compile-marked tests build CUDA graphs/Flex kernels and are excluded by default.
 `pytest.ini` limits collection to `tests/`; archived tests are historical source.
+
+## Training compute ceiling and basic data filtering
+
+Current PG19 hierarchy presets choose a **50% sampled emission ceiling**
+(`--emission-ceiling 0.5`). After sampling, if any trajectory in an input window
+exceeds50%, that window's whole trajectory group skips downstream prediction
+and REINFORCE; its per-window probability-squared penalty still trains the gate
+and encoder. Other windows in the same batch continue normally. The check sits
+beside route-layout/deduplication and shares its metadata transfer. At higher
+scales, percentages use that gate's eligible positions; rejected windows skip
+remaining downstream stages. Already-computed shared encoder/preparation work
+can remain. Validation evaluates every window normally.
+
+This is a chosen practical compute failsafe. Set the ceiling **above the model's
+compression operating point** so normal training is unaffected. Adjust it as a
+hyperparameter, or use `--emission-ceiling none` to remove it, accepting the risk
+of spurious dense emissions exhausting VRAM. It bounds accepted unpadded lengths;
+bucketing and retained caches still require normal headroom planning. No gradient
+clipping, gate-probability clamp or target emission rate is implied.
+
+Within-book tiled training excludes windows consisting entirely of NUL bytes by
+default. Mixed NUL/text windows remain. `training_filter.json` records exclusions;
+source corpus bytes and validation are preserved. Baseline and hierarchy use the
+same filtering. Disable with `--no-filter-all-nul-windows` for historical controls.
+Frozen completed runs retain their original selection and methodology.
+
+
+## Lean training metrics
+
+Normal training stays asynchronous: logs every200 steps plus first/final,
+checkpoints every1,000. Logs include NLL/gate summaries, interval wall time,
+compact replay counters, actual/padded coarse-token volume and cumulative ceiling
+statistics. Buffered `ceiling_events.jsonl` records skipped windows only, with
+step/row/source offset/book and triggering counts. Final totals go into
+`training-summary.json`. Heavy tracing, full token journals and phase fences
+remain opt-in debugging tools; detailed contracts are in the
+[execution README](execution/README.md).

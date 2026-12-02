@@ -3,6 +3,7 @@ from collections import deque
 
 import torch
 from execution.cache import ReplayCache
+from experiments.residency_adapter import forward_resources
 
 
 class PolicyLayoutGraphs:
@@ -19,7 +20,7 @@ class PolicyLayoutGraphs:
         self.graphs = {}
         self.recent = deque(maxlen=32)
         self.calls = self.hits = 0
-        self.cache=ReplayCache(max_shapes,admission_hits=2,entries=self.graphs)
+        self.cache=ReplayCache(max_shapes,admission_hits=2,entries=self.graphs,resources=forward_resources)
         self.demand=self.cache.demand;self.retirement=self.cache.retirement
 
     def __call__(self, native_logits, available, known=None, threshold=None, deduplicate=True):
@@ -28,7 +29,7 @@ class PolicyLayoutGraphs:
         if known is not None and (known.shape != available.shape or known.dtype != torch.bool):
             raise ValueError('boundary masks must be boolean [batch, group, bytes]')
         self.calls += 1
-        enabled = self.model.training and torch.is_grad_enabled() and native_logits.is_cuda
+        enabled = self.model.training and torch.is_grad_enabled() and native_logits.is_cuda and self.cache.replay_allowed
         flip_probability = getattr(self.model, 'route_flip_probability', None) if self.model.training else None
         deterministic = getattr(self.model, 'deterministic_ntp_route', False) and self.model.training
         mode = 'known' if known is not None else ('sampled' if threshold is None else 'threshold')
@@ -41,6 +42,7 @@ class PolicyLayoutGraphs:
             inputs = (native_logits.detach(), available, source)
             key = (tuple((x.device, x.dtype, x.shape, x.stride()) for x in inputs),
                    mode, threshold, deduplicate, deterministic, getattr(self.model, 'policy_temperature', 1.), flip_probability, getattr(self.model, 'gate_policy_link', 'sigmoid'))
+            self.cache.describe(key,tuple(available.shape),semantic=(mode,deduplicate,deterministic))
 
             def operation(native, valid, samples):
                 expanded = native.float().expand_as(valid)
@@ -61,20 +63,13 @@ class PolicyLayoutGraphs:
             seen=self.cache.observe(key)
             self.recent.append(key)
             self.cache.resolve(key,seen,enabled=enabled)
-            if enabled and key not in self.graphs and seen and len(self.graphs) < self.max_shapes:
-                self.cache.captured()
+            if enabled and key not in self.graphs and seen and len(self.graphs) < self.max_shapes and self.cache.allow_capture(key):
+                began=self.cache.captured()
                 static = tuple(x.clone() for x in inputs)
-                stream = torch.cuda.Stream(device=native_logits.device)
-                current = torch.cuda.current_stream(native_logits.device)
-                stream.wait_stream(current)
-                with torch.cuda.stream(stream):
-                    for _ in range(3):
-                        operation(*static)
-                current.wait_stream(stream)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    outputs = operation(*static)
+                from execution.capture import capture_forward
+                graph,outputs=capture_forward(operation,static)
                 self.graphs[key] = (graph, static, outputs)
+                self.cache.capture_finished(began)
             if enabled and key in self.graphs:
                 self.hits += 1;self.cache.accessed(key)
                 graph, static, outputs = self.graphs[key]

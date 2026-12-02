@@ -2,19 +2,32 @@
 import time
 from execution.replay_policy import BucketDemand,smallest_compatible
 from execution.lifetime import BoundaryEviction
+from execution.spec import Allocation,Resources
 
 
 class ReplayCache:
-    def __init__(self, limit, *, admission_hits=4, training=True, entries=None):
+    def __init__(self, limit, *, admission_hits=4, training=True, entries=None,resources=None):
         self.limit=limit;self.entries={} if entries is None else entries
         self.demand=BucketDemand(admission_hits=admission_hits)
         self.retirement=BoundaryEviction() if training else None
         self.requests=self.captures=self.replays=self.compatible_hits=0
         self.capture_ms=0.
+        self.residency=None
+        self.allocations={};self.approved=None
+        self.resources=resources or (lambda entry:Resources(owner=entry))
+
+    def describe(self,key,capacity,semantic=(),staging_bytes=0):
+        self.allocations[key]=Allocation(tuple(capacity),tuple(semantic),int(staging_bytes))
 
     def observe(self,request,hits=None):
         self.requests+=1
-        return self.demand.observe(request,hits)
+        return self.demand.observe(request,hits) and (self.residency is None or not self.residency.measuring)
+
+    def serving_key(self,request,*,enabled=True,signature=None,minimum=(),capacity=None,cost=None):
+        """Metadata-only lookup; no admission, demand or access side effects."""
+        if not enabled:return None
+        if request in self.entries:return request
+        return None if signature is None else smallest_compatible(self.entries,signature(request),minimum,signature,capacity,cost)
 
     def resolve(self,request,admit,*,enabled=True,signature=None,minimum=(),capacity=None,cost=None,
                 prefer_admitted=False):
@@ -23,30 +36,55 @@ class ReplayCache:
         Training replacements wait for finish; forward-only adapters separately
         release victims according to their existing byte/count budgets.
         """
-        if enabled and admit and request not in self.entries and self.limit>0 and len(self.entries)>=self.limit and self.retirement is not None:
-            self.retirement.propose(request)
-        if not enabled or request in self.entries or signature is None:return request
-        key=smallest_compatible(self.entries,signature(request),minimum,signature,capacity,cost)
-        if key is not None and not (admit and (prefer_admitted or len(self.entries)<self.limit)):
-            self.compatible_hits+=1
-            return key
-        return request
+        self.approved=None
+        serving=self.serving_key(request,enabled=enabled,signature=signature,minimum=minimum,capacity=capacity,cost=cost)
+        manager=self.residency
+        if manager is not None:
+            manager.before(self,request,enabled=enabled,serving=serving)
+            if serving is not None:manager.proposals.add((self,serving))
+        try:
+            candidate=enabled and admit and request not in self.entries and self.limit>0
+            # Memory approval precedes abandoning compatible service or proposing
+            # local count replacement. A refusal preserves the serving graph.
+            if candidate and (manager is None or manager.allow_capture(self,request)):
+                self.approved=(request,self.demand.clock)
+                if len(self.entries)<self.limit or self.retirement is None:return request
+                self.retirement.propose(request)
+            if serving is not None:
+                self.compatible_hits+=int(serving!=request)
+                return serving
+            return request
+        finally:
+            if manager is not None and serving is not None:manager.proposals.discard((self,serving))
+
+    @property
+    def replay_allowed(self):return self.residency is None or not self.residency.active or self.residency.replay_allowed(self)
+
+    def allow_capture(self,key):
+        return self.residency is None or self.approved==(key,self.demand.clock)
 
     def captured(self):
+        if self.residency is not None:self.residency.capture_started(self)
         self.demand.captured();self.captures+=1
         return time.perf_counter()
 
     def capture_finished(self,started):
         elapsed=(time.perf_counter()-started)*1000
         self.capture_ms+=elapsed
+        if self.residency is not None:self.residency.capture_finished(self)
         return elapsed
 
     def accessed(self,key):
         self.replays+=1;self.demand.accessed(key)
+        if self.residency is not None:self.residency.accessed(self,key)
 
-    def finish(self,owner=lambda entry:entry[0]):
+    def finish(self,owner=None):
         if self.retirement is not None:
-            return self.retirement.finish(self.entries,self.demand,self.limit,owner)
+            if self.residency is not None:return self.residency.retire_count(self)
+            owner=owner or (lambda entry:self.resources(entry).owner)
+            removed=self.retirement.finish(self.entries,self.demand,self.limit,owner)
+            if removed and self.residency is not None:self.residency.dirty=True
+            return removed
         return False
 
     def reset(self):
@@ -57,4 +95,6 @@ class ReplayCache:
         Forward-only adapters must synchronize/copy outputs before calling.
         """
         self.entries.clear();self.demand.reset()
+        self.allocations.clear();self.approved=None
+        if self.residency is not None:self.residency.dirty=True
         if self.retirement is not None:self.retirement.pending=None

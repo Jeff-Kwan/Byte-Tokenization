@@ -1,4 +1,6 @@
 """Synthetic fusion-only comparison, with fixed masks and warmed CUDA replay."""
+from execution import memory_metrics
+
 import argparse,json,time,statistics
 from pathlib import Path
 import torch
@@ -38,12 +40,12 @@ def main():
    def step():graph.replay()
   for _ in range(20):step()
   torch.cuda.synchronize();warm=time.perf_counter()-setup
-  torch.cuda.reset_peak_memory_stats();events=[(torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)) for _ in range(100)]
+  memory_metrics.reset_peak_memory_stats();events=[(torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)) for _ in range(100)]
   start=time.perf_counter()
   for s,e in events:s.record();step();e.record()
   torch.cuda.synchronize();elapsed=time.perf_counter()-start
   ms=[s.elapsed_time(e) for s,e in events]
-  row=dict(batch=b,grad=grad,length=16384,coarse_capacity=4096,emission=.2,backend=a.backend,steps=100,warmup=20,setup_seconds=warm,mean_wall_ms=elapsed*10,median_stream_ms=statistics.median(ms),mean_stream_ms=statistics.mean(ms),peak_reserved_GiB=torch.cuda.max_memory_reserved()/2**30,peak_allocated_GiB=torch.cuda.max_memory_allocated()/2**30)
+  row=dict(batch=b,grad=grad,length=16384,coarse_capacity=4096,emission=.2,backend=a.backend,steps=100,warmup=20,setup_seconds=warm,mean_wall_ms=elapsed*10,median_stream_ms=statistics.median(ms),mean_stream_ms=statistics.mean(ms),peak_reserved_GiB=memory_metrics.max_memory_reserved()/2**30,peak_allocated_GiB=memory_metrics.max_memory_allocated()/2**30)
   results.append(row);(out/'report.json').write_text(json.dumps(results,indent=2)+'\n');print(json.dumps(row),flush=True)
   # Exit per workload: do not overlap retained autograd graph lifetimes.
   if grad:

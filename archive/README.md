@@ -32,3 +32,9 @@ archived tests at the restored import paths. The archived trainer copy imports
 `model.gdn`, `model.hierarchy`, `model.conv_unet` and `model.hybrid`, which now live
 under `archive/model/`, so it is reference material rather than a runnable entry
 point.
+
+## Research documentation
+
+Historical measurement and deleted-run reports are indexed in
+[docs/2026-12-02-cleanup/README.md](docs/2026-12-02-cleanup/README.md).
+Current execution guidance lives in [execution/README.md](../execution/README.md).

@@ -1,57 +1,71 @@
-# PG19 short protocol
+# PG19 training protocol
 
-Requested on 2026-11-30 for the new mixed-width baseline and subsequent objective
-experiments. Historical two-epoch launchers keep their original settings.
+Exact architecture/objective settings belong in each saved configuration and frozen
+source manifest. Configurations under `configs/` are named presets, not universal
+defaults. Earlier32/64/32 and two-epoch results are historical.
 
-| Setting | Value |
+| Setting | Current one-epoch protocol |
 |---|---|
-| Training duration | 1 epoch |
-| Byte context | 16,384 |
-| Batch | 16, no microbatching |
-| Bytes per optimizer step | 262,144 |
-| Optimizer | AdamW, weight decay 0.1 on all parameters |
-| Learning rate | Cosine from 0.001 at step 1 to 0.0001 at the final step |
-| LR warm-up | None |
-| Data | PG19 training split; shuffled full within-book windows |
-| Incomplete training windows/batches | Dropped, as in the prior PG19 protocol |
-| Evaluation | Full validation; deterministic p>=0.5 emission when gates exist |
-| Checkpoints | Replace weights.pt every 1,000 steps; no diagnostic snapshots |
-| Seed | 5678 |
+| Context / batch |16,384 bytes /16 windows; no microbatching |
+| Duration |1 epoch,42,792 complete optimizer batches after all-NUL filtering |
+| Optimizer |AdamW; decay0.1 on weights, zero on biases/norm parameters |
+| LR |Cosine1e-3 to1e-4; no warmup |
+| Data |Training split, shuffled full within-book windows; exclude all-NUL windows; drop incomplete windows/batches |
+| Evaluation |Full validation, retaining short book-tail windows; gate threshold p>=0.5 |
+| Seed |5678 |
+| Logging |Every200 steps plus first/final |
+| Checkpoints |Overwrite weights.pt every1,000 steps plus first/final; retained snapshots only when requested |
 
-The current baseline has widths 32/64/64/32, two heads and window 512 in all four
-SWA blocks, with normalized bias-free channel projections and final RMSNorm32.
-It has 143,872 parameters. The current corpus tiling yields 684,698 full windows;
-42,793 complete batches use 684,688 windows. This is slightly more corpus
-coverage than the older 32k-context tiling because fewer bytes are lost at book
-tails. Validation keeps the short final windows of every book.
+Current width experiments use four layers: SWA512 first/last and two causal global
+Flash/RoPE middle layers, with four heads. Widths128,256 and128→256→128 are supported.
+The hierarchy is `[1,2]+[1]`, mean-query Flex pooling and FiLM in these experiments.
+Independent G3 supplies one stochastic byte-NTP gradient route plus no-grad reward
+routes, exact per-window deduplication and predictive REINFORCE discount0.999.
+Efficiency modulation and confidence penalty are off. Other modes remain selectable.
 
-Launch: `bash experiments/train-pg19-mixed-width-1epoch.sh`.
-Output: `runs/pg19-16k/baseline-32-64-64-32-w512-1epoch/`.
+The current lambda0.1 squared penalty is
+`lambda * mean_window(mean_eligible_probability_within_window ** 2)`.
+The batch-global square used in earlier runs is removed; those results optimize a
+different objective. New three-scale runs use independent per-scale rates and weights; see
+[METHOD.md](METHOD.md). The already-running frozen128D diagnostic retains its
+original all-parameter decay and optimizer groups; this code correction does not
+migrate or restart it. Source bytes, including observed NUL windows,
+are unchanged. The penalty correction is not a demonstrated CUDA error700 fix.
 
-Training compiles the complete fixed-shape baseline and byte CE using
-`--compile-whole-baseline` (fullgraph=True, dynamic=False). This includes all
-RMSNorm and channel projections. Native per-region compilation and manual
-backbone replay are disabled; complete-step CUDA replay includes backward and AdamW. Validation uses the underlying model without the
-static whole-model wrapper; it can score different book-tail lengths. Input
-staging uses pinned buffers. Compilation setup is included in initial elapsed
-time; estimate steady training speed from later logged intervals.
+The latest diagnostic launcher starts from random initialization, retaining the
+same training settings but adding requested phase synchronization and per-window
+count/capacity journals. It saves optimizer/RNG with rolling checkpoints. Its
+runtime is not directly comparable to asynchronous runs. Read the run's status
+and evaluation artifacts for completion; a documentation snapshot is not live status.
 
-`--min-lr` defaults to 0 and `--weight-decay` defaults to 0.01, preserving historical
-callers; this launcher sets both explicitly.
+Static baselines compile/replay complete optimizer steps; hierarchy regions use
+the shared adaptive runtime. Integration, profiling and diagnostic commands are
+in [execution/README.md](../execution/README.md). Warm exact-config hierarchy
+optimizer steps near60% emission before requested large launches; memory failures
+are advisory warnings, not permission to reduce batch/G. Datasets and results stay
+out of Git. Use training for fitting and validation for model selection.
 
-The hierarchy uses `[1,2]+[1]`, widths32/64/32, attention-only channel pooling,
-a vanilla linear gate initialized to p=0.25, stochastic single-route byte NTP,
-independent G5 predictive REINFORCE with discount0.999, and0.5*mean(p)^2.
-Confidence penalty and efficiency modulation are disabled by default. Concat,
-FiLM and two-head four-slot FlexAttention fusion variants are implemented.
-Full one-epoch concat and FiLM runs and shorter pilots have completed;
-measurements remain under ignored `runs/pg19-16k/`.
+Current hierarchy presets choose a50% sampled emission compute ceiling. The
+ceiling applies per window across its G trajectories; accepted batch windows
+continue. Rejected windows receive only probability-squared regularization.
+Choose a ceiling above the intended compression operating point; adjust with
+`--emission-ceiling X` or disable with `none` at the risk of dense-outlier VRAM
+exhaustion. Validation has no compute rejection. See METHOD.md for exact loss
+normalization and multiscale behavior. All-NUL training exclusion counts/offsets
+are stored in training_filter.json; mixed NUL/text remains in training.
 
-`experiments/run-pg19-pilots-2k.sh` uses2,000 updates at constant LR1e-3,
-otherwise retaining the same batch, context, optimizer and seed. Its optional
-last200-update metric reports actual selected-route NTP, separately from
-full-group reward NLL. See [METHOD.md](METHOD.md) for details.
+The current16k tiling excludes21 all-NUL windows (344,064 bytes), leaving
+684,677 candidate windows. Mixed NUL/text windows remain. Older unfiltered runs
+used42,793 optimizer batches; filtered epochs use42,792 at B16.
 
 
-Logging is every 200 steps plus first/final; rolling checkpoints are every 1,000
-steps plus first/final. Full-step CUDA replay is enabled in the launcher.
+## Lean training metrics
+
+Normal training stays asynchronous: logs every200 steps plus first/final,
+checkpoints every1,000. Logs include NLL/gate summaries, interval wall time,
+compact replay counters, actual/padded coarse-token volume and cumulative ceiling
+statistics. Buffered `ceiling_events.jsonl` records skipped windows only, with
+step/row/source offset/book and triggering counts. Final totals go into
+`training-summary.json`. Heavy tracing, full token journals and phase fences
+remain opt-in debugging tools; detailed contracts are in the
+[execution README](../execution/README.md).

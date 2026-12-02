@@ -1,0 +1,27 @@
+"""Peak-counter ownership shared with occasional residency measurements."""
+import torch
+
+_peaks={}
+
+def _key(device=None):
+    if device is None:return torch.cuda.current_device()
+    if isinstance(device,int):return device
+    return torch.device(device).index if torch.device(device).index is not None else torch.cuda.current_device()
+
+def harvest(device=None):
+    key=_key(device);old=_peaks.get(key,(0,0))
+    pair=(torch.cuda.max_memory_allocated(device),torch.cuda.max_memory_reserved(device))
+    _peaks[key]=tuple(max(a,b) for a,b in zip(old,pair))
+    return pair
+
+def reset_segment(device=None):
+    harvest(device);torch.cuda.reset_peak_memory_stats(device)
+
+def reset_peak_memory_stats(device=None):
+    _peaks[_key(device)]=(0,0);torch.cuda.reset_peak_memory_stats(device)
+
+def max_memory_allocated(device=None):
+    harvest(device);return _peaks[_key(device)][0]
+
+def max_memory_reserved(device=None):
+    harvest(device);return _peaks[_key(device)][1]

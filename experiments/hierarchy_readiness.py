@@ -1,4 +1,6 @@
 """Prepared checks for the new PG19 hierarchy. GPU work requires an explicit command."""
+from execution import memory_metrics
+
 import argparse,json,time,statistics,traceback
 from pathlib import Path
 import numpy as np
@@ -115,7 +117,7 @@ def main():
             measured=a.check=='profile' and result['phases']
             sampler=NvmlSampler(interval=.05) if measured else None
             if sampler:sampler.start()
-            torch.cuda.synchronize();torch.cuda.reset_peak_memory_stats();began=time.perf_counter()
+            torch.cuda.synchronize();memory_metrics.reset_peak_memory_stats();began=time.perf_counter()
             events=[]
             for _ in range(count):
                 start,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
@@ -126,8 +128,8 @@ def main():
             times=[s.elapsed_time(e) for s,e in events]
             row=dict(probability=probability,steps=count,mean_wall_ms=(ended-began)*1000/count,
                 median_stream_ms=statistics.median(times),p95_stream_ms=float(np.quantile(times,.95)),
-                peak_allocated_GiB=torch.cuda.max_memory_allocated()/2**30,
-                peak_reserved_GiB=torch.cuda.max_memory_reserved()/2**30,
+                peak_allocated_GiB=memory_metrics.max_memory_allocated()/2**30,
+                peak_reserved_GiB=memory_metrics.max_memory_reserved()/2**30,
                 loss=float(last['loss']),gpu_utilization=window_average(samples,began,ended) if samples else None,
                 replay=graph.stats(),samples=samples)
             result['phases'].append(row);result['status']='running'
