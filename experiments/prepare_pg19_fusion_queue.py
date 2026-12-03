@@ -16,7 +16,20 @@ RUNS=(('baseline-2','pg19-baseline-128d-2swa.json'),
       ('flex','pg19-128d-fusion-flex.json'))
 
 
-def prepare(output):
+WIDE_RUNS=(
+    ('256d-baseline-2', 'pg19-comparison-256d-baseline-2.json'),
+    ('256d-baseline-4', 'pg19-comparison-256d-baseline-4.json'),
+    ('256d-film', 'pg19-comparison-256d-film.json'),
+    ('256d-bilinear', 'pg19-comparison-256d-bilinear.json'),
+    ('256d-flex', 'pg19-comparison-256d-flex.json'),
+    ('128-256-128-baseline-2', 'pg19-comparison-128-256-128-baseline-2.json'),
+    ('128-256-128-baseline-4', 'pg19-comparison-128-256-128-baseline-4.json'),
+    ('128-256-128-film', 'pg19-comparison-128-256-128-film.json'),
+    ('128-256-128-bilinear', 'pg19-comparison-128-256-128-bilinear.json'),
+    ('128-256-128-flex', 'pg19-comparison-128-256-128-flex.json'),
+)
+
+def prepare(output, runs=None):
     output=output.resolve();output.mkdir(parents=True,exist_ok=False)
     source=output/'source';source.mkdir();hashes={}
     for directory in ('cuda_runtime','model','experiments'):
@@ -27,7 +40,7 @@ def prepare(output):
             dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(path,dest)
             hashes[str(relative)]=hashlib.sha256(dest.read_bytes()).hexdigest()
     configs=output/'configs';configs.mkdir();entries=[]
-    for index,(name,preset) in enumerate(RUNS,1):
+    for index,(name,preset) in enumerate(RUNS if runs is None else runs,1):
         c=json.loads((ROOT/'configs'/preset).read_text())
         c['filter_all_nul_windows']=True
         c['output']=str(output/f'{index:02d}-{name}')
@@ -55,10 +68,11 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output',type=Path)
     p.add_argument('--manifest',type=Path,help='use an already prepared frozen queue')
+    p.add_argument('--wide',action='store_true',help='prepare the ten 256D/128-256-128 baseline and fusion runs')
     p.add_argument('--launch',action='store_true',help='explicitly start serial training in tmux')
     args=p.parse_args()
     if args.manifest and args.output:p.error('choose --manifest or --output')
-    manifest=args.manifest or prepare(args.output or ROOT/'runs/pg19-16k'/('comparison128-queue-'+datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')))
+    manifest=args.manifest or prepare(args.output or ROOT/'runs/pg19-16k'/('comparison128-queue-'+datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')), WIDE_RUNS if args.wide else None)
     print('Prepared manifest:',manifest.resolve())
     if args.launch:launch(manifest)
 

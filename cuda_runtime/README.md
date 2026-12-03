@@ -25,10 +25,8 @@ shape compatibility, resources and dependencies.
 
 ## Environment
 
-The project uses PyTorch 2.15.0+cu132. Keep the default
-`TORCH_CUBLAS_WORKSPACE_CACHE=0`; enabling the legacy stream cache reintroduces
-unsafe workspace-lifetime behavior. Backend ownership guards address separate
-Inductor cleanup contracts and require review when upgrading PyTorch.
+Use PyTorch 2.15.0+cu132 with `TORCH_CUBLAS_WORKSPACE_CACHE` unset or zero.
+Backend ownership guards require review when upgrading PyTorch.
 
 ## Integration contracts
 
@@ -81,6 +79,23 @@ compatible graph. Recent exact requests only break recency ties; they cannot
 displace a graph actively serving other requested shapes. Shared pressure uses
 the most recent access within each dependency closure and still protects live owners.
 
+Optional eviction has one additional veto: if a graph in the proposed victim
+closure has strictly greater componentwise capacity than the challenger and had
+an exact request in its region's last 64 calls, veto that decision
+without changing admission counts or the capture clock. Requested keys,
+not compatible serving accesses, drive the veto, so a large graph can age out
+while serving smaller requests. The check is constant-time per closure member,
+using a bounded deque/dictionary; it adds no coverage scans or cost model and runs
+before eviction synchronization/collection. Existing 4-in-32 admission, 64-call
+capture cooldown, memory-refusal backoff and mandatory headroom reclamation remain.
+
+Repeated recent-request vetoes are remembered at `ReplayCache.observe`, alongside
+the capture cooldown. This early gate checks only the known victim's presence,
+capacity and request clock; it clears when that victim is removed or no longer
+recently required. It does not reset admission counts or capture timing. Full-cache
+victims are also checked before memory approval. This avoids repeating forecasts,
+allocator inventory and victim planning for an already vetoed admission.
+
 Shared pressure reclaims eligible dependency closures across caches. Native
 complete-step headroom, capture transient workspace and retained graph residency
 are distinct requirements. Ordinary allocator reserve can be reused; graph-private
@@ -129,13 +144,6 @@ no separate pending-calibration flag. `ReplayCache` owns scheduling counters; mo
 computation, padding and retained buffers. Optional capture journals live in
 `diagnostics.capture_journal`; run provenance lives in `experiments.tools.provenance`.
 
-Simplification check (PyTorch 2.15 / RTX 5090): matched 128D `[1,2]+[1]`,
-FiLM, Flex pooling, G3, B16/T16384, real PG19 windows, LR0 AdamW, 320 warmup
-and 100 measured steps, without tracing/logging/checkpoints. Before/after:
-40.39/40.52 ms per step (+0.3%), 1.56 GiB peak allocated and 7.78 GiB peak
-reserved in both. Short-window NVML utilization was 98.6%/92.8%; step time is
-unchanged within this single comparison, but this is not a utilization guarantee.
-
 ## PyTorch 2.15 native runtime APIs
 
 Private reservation uses `memory_stats_as_nested_dict()` per-pool counters.
@@ -163,31 +171,10 @@ unconditionally after every victim.
 The journal uses removable native lifecycle hooks. Replay-end is an enqueue
 notification, **not GPU completion**, and never authorizes retirement.
 
-Quick controls: 27 CPU checks passed in 5.55s. Tiny native GPU controls matched
-outputs, input/parameter gradients and own-gradient AdamW states exactly, including
-unused/frozen parameters, retained backward, pool accounting and lifecycle hooks.
-No full hierarchy compiler matrix, long stress or training was run for this change.
-
-Two candidates were evaluated rather than made into permanent alternatives:
-
-- Shared serial reward-style pools passed arbitrary-order replay with copied
-  outputs. A single three-shape synthetic case reduced private reservation from
-  42 to 22 MiB, but after keeping only the small graph, independent pools shrank
-  to 2 MiB while the shared pool retained 22 MiB. Keep independent reward pools
-  so sparse demand can release dense-regime residency without flushing all graphs.
-- Native module capture passed tiny gradient/optimizer checks but reproduced
-  an AccumulateGrad stream-mismatch warning. Native replay retains original
-  forward outputs and thus capture-stream parameter gradient nodes. Detaching
-  the captured non-view output removed the warning with identical updates,
-  confirming the cause; in-place detachment cannot handle encoder output views.
-  Keep storage-sharing detached parameter leaves, avoiding private closure edits
-  or additional output copies. Native module capture needs an upstream fix that
-  detaches retained outputs after backward capture before replacing this path.
-
-The pool comparison measured 100 serialized replay/output-copy calls at the end:
-0.0376/0.0284 ms host time for independent/shared pools. This is a tiny allocation
-experiment, not a hierarchy speedup claim. Native source and
-[pool-sharing semantics](https://docs.pytorch.org/docs/2.15/notes/cuda.html#sharing-memory-across-captures)
-were checked against the installed 2.15 runtime.
-
 Put one-off runtime checks and debugging reproductions in [`tmp/`](../tmp/README.md). Keep reusable diagnostics in `diagnostics/` and remove scratch files when finished.
+
+Capture uses independent per-entry reward pools and storage-sharing detached
+parameter leaves. For experimental evidence and migration findings, see
+[PyTorch 2.15 runtime controls](../docs/reports/PYTORCH_215_RUNTIME_CONTROLS.md).
+Replay-turnover investigations and timing comparisons are in
+[the turnover report](../docs/reports/REPLAY_CAPTURE_TURNOVER.md).

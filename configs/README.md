@@ -15,6 +15,7 @@ Saved input presets, not run results. Load training settings through
 | `pg19-128d-fusion-co-modulation.json` | Co-modulation fusion comparison preset |
 | `pg19-128d-fusion-flex.json` | Flex fusion comparison preset |
 | `pg19-128d-fusion-film-confidence.json` | FiLM with confidence penalty |
+| `pg19-comparison-256d-*.json`, `pg19-comparison-128-256-128-*.json` | Ten-run baseline/fusion comparison presets |
 | `hg38-hyenadna.json` | Pinned upstream hg38 source/data provenance and preparation settings |
 
 Presets reproduce named settings rather than defining every future experiment's
@@ -25,3 +26,10 @@ canonical two-scale settings. Presets and new run configs use the canonical fiel
 there is one adaptive replay policy rather than a selectable historical policy.
 
 Put disposable configuration drafts and conversion scripts in [`tmp/`](../tmp/README.md); only maintained presets belong here.
+
+The ten-run wide comparison queue is prepared with
+`python -m experiments.prepare_pg19_fusion_queue --wide --output runs/pg19-16k/NAME`.
+Order: 256D then 128-256-128; each has [2], [4], FiLM, bilinear co-modulation, Flex.
+Hierarchy settings: G3, dedup on, emission penalty 0.1, no confidence penalty.
+The [2] ablations retain only the two outer SWA layers (256D or 128D respectively).
+Preparation never launches without `--launch`; no automatic load checks run.

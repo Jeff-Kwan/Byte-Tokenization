@@ -87,6 +87,7 @@ class ResidencyManager:
         self.native_origin = None
         self.operating_features = {}
         self.boundary_capture_need = 0
+        self.boundary_admission = None
         self.step_clock = 0
 
         # Measured complete-step, region and capture requirements.
@@ -148,7 +149,7 @@ class ResidencyManager:
         self.measuring=self.calibrating
         self.execution={};self.phase_names={};self.operating_features={}
         self.step_changed=False;self.current.clear();self.features={};self.phase=None;self.segments=[];self.native_origin=None
-        self.boundary_capture_need=0
+        self.boundary_capture_need=0;self.boundary_admission=None
         if self.measuring:self.memory.reset_segment()
 
     def begin_chunk(self):
@@ -429,8 +430,9 @@ class ResidencyManager:
             disposable={pool for pool,tokens in owners.items() if tokens<=eligible}
             credit=sum(s['total_size'] for s in self.snapshot if tuple(s['segment_pool_id']) in disposable)
             return self._available(exact=True)+credit>=needed
-        fits=self.ensure(needed,required=False,context=dict(path='capture',region=name,capacity=size,
+        fits=self.ensure(needed,required=False,admission=(cache,key),context=dict(path='capture',region=name,capacity=size,
             remaining_bytes=remaining,transient_bytes=forecast,retained_bytes=retained,ordinary_live_bytes=ordinary_live))
+        if not fits and getattr(self,'eviction_veto',False):return False
         if not fits:
             self.capture_deferrals+=1;self.boundary_pressure=True
             self.deferred[cache]=(token,cache.demand.clock)
@@ -439,7 +441,8 @@ class ResidencyManager:
             # Don't evict for a forecast that cannot fit even without caches.
             future=max(forecast or 0,retained+full)+allocation.staging_bytes
             capacity=getattr(self.memory,'capacity',lambda:float('inf'))()
-            if future+self.native_base_ordinary<=capacity:self.boundary_capture_need=max(self.boundary_capture_need,future)
+            if future+self.native_base_ordinary<=capacity and future>self.boundary_capture_need:
+                self.boundary_capture_need=future;self.boundary_admission=(cache,key)
         elif forecast is None:self.unknown_captures+=1
         return fits
 
@@ -537,6 +540,26 @@ class ResidencyManager:
             self.memory.collect();self._refresh()
         return ordered
 
+    @staticmethod
+    def _veto_recent(closure,admission):
+        if admission is None:return False
+        victims=[(cache,key) for cache,key in closure
+                 if cache.exceeds_capacity(key,*admission) and cache.demand.was_required(key)]
+        if not victims:return False
+        admission[0].remember_veto(admission[1],victims)
+        return True
+
+    def count_replacement_vetoed(self,cache,key):
+        """A full cache must evict: check that victim before memory forecasting."""
+        entries=self._entries()
+        for victim in cache.demand.eviction_order(cache.entries):
+            closure=self._closure((cache,victim),entries)
+            # This is a completed-step proposal: current serving/proposal pins
+            # expire there. Live autograd owners still cannot be retired.
+            if not any(getattr(self._resource_owner(*entries[t]),'in_use',False) for t in closure):
+                return self._veto_recent(closure,(cache,key))
+        return False
+
     def finish_counts(self):
         """Drain all pending count replacements in one completed-step transaction.
 
@@ -553,7 +576,7 @@ class ResidencyManager:
         if self._recent_shortage(key,0):
             self.pressure_skips+=1
             return False
-        self._quiesce();entries=self._entries();selected=set()
+        entries=self._entries();selected=set();vetoed=set()
         for cache in pending:
             # A previously chosen producer closure may already free this cache.
             if sum((cache,key) not in selected for key in cache.entries)<cache.limit:
@@ -563,23 +586,27 @@ class ResidencyManager:
                 if (cache,candidate) in selected:continue
                 closure=self._closure((cache,candidate),entries)
                 if self._protected(closure,entries):continue
+                if self._veto_recent(selected|closure,(cache,cache.retirement.pending)):
+                    vetoed.add(cache);break
                 selected|=closure
                 cache.retirement.pending=None
                 break
             else:cache.retirement.blocked+=1
-        if selected:self._release_closure(entries,selected)
+        if selected:
+            self._quiesce();entries=self._entries()
+            self._release_closure(entries,selected)
         # Shared closures may satisfy later requests even when their own oldest
         # candidate was protected. Do not retain obsolete replacement requests.
         blocked=[]
         for cache in pending:
             if len(cache.entries)<cache.limit:cache.retirement.pending=None
-            elif cache.retirement.pending is not None:blocked.append(cache)
+            elif cache.retirement.pending is not None and cache not in vetoed:blocked.append(cache)
         if blocked:
             context=dict(path='count_replacement',requests=[(c.residency_name,repr(c.retirement.pending)) for c in blocked])
             self._shortage(self._pressure_key(0,False,context),0,float('-inf'),0)
         return bool(selected)
 
-    def trim(self,cache,*,limit=None,byte_budget=None,footprint=lambda:0,incoming=0,keep=()):
+    def trim(self,cache,*,limit=None,byte_budget=None,footprint=lambda:0,incoming=0,keep=(),admission=None):
         """Reclaim a cache's local excess with one safe synchronization.
 
         Local limits concern disposable cache residency, not hardware capacity.
@@ -593,6 +620,16 @@ class ResidencyManager:
             return len(cache.entries)>limit or (byte_budget is not None and footprint()+incoming>byte_budget)
         if not excessive():return True
         if set(cache.entries)<=keep:return False
+        if admission is not None:
+            entries=self._entries()
+            for key in cache.demand.eviction_order(cache.entries):
+                if key in keep:continue
+                closure=self._closure((cache,key),entries)
+                if any(c is cache and k in keep for c,k in closure):continue
+                pinned={t for t in closure if self._resource_owner(*entries[t]) is not None}
+                if self._protected(pinned,entries):continue
+                if self._veto_recent(closure,admission):return False
+                break
         self._quiesce();entries=self._entries()
         for candidate in cache.demand.eviction_order(cache.entries):
             if not excessive():break
@@ -603,10 +640,22 @@ class ResidencyManager:
             # completes at the single synchronization above.
             pinned={t for t in closure if self._resource_owner(*entries[t]) is not None}
             if self._protected(pinned,entries):continue
+            if self._veto_recent(closure,admission):return False
             self._release_closure(entries,closure)
         return not excessive()
 
-    def ensure(self,needed,required=True,context=None):
+    def _oldest_closure(self,entries):
+        eligible=[]
+        for token,(r,entry) in entries.items():
+            closure=self._closure(token,entries)
+            if self._protected(closure,entries):continue
+            rank=(max(self.access.get(t,-1) for t in closure),
+                  any(t[1] in entries[t][0].cache.demand.recent for t in closure),len(closure))
+            eligible.append((rank,closure))
+        return min(eligible,key=lambda item:item[0])[1] if eligible else None
+
+    def ensure(self,needed,required=True,context=None,admission=None):
+        self.eviction_veto=False
         self.ensure_clock+=1
         if self.dirty:self._refresh()
         available=self._available()
@@ -616,23 +665,22 @@ class ResidencyManager:
         bound=available
         self._refresh();available=self._available(exact=True)
         if available>=needed:return True
+        # The veto needs only CPU request clocks; run it before quiescence/GC.
+        if admission is not None:
+            closure=self._oldest_closure(self._entries())
+            if closure is not None and self._veto_recent(closure,admission):
+                self.eviction_veto=True
+                return False
         # Reclamation is an explicit quiescent event, not a per-hit operation.
         self._quiesce();available=self._available(exact=True)
         entries=self._entries()
         while available<needed and entries:
-            eligible=[]
-            for token,(r,entry) in entries.items():
-                closure=self._closure(token,entries)
-                if self._protected(closure,entries):continue
-                # Reading borrowed buffers accesses the producer too. Rank a
-                # dependency closure by its hottest member, preferring a leaf
-                # on ties, so a hot shared producer cannot flush its consumers.
-                rank=(max(self.access.get(t,-1) for t in closure),
-                      any(t[1] in entries[t][0].cache.demand.recent for t in closure),len(closure))
-                eligible.append((rank,token,closure))
-            del entry
-            if not eligible:break
-            _,victim,closure=min(eligible,key=lambda item:item[0]);before=available
+            closure=self._oldest_closure(entries)
+            if closure is None:break
+            before=available
+            if self._veto_recent(closure,admission):
+                self.eviction_veto=True
+                return False
             ordered=self._release_closure(entries,closure);available=self._available(exact=True)
             self.reclaims+=len(ordered)
             self.events.append(dict(kind='reclaim',context=context,required_bytes=needed,available_before=before,available_after=available,
@@ -670,7 +718,11 @@ class ResidencyManager:
         changed=self.measuring or self.step_changed or self.boundary_pressure
         self.active=False;self.calibrating=False;self.measuring=False;self.current.clear();self.boundary_pressure=False
         # No snapshots/mem_get_info on steady replay hits or ordinary boundaries.
-        if changed:self.ensure(max(self._full_envelope(),self.boundary_capture_need),required=False)
+        if changed:
+            native=self._full_envelope()
+            self.ensure(native)
+            if self.boundary_capture_need>native:
+                self.ensure(self.boundary_capture_need,required=False,admission=self.boundary_admission)
         # Demand-history turnover alone does not require calibration. Native
         # misses measure new capacity in place; forecasts and pressure-driven
         # reclamation continue to reserve the rest of the optimizer step.

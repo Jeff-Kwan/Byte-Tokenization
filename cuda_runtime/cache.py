@@ -31,14 +31,34 @@ class ReplayCache:
         self.capture_ms=0.
         self.residency=None
         self.allocations={};self.approved=None
+        self.eviction_vetoes={}
         self.resources=resources or (lambda entry:Resources(owner=entry))
 
     def describe(self,key,capacity,semantic=(),staging_bytes=0):
         self.allocations[key]=Allocation(tuple(capacity),tuple(semantic),int(staging_bytes))
 
+    def exceeds_capacity(self,key,other,request):
+        have=self.allocations.get(key);need=other.allocations.get(request)
+        if have is None or need is None:return False
+        a,b=have.capacity,need.capacity
+        return len(a)==len(b) and all(x>=y for x,y in zip(a,b)) and any(x>y for x,y in zip(a,b))
+
     def observe(self,request,hits=None):
         self.requests+=1
-        return self.demand.observe(request,hits) and (self.residency is None or not self.residency.measuring)
+        admitted=self.demand.observe(request,hits)
+        if not admitted:return False
+        # Same early gate as the cooldown. Recheck only clocks/capacities of
+        # the known victim, not allocator snapshots or a new eviction plan.
+        victims=self.eviction_vetoes.get(request,())
+        if any(key in cache.entries and cache.exceeds_capacity(key,self,request)
+               and cache.demand.was_required(key) for cache,key in victims):return False
+        self.eviction_vetoes.pop(request,None)
+        return self.residency is None or not self.residency.measuring
+
+    def remember_veto(self,request,victims):
+        self.eviction_vetoes[request]=tuple(victims)
+        if len(self.eviction_vetoes)>32:
+            self.eviction_vetoes={k:v for k,v in self.eviction_vetoes.items() if k in self.demand.recent}
 
     def serving_key(self,request,*,enabled=True,signature=None,minimum=(),capacity=None,cost=None):
         """Metadata-only lookup; no admission, demand or access side effects."""
@@ -65,7 +85,8 @@ class ReplayCache:
                 # A deferred count replacement cannot capture on this call.
                 # Preview feasibility without reclaiming another region's graphs.
                 if full:
-                    if manager is None or manager.allow_capture(self,request,reserve=False):
+                    if manager is None or (not manager.count_replacement_vetoed(self,request)
+                                           and manager.allow_capture(self,request,reserve=False)):
                         self.retirement.propose(request)
                 elif manager is None or manager.allow_capture(self,request):
                     self.approved=(request,self.demand.clock)
@@ -132,5 +153,6 @@ class ReplayCache:
         """
         self.entries.clear();self.demand.reset()
         self.allocations.clear();self.approved=None
+        self.eviction_vetoes.clear()
         if self.residency is not None:self.residency.dirty=True
         if self.retirement is not None:self.retirement.pending=None

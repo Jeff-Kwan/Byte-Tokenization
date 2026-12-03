@@ -5,6 +5,8 @@ supply shapes, resources and dependencies to generic `cuda_runtime/` machinery.
 
 | Module | Responsibility |
 | --- | --- |
+| `execution.py` | Shared training/profiling execution selection and lifecycle |
+| `routed_execution.py` | Route planning, metadata transfer and ceiling padding |
 | `backbone_graph.py` | Hierarchy coordinator and no-grad reward replay |
 | `region_graph.py` | Encoder/gate, pooling preparation, selected NTP and joint-loss replay |
 | `policy_graph.py` | Sampling transforms, ceiling masks and route layout; RNG draws remain outside capture |

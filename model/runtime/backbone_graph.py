@@ -57,23 +57,30 @@ class RewardGraphs:
                   if len(key[0][i])>3}
         return cache_footprint(self.graphs,borrowed)
 
-    def _trim(self,*,limit=None,incoming=0,keep=()):
+    def _trim(self,*,limit=None,incoming=0,keep=(),admission=None):
         manager=self.cache.residency
         footprint=lambda:self.cache_footprint()['total_bytes']
         if manager is not None:
             return manager.trim(self.cache,limit=limit,byte_budget=self.byte_budget,
-                                footprint=footprint,incoming=incoming,keep=keep)
+                                footprint=footprint,incoming=incoming,keep=keep,admission=admission)
         # Standalone forward-only use has no other registered caches/dependencies.
         limit=self.max_shapes if limit is None else limit
         keep=set(keep)
         if len(self.graphs)<=limit and (self.byte_budget is None or footprint()+incoming<=self.byte_budget):return
+        if admission is not None:
+            victim=next((k for k in self.demand.eviction_order(self.graphs) if k not in keep),None)
+            if victim is not None and self.cache.exceeds_capacity(victim,*admission) and self.demand.was_required(victim):
+                admission[0].remember_veto(admission[1],((self.cache,victim),));return False
         torch.cuda.synchronize()
         for victim in self.demand.eviction_order(self.graphs):
             if len(self.graphs)<=limit and (self.byte_budget is None or footprint()+incoming<=self.byte_budget):break
-            if victim not in keep:self._release(victim);self.cache.evictions+=1
+            if victim not in keep:
+                if admission is not None and self.cache.exceeds_capacity(victim,*admission) and self.demand.was_required(victim):
+                    admission[0].remember_veto(admission[1],((self.cache,victim),));return False
+                self._release(victim);self.cache.evictions+=1
         gc.collect();torch.cuda.empty_cache()
 
-    def _reserve_for(self,rows,slots):
+    def _reserve_for(self,rows,slots,key):
         estimate=0
         if self.graphs:
             from cuda_runtime.accounting import private_pool_reserved,graph_pools
@@ -83,10 +90,10 @@ class RewardGraphs:
             retained=sum(reserved.get(pool,0) for pool in graph_pools((self.graphs[nearest].graph,)))
             estimate=retained*rows/old_rows*max(1.,slots/max(1,old_slots))
         before=self.cache_footprint()['total_bytes']
-        self._trim(limit=self.max_shapes-1,incoming=estimate)
+        fits=self._trim(limit=self.max_shapes-1,incoming=estimate,admission=(self.cache,key))
         self.last_budget_decision=dict(reason='admit_for_measurement',budget_bytes=self.byte_budget,
             resident_bytes_before=before,estimated_candidate_pool_bytes=estimate)
-        return len(self.graphs)<self.max_shapes
+        return fits is not False and len(self.graphs)<self.max_shapes
 
     @staticmethod
     def _signature(k):
@@ -188,7 +195,7 @@ class RewardGraphs:
         if not self.cache.replay_allowed:return ordinary()
         was_cached = key in self.graphs
         if key not in self.graphs and capture_admit and self.cache.allow_capture(key):
-            if not self._reserve_for(target_rows,slots):
+            if not self._reserve_for(target_rows,slots,key):
                 serving=self.cache.serving_key(request_key,signature=self._signature,
                     minimum=(count,slots),capacity=self._capacity,cost=self._cost)
                 if serving is not None:return replay(serving,hit=True)
@@ -223,7 +230,7 @@ class RewardGraphs:
             # Finish candidate measurement before unrelated budget retirements.
             self.cache.capture_finished(capture_started)
             # Enforce measured retained cache cost, never total GPU usage.
-            self._trim(keep=(key,))
+            self._trim(keep=(key,),admission=(self.cache,key))
             footprint=self.cache_footprint()
             self.last_budget_decision=dict(reason='retained',budget_bytes=self.byte_budget,**footprint)
             if self.byte_budget is not None and footprint['total_bytes']>self.byte_budget:

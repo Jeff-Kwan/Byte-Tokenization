@@ -96,3 +96,7 @@ Use [`tmp/`](tmp/README.md) for temporary scripts, checks and reproductions;
 remove them when finished. Keep maintained functionality in its owning package,
 and promote a useful temporary tool there rather than importing from `tmp/`.
 Generated logs, plots, checkpoints and probe caches belong in ignored `runs/`.
+
+READMEs describe repository structure, module inventories and usage. Keep
+measurements, validation outcomes and investigation findings in
+[`docs/reports/`](docs/reports/README.md).

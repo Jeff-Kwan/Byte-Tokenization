@@ -29,6 +29,8 @@ class BucketDemand:
         self.history_size = history_size
         self.cooldown = cooldown
         self.recent = deque(maxlen=history_size)
+        self.required = {}
+        self.required_calls = deque()
         self.access = {}
         self.clock = 0
         self.last_capture = -cooldown
@@ -38,8 +40,15 @@ class BucketDemand:
         if not 1 <= hits <= self.history_size:
             raise ValueError("admission hits must fit the history window")
         self.clock += 1
+        if len(self.required_calls)==64:
+            old,clock=self.required_calls.popleft()
+            if self.required.get(old)==clock:self.required.pop(old,None)
+        self.required_calls.append((key,self.clock));self.required[key]=self.clock
         self.recent.append(key)
         return self.recent.count(key) >= hits and self.clock - self.last_capture >= self.cooldown
+
+    def was_required(self,key):
+        return key in self.required
 
     def accessed(self, key):
         self.access[key] = self.clock
@@ -66,7 +75,7 @@ class BucketDemand:
         self.access.pop(key, None)
 
     def reset(self):
-        self.recent.clear()
+        self.recent.clear();self.required.clear();self.required_calls.clear()
         self.access.clear()
         self.clock = 0
         self.last_capture = -self.cooldown

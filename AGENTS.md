@@ -8,6 +8,7 @@
 
 - Keep the repository clean and remove temporary files when finished.
 - Keep datasets and run artifacts out of Git.
+- Keep results in /docs/reports, not READMEs.
 
 ## Experimental Methodology
 

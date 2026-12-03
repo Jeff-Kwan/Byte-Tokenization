@@ -53,3 +53,10 @@ remain repository tools and are not part of frozen training snapshots.
 `data.training_windows` is the shared within-book/tail/NUL selection policy.
 
 Temporary launch scripts and development checks belong in [`tmp/`](../tmp/README.md). Keep reusable orchestration here and generated run artifacts in `runs/`.
+
+The ten-run wide comparison queue is prepared with
+`python -m experiments.prepare_pg19_fusion_queue --wide --output runs/pg19-16k/NAME`.
+Order: 256D then 128-256-128; each has [2], [4], FiLM, bilinear co-modulation, Flex.
+Hierarchy settings: G3, dedup on, emission penalty 0.1, no confidence penalty.
+The [2] ablations retain only the two outer SWA layers (256D or 128D respectively).
+Preparation never launches without `--launch`; no automatic load checks run.

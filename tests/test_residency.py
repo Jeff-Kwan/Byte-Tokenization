@@ -55,6 +55,7 @@ def test_count_and_pressure_retirement_use_actual_compatible_service_recency():
         mem=Memory();manager=ResidencyManager(mem)
         cache=register(manager,mem,'r',{40:(object(),),20:(object(),)})
         cache.limit=2
+        for k in (10,20,40):cache.describe(k,(1,k))
         for _ in range(4):
             cache.observe(20)
             cache.accessed(40)
@@ -63,7 +64,9 @@ def test_count_and_pressure_retirement_use_actual_compatible_service_recency():
             assert manager.ensure(90)
         else:
             cache.observe(10);cache.retirement.propose(10)
-            assert manager.finish_counts()
+            assert not manager.finish_counts()
+            assert set(cache.entries)=={20,40} and cache.demand.recent.count(10)==1
+            continue
         assert list(cache.entries)==[40]
         assert cache.evictions==1
 
@@ -283,11 +286,11 @@ def test_standalone_cache_uses_shared_retirement_and_preserves_live_backward(mon
     manager=cache.residency
     assert isinstance(manager,ResidencyManager) and not manager.active
     assert manager.calibration_steps==0 and cache.retirement.blocked==1
-    assert not cache.finish() and mem.syncs==1
+    assert not cache.finish() and mem.syncs==0
     held.sum().backward();del held
     assert cache.finish() and not cache.entries and cache.evictions==1
     assert cache.residency is manager and manager.calibration_steps==0
-    assert not cache.finish() and mem.syncs==2
+    assert not cache.finish() and mem.syncs==1
 
 
 def test_full_cache_proposal_does_not_reclaim_another_region():
@@ -312,3 +315,64 @@ def test_full_cache_proposal_does_not_reclaim_another_region():
     manager.begin_step();admit=selected.observe(20)
     assert selected.resolve(20,admit,**lookup)==20 and selected.allow_capture(20)
     assert reward.entries and manager.reclaims==0
+
+
+def test_recent_requirement_veto_preserves_admission_without_gc_and_not_mandatory():
+    mem=Memory();m=ResidencyManager(mem)
+    victim=register(m,mem,'victim',{40:(object(),)})
+    incoming=register(m,mem,'incoming',{})
+    victim.describe(40,(1,40));incoming.describe(20,(1,20))
+    victim.observe(40)
+    for _ in range(4):incoming.observe(20)
+    assert not m.ensure(90,required=False,admission=(incoming,20))
+    assert victim.entries and incoming.demand.recent.count(20)==4
+    assert mem.syncs==0 and m.reclaims==0
+    # Mandatory headroom is unchanged and may retire recent graphs.
+    assert m.ensure(90) and not victim.entries
+
+
+def test_recent_veto_checks_dependency_closure():
+    a=ReplayCache(2);b=ReplayCache(2);incoming=ReplayCache(2)
+    b.describe('consumer',(8,));incoming.describe('new',(4,))
+    b.observe('consumer')
+    for _ in range(4):incoming.observe('new')
+    assert ResidencyManager._veto_recent({(a,'producer'),(b,'consumer')},(incoming,'new'))
+    assert incoming.demand.recent.count('new')==4
+
+
+def test_recent_veto_only_for_strictly_larger_capacity():
+    a=ReplayCache(2);incoming=ReplayCache(2)
+    incoming.describe('new',(16,16384,4096))
+    for capacity,expected in [((16,16384,8192),True),((16,16384,4096),False),
+                              ((16,16384,2048),False),((8,16384,8192),False)]:
+        a.describe('old',capacity);a.observe('old')
+        assert ResidencyManager._veto_recent({(a,'old')},(incoming,'new'))==expected
+
+
+def test_full_cache_recent_veto_precedes_all_memory_forecasting():
+    mem=Memory();m=ResidencyManager(mem)
+    c=register(m,mem,'r',{40:(object(),)})
+    c.limit=1;c.describe(40,(1,40));c.describe(20,(1,20));c.observe(40)
+    def forbidden(*args,**kwargs):raise AssertionError('veto must precede memory approval')
+    m.allow_capture=forbidden
+    for _ in range(4):admit=c.observe(20)
+    assert c.resolve(20,admit,signature=lambda k:(),minimum=(20,),capacity=lambda k:(k,),cost=lambda k:k)==40
+    assert c.retirement.pending is None and mem.syncs==0 and mem.queries==0
+    assert c.demand.recent.count(20)==4
+
+
+def test_known_recent_veto_is_an_early_clock_gate_and_expires():
+    m=ResidencyManager(Memory())
+    victim=register(m,m.memory,'victim',{40:(object(),)})
+    incoming=register(m,m.memory,'incoming',{})
+    victim.describe(40,(1,40));incoming.describe(20,(1,20));victim.observe(40)
+    for _ in range(4):incoming.observe(20)
+    assert m._veto_recent({(victim,40)},(incoming,20))
+    m.allow_capture=lambda *a,**k:(_ for _ in ()).throw(AssertionError('no memory approval'))
+    for _ in range(4):assert not incoming.observe(20)
+    assert incoming.demand.recent.count(20)==8  # No count reset.
+    for _ in range(64):victim.observe(10)
+    assert incoming.observe(20)
+    victim.observe(40);m._veto_recent({(victim,40)},(incoming,20))
+    victim.entries.clear()
+    assert incoming.observe(20)  # Retirement invalidates the remembered victim.

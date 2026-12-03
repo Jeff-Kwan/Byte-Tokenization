@@ -50,3 +50,13 @@ def test_compatible_service_counts_as_use_and_old_regimes_can_return():
 @pytest.mark.parametrize('kwargs',[dict(admission_hits=0),dict(admission_hits=33),dict(cooldown=-1)])
 def test_invalid_settings(kwargs):
     with pytest.raises(ValueError):BucketDemand(**kwargs)
+
+
+def test_recent_requirement_veto_expires_without_changing_admission():
+    p=BucketDemand(cooldown=0)
+    p.observe('victim')
+    for _ in range(63):p.observe('candidate')
+    assert p.was_required('victim') and p.recent.count('candidate')==32
+    assert p.observe('candidate')
+    assert not p.was_required('victim')
+    assert p.recent.count('candidate')==32

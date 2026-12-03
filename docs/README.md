@@ -13,7 +13,9 @@ to the root.
 Reports may summarize and link to generated evidence. Raw logs, checkpoints,
 probe caches and other run artifacts remain under ignored `runs/`.
 
-Directory usage and code inventories belong in the corresponding directory README.
+Directory purpose, navigation, code inventories and usage belong in the
+corresponding directory README. Put measured performance, validation outcomes
+and investigation findings in `reports/`, not in READMEs.
 
 Start with `model/README.md` for model organization, `cuda_runtime/README.md` for
 execution contracts, and the `analysis/`, `profiling/`, `diagnostics/` and

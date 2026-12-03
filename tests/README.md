@@ -59,12 +59,7 @@ is a correctness control, not a full-size capacity or performance guarantee.
 The standalone load investigation remains `diagnostics.stress_training`, run
 only when directly requested.
 
-Verified after simplification on PyTorch 2.15.0 / RTX 5090: **73 CPU checks
-in 13.62s**; **8 GPU observations in 133.64s** with compiler-cache reuse. The
-initial cold run completed in 493.13s but exposed sensitivity of small centered
-RL returns to BF16 CE differences. The gradient control now uses identical
-detached returns (0.17% gate-gradient difference), while independently checking
-full byte costs; tolerances were not relaxed. All 12 PG19 presets retain exact
-seeded parameters, checkpoint keys, RNG state and optimizer groups.
+Recorded validation outcomes belong in
+[the runtime controls report](../docs/reports/PYTORCH_215_RUNTIME_CONTROLS.md).
 
 Disposable development checks belong in [`tmp/`](../tmp/README.md), outside test discovery. Keep only the lean maintained correctness controls here.
