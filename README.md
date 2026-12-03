@@ -77,7 +77,10 @@ large compiler/stress checks are not routine training requirements.
 Current PG19 hierarchy presets use a 50% sampled emission ceiling. If any route
 exceeds the ceiling, only that window's trajectory group skips downstream
 prediction and REINFORCE; its per-window probability-squared penalty still trains
-the gate and encoder. Other windows continue. Validation evaluates every window.
+the gate and encoder. Selected NTP keeps the full batch using zero-emission dummy
+rows with zero prediction loss. Reward rows use the same padding when dedup is
+off; with dedup on they are omitted. An entirely rejected batch skips prediction.
+Other windows continue. Validation evaluates every window.
 This is a practical compute failsafe, recommended above the normal compression
 operating point. Adjust `--emission-ceiling`, or set it to `none` at the risk of
 spurious dense routes exhausting VRAM. It does not replace residency planning.

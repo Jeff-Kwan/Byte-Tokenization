@@ -13,7 +13,7 @@ import torch
 from cuda_runtime import memory_metrics
 from cuda_runtime.spec import Allocation,Resources
 from cuda_runtime.accounting import private_pool_reserved
-from cuda_runtime.estimates import forecast
+from cuda_runtime.estimates import forecast,scaling
 
 
 class CudaMemory:
@@ -24,6 +24,7 @@ class CudaMemory:
     def owns(self,tensor):return tensor.is_cuda and tensor.device.index==torch.cuda.current_device()
     def synchronize(self):torch.cuda.synchronize()
     def collect(self):gc.collect();torch.cuda.empty_cache()
+    def collect_released(self):gc.collect(0);torch.cuda.empty_cache()
     def capacity(self):return torch.cuda.mem_get_info()[1]
     def ordinary_allocated(self,snapshot):
         return torch.cuda.memory_allocated()-sum(s['allocated_size'] for s in snapshot if tuple(s['segment_pool_id'])!=(0,0))
@@ -52,6 +53,15 @@ class Registration:
     resources: object
     features: object
     dependencies: tuple
+
+
+@dataclass
+class NativeStep:
+    """Complete native peak and phase suffixes used to project regional growth."""
+    features: dict
+    peak: int
+    # Native suffix requirements include backward, measured at each phase.
+    phases: tuple = ()
 
 
 class ResidencyManager:
@@ -316,14 +326,29 @@ class ResidencyManager:
         if extra is not None:
             cache,size=extra;name=self._base_name(cache)
             wanted[name]=tuple(max(a,b) for a,b in zip(wanted.get(name,size),size))
-        eligible=[(features,value) for features,value in self.native_steps if wanted.keys()<=features.keys()]
+        eligible=[profile for profile in self.native_steps if wanted.keys()<=profile.features.keys()]
         if not eligible:return self.native_envelope
-        names=sorted(set(wanted).union(*(features for features,_ in eligible)))
-        lengths={name:len(self._features(name,next(features[name] for features,_ in eligible if name in features))) for name in names}
+        names=sorted(set(wanted).union(*(profile.features for profile in eligible)))
+        lengths={name:len(self._features(name,next(p.features[name] for p in eligible if name in p.features))) for name in names}
         def vector(features):
             return tuple(value for name in names for value in
                 ((1,*self._features(name,features[name])) if name in features else (0,)*(lengths[name]+1)))
-        estimate=forecast(vector(wanted),((vector(features),value) for features,value in eligible))
+        profiles={vector(profile.features):profile for profile in eligible}
+        def project(shape,value):
+            profile=profiles[shape]
+            if not profile.phases:
+                return value*scaling(vector(wanted),shape)
+            # Growing one region does not multiply the fixed encoder, decoder,
+            # optimizer and other regions. Charge the growth of each measured
+            # suffix separately, retaining the complete native peak as anchor.
+            growth=0
+            for name,size,required in profile.phases:
+                target=wanted.get(name.split('|')[0],size)
+                estimate=self._estimate(self.observations,name,target)
+                if estimate is None:return value*scaling(vector(wanted),shape)
+                growth+=max(0,estimate-required)
+            return value+growth
+        estimate=forecast(vector(wanted),((vector(p.features),p.peak) for p in eligible),project=project)
         return self.native_envelope if estimate is None else int(estimate)
 
     def before(self,cache,key,enabled=True,serving=None):
@@ -365,7 +390,7 @@ class ResidencyManager:
             for producer in self.owner_tokens.get(owner,()):self.access[producer]=self.clock
             pending.extend(getattr(owner,'producers',()))
 
-    def allow_capture(self,cache,key):
+    def allow_capture(self,cache,key,*,reserve=True):
         if not self.active:return True
         if self.measuring:return False
         if self.dirty:self._refresh()
@@ -390,6 +415,20 @@ class ResidencyManager:
         # Ordinary activations already live are released before the next step;
         # graph-private/static buffers are retained and cannot be subtracted.
         needed=max(forecast or 0,retained+remaining,retained+max(0,full-ordinary_live))+self._allocation(cache,key).staging_bytes
+        if not reserve:
+            # Count replacement happens after the step. Preview its feasibility
+            # using exclusively owned pools that have no live autograd consumers.
+            # Current/proposed service stays intact; no sync, GC or eviction.
+            entries=self._entries();eligible=set();owners={}
+            for token,(registration,entry) in entries.items():
+                for pool in registration.resources(entry).pools:
+                    owners.setdefault(pool,set()).add(token)
+                closure=self._closure(token,entries)
+                if not any(getattr(self._resource_owner(*entries[t]),'in_use',False) for t in closure):
+                    eligible.add(token)
+            disposable={pool for pool,tokens in owners.items() if tokens<=eligible}
+            credit=sum(s['total_size'] for s in self.snapshot if tuple(s['segment_pool_id']) in disposable)
+            return self._available(exact=True)+credit>=needed
         fits=self.ensure(needed,required=False,context=dict(path='capture',region=name,capacity=size,
             remaining_bytes=remaining,transient_bytes=forecast,retained_bytes=retained,ordinary_live_bytes=ordinary_live))
         if not fits:
@@ -477,6 +516,10 @@ class ResidencyManager:
 
     def _release_closure(self,entries,closure):
         """One quiescent transaction; drop every bookkeeping root before GC."""
+        retired=[weakref.ref(owner) for token in closure
+                 for owner in (self._resource_owner(*entries[token]),) if owner is not None]
+        pools={pool for token in closure for pool in entries[token][0].resources(entries[token][1]).pools}
+        pools-={pool for token,(r,entry) in entries.items() if token not in closure for pool in r.resources(entry).pools}
         ordered=[];remaining=set(closure)
         while remaining:
             leaf=next(t for t in remaining if not any(self._resource_owner(*entries[t]) in entries[u][0].resources(entries[u][1]).dependencies for u in remaining if u!=t))
@@ -484,7 +527,14 @@ class ResidencyManager:
         for token in ordered:
             r,removed=entries.pop(token);r.release(token[1]);r.cache.evictions+=1
             self.access.pop(token,None);del removed
-        self._drop_bookkeeping();self.memory.collect();self._refresh()
+        self._drop_bookkeeping()
+        # Most entries die by reference counting. Avoid rescanning the entire
+        # compiler/model Python heap after every victim. Escalate for old cycles
+        # or exclusive pools that demonstrably remain after the cheap collection.
+        getattr(self.memory,'collect_released',self.memory.collect)();self._refresh()
+        remaining={tuple(s['segment_pool_id']) for s in self.snapshot}
+        if any(ref() is not None for ref in retired) or pools & remaining:
+            self.memory.collect();self._refresh()
         return ordered
 
     def finish_counts(self):
@@ -577,8 +627,8 @@ class ResidencyManager:
                 # Reading borrowed buffers accesses the producer too. Rank a
                 # dependency closure by its hottest member, preferring a leaf
                 # on ties, so a hot shared producer cannot flush its consumers.
-                rank=(any(t[1] in entries[t][0].cache.demand.recent for t in closure),
-                      max(self.access.get(t,-1) for t in closure),len(closure))
+                rank=(max(self.access.get(t,-1) for t in closure),
+                      any(t[1] in entries[t][0].cache.demand.recent for t in closure),len(closure))
                 eligible.append((rank,token,closure))
             del entry
             if not eligible:break
@@ -608,9 +658,12 @@ class ResidencyManager:
                 self.native_base_ordinary=max(self.native_base_ordinary,self.native_origin)
             self.last_calibration=[dict(region=n,capacity=s,ordinary_start=a,ordinary_suffix_peak=max(x[3] for x in self.segments[i:])) for i,(n,s,a,_) in enumerate(self.segments)]
             if self.calibrating:
-                previous=next((i for i,(features,_) in enumerate(self.native_steps) if features==self.operating_features),None)
-                if previous is None:self.native_steps.append((dict(self.operating_features),observed))
-                else:self.native_steps[previous]=(dict(self.operating_features),max(observed,self.native_steps[previous][1]))
+                previous=next((i for i,p in enumerate(self.native_steps) if p.features==self.operating_features),None)
+                phases=tuple((name,size,max(0,max(x[3] for x in self.segments[i:])-allocated))
+                             for i,(name,size,allocated,_) in enumerate(self.segments))
+                profile=NativeStep(dict(self.operating_features),observed,phases)
+                if previous is None:self.native_steps.append(profile)
+                elif observed>=self.native_steps[previous].peak:self.native_steps[previous]=profile
                 self.native_envelope=max(self.native_envelope,observed)
             self.modes.add(self.mode);self.calibration_steps+=1
             self.memory_epoch+=1;self.deferred.clear()

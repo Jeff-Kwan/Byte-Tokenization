@@ -23,6 +23,14 @@ headroom and safe retirement. Profiling and diagnostics are separate commands.
 `routed_execution.py` owns one route layout and cost-restoration flow for native
 and replay training, including the metadata transfer, deduplication and ceiling
 filtering. Model modules supply the actual prediction and loss computations.
+Ceiling rejection keeps selected NTP rows at the original batch size, with
+zero-emission masks and zeroed prediction costs/gradients for rejected rows.
+Reward rows stay padded when dedup is off and compact away when dedup is on.
+Completely rejected batches execute only the gate penalty. Original samples,
+loss denominators and sampling RNG are preserved.
+Grouped joint-loss replay always receives a boolean activity mask (all true when
+no window is rejected), so a ceiling hit changes values rather than the signature.
+G1 retains the distinction needed to preserve unused gate gradients as `None`.
 `execution.py` supplies `TrainingExecution(model, optimizer, config)` to training,
 profiling and diagnostics, with `finish_step()` and `close()` lifecycle methods.
 Telemetry is an optional observer; runtime code does not import experiment logging.

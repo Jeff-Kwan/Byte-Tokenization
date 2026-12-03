@@ -76,6 +76,10 @@ The active policy is adaptive `bucket`, with compatible larger-capacity replay.
 Default demand admission is four requests in 32 calls and a 64-call capture
 cooldown; encoder/preparation/layout regions use two-hit admission. Local counts
 bound residency, not lifetime captures. There are no permanent per-shape bans.
+Eviction ranks actual replay recency first, including service through a larger
+compatible graph. Recent exact requests only break recency ties; they cannot
+displace a graph actively serving other requested shapes. Shared pressure uses
+the most recent access within each dependency closure and still protects live owners.
 
 Shared pressure reclaims eligible dependency closures across caches. Native
 complete-step headroom, capture transient workspace and retained graph residency
@@ -84,6 +88,11 @@ slack is not interchangeable with it. Measure capture growth before unrelated
 retirement, and account for shared storage/pools once.
 
 Forecasts use recent demand and measured evidence, not a permanent lifetime peak.
+Complete-step extrapolation anchors the measured native peak and charges growth
+to the measured suffix of each changed region. More reward rows therefore do
+not multiply the fixed encoder/selected work. Suffixes include backward; their
+growth can overlap, so charging several changes remains conservative. Exact
+measurements, neighboring evidence and per-region error margins still apply.
 Initial native calibration remains; new capacities can be observed on ordinary
 misses without disabling upstream replay. Unchanged refusal backoff avoids repeated
 expensive reclamation. Unknown shapes and fragmentation remain uncertain: native
@@ -138,8 +147,18 @@ through a scoped native capture-end hook rather than inferred from new pools.
 Pending count replacements across registered caches retire in one completed-step
 transaction: one quiescence and one post-release collection/remeasurement. Physical
 pressure still reclaims incrementally and verifies bytes actually released.
+Full training caches preview memory feasibility without reclaiming other regions.
+The preview credits deduplicated private pools without live autograd consumers;
+actual reservation/reclamation happens only when a local slot is available for
+capture. Compatible replay remains available while replacement is deferred.
 Forward capture uses one explicit stream for warmup and capture and relies on
 native `torch.cuda.graph` entry for synchronization/cache preparation.
+
+After releasing an entry, collection first handles young cycles and allocator
+cache release. It escalates to a full Python collection if a retired owner or an
+exclusive private pool remains. The initial quiescent collection and post-release
+physical accounting remain; a full compiler/model heap scan is no longer repeated
+unconditionally after every victim.
 
 The journal uses removable native lifecycle hooks. Replay-end is an enqueue
 notification, **not GPU completion**, and never authorizes retirement.

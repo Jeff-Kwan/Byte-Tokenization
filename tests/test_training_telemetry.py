@@ -3,6 +3,20 @@ import pytest
 from experiments.tools.training_telemetry import TrainingTelemetry,compact_replay_stats,buffered_telemetry
 
 
+def test_actual_sampled_lengths_include_rejected_and_duplicate_routes(tmp_path):
+    t=TrainingTelemetry(tmp_path/'events.jsonl',model_name='m')
+    assert t.summary()['sampled_coarse_sequence_lengths']=={}
+    t.begin(1,[dict(batch_row=i,source_byte_offset=i*10) for i in range(2)])
+    t.observe(0,[[0,2,2],[8,8,10]],[[10]*3]*2,[[0,1,1],[0,0,2]],[False,True],.5)
+    assert t.summary()['sampled_coarse_sequence_lengths'][0]==dict(count=6,min=0,mean=5.,median=5.,max=10)
+    # Repeated reports don't reset the cumulative distribution.
+    assert t.summary()['sampled_coarse_sequence_lengths'][0]['count']==6
+    t.begin(2,[dict(batch_row=0,source_byte_offset=20)])
+    t.observe(0,[[3]],[[10]],[[0]],[False],.5)
+    s=t.summary()['sampled_coarse_sequence_lengths'][0]
+    assert s['count']==7 and s['median']==3 and s['mean']==pytest.approx(33/7)
+
+
 def test_unique_skip_accounting_buffering_and_identity(tmp_path):
     p=tmp_path/'events.jsonl';t=TrainingTelemetry(p,model_name='m',book_offsets=[0,100,200])
     t.begin(4,[dict(batch_row=3,source_byte_offset=123),dict(batch_row=5,source_byte_offset=30)])

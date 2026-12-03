@@ -16,7 +16,11 @@ and CUDA adapters live in `model/`; generic replay infrastructure in `cuda_runti
 | `scoring.py` | Precision and inference-policy dispatch |
 | `metrics.py` | Detached loss and emission summaries |
 | `provenance.py` | Runtime/backend provenance and runtime.json publication |
-| `training_telemetry.py` | Capacity counters and buffered ceiling events |
+| `training_telemetry.py` | Capacity counters, sampled coarse-length statistics and buffered ceiling events |
+
+`sampled_coarse_sequence_lengths` reports cumulative count/min/mean/median/max
+per level across all sampled routes, before ceiling rejection or padding.
+It uses existing CPU metadata; no added GPU transfer or synchronization.
 
 Run `python -m experiments.tools.experiment --help` from the repository root.
 Imports launch no jobs. Training never automatically invokes load diagnostics.

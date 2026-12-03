@@ -8,7 +8,7 @@ def scaling(wanted,have):
     return max([1.]+[a/max(1,b) for a,b in zip(wanted,have)])
 
 
-def forecast(wanted,observations):
+def forecast(wanted,observations,*,project=None):
     """Use nearest Pareto neighbors; older cheap points cannot erase evidence.
 
     Covering measurements bound interpolation. Beyond measured coverage, scale
@@ -32,5 +32,6 @@ def forecast(wanted,observations):
                       if not all(a<=b for a,b in zip(s,wanted))
                       and not all(a>=b for a,b in zip(s,wanted))]
         observations=near+incomparable
-    estimates=[v*scaling(wanted,s) for s,v in observations if math.isfinite(scaling(wanted,s))]
+    estimates=[project(s,v) if project is not None else v*scaling(wanted,s)
+               for s,v in observations if math.isfinite(scaling(wanted,s))]
     return max([floor,*estimates]) if estimates else None

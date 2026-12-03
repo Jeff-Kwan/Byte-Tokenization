@@ -1,4 +1,4 @@
-"""Random-init PG19 training-step comparison with two global middle layers."""
+"""Fixed-weight PG19 training-step measurements using the production runtime."""
 import argparse
 from contextlib import ExitStack
 import copy
@@ -44,6 +44,7 @@ def main():
     p.add_argument('model', choices=['baseline', 'hierarchy'])
     p.add_argument('--output', required=True)
     p.add_argument('--config', help='profile a saved config instead of the default architecture')
+    p.add_argument('--checkpoint', help='load a named-model weights.pt instead of random initialization')
     p.add_argument('--width', type=int, default=128)
     p.add_argument('--steps', type=int, default=500)
     p.add_argument('--trace-steps', type=int, default=10)
@@ -54,13 +55,18 @@ def main():
     if len(c.layers_per_scale) != 1:
         raise ValueError('exactly one model specification is required')
     report = dict(arguments=vars(a), config=vars(c), status='starting',
-                  controls='Random initialization at configured B/T/G; bf16; LR0 AdamW executes full updates on varying real PG19 training windows. Input included; logging/checkpoints/validation excluded.')
+                  controls='Fixed checkpoint weights or random initialization at configured B/T/G; bf16; LR0 AdamW executes full updates on varying real PG19 training windows. Input included; logging/checkpoints/validation excluded.')
     try:
         with ExitStack() as resources:
             if c.cpu_threads is not None:
                 torch.set_num_threads(c.cpu_threads)
             torch.manual_seed(c.seed)
-            model = next(iter(models(c, torch.device('cuda')).values())).train()
+            name, model = next(iter(models(c, torch.device('cuda')).items()))
+            model.train()
+            if a.checkpoint:
+                saved = torch.load(a.checkpoint, map_location='cpu', weights_only=True)
+                model.load_state_dict(saved[name])
+                del saved
             initial = {n: v.detach().clone() for n, v in model.named_parameters()}
             report['parameters'] = sum(p.numel() for p in model.parameters())
             report['gpu'] = torch.cuda.get_device_name()
@@ -128,7 +134,7 @@ def main():
                           last_nll=float(last), replay_before=before,
                           replay_after=graph.stats() if graph else None,
                           mean_unique_routes=float(unique_sum)/unique_count/c.batch_size if unique_count else None)
-            assert all(torch.equal(initial[n],v) for n,v in model.named_parameters()), 'random-init weights changed'
+            assert all(torch.equal(initial[n],v) for n,v in model.named_parameters()), 'fixed profiling weights changed'
             report.update(status='passed', weights_unchanged=True)
     except Exception as error:
         report.update(status='oom' if isinstance(error,torch.OutOfMemoryError) else 'error',

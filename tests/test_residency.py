@@ -2,7 +2,7 @@ import pytest
 import torch
 from cuda_runtime.cache import ReplayCache
 from cuda_runtime.lifetime import OwnedReplay
-from cuda_runtime.residency import ResidencyManager,CudaMemory
+from cuda_runtime.residency import ResidencyManager,CudaMemory,NativeStep
 from cuda_runtime.spec import Resources
 
 class Memory:
@@ -49,6 +49,24 @@ def test_live_consumers_protect_producer_closure():
     held.sum().backward();del held
     assert m.ensure(180) and not a.entries and not b.entries
 
+
+def test_count_and_pressure_retirement_use_actual_compatible_service_recency():
+    for pressure in (False,True):
+        mem=Memory();manager=ResidencyManager(mem)
+        cache=register(manager,mem,'r',{40:(object(),),20:(object(),)})
+        cache.limit=2
+        for _ in range(4):
+            cache.observe(20)
+            cache.accessed(40)
+            manager.access[(cache,40)]=cache.demand.clock
+        if pressure:
+            assert manager.ensure(90)
+        else:
+            cache.observe(10);cache.retirement.propose(10)
+            assert manager.finish_counts()
+        assert list(cache.entries)==[40]
+        assert cache.evictions==1
+
 def test_calibration_reserves_backward_not_just_reward_forward():
     mem=Memory(1000);m=ResidencyManager(mem)
     a=register(m,mem,'selected',{});b=register(m,mem,'reward',{})
@@ -63,6 +81,20 @@ def test_calibration_reserves_backward_not_just_reward_forward():
     assert m.events[-1]['available_bytes']==60
     # Empirical estimates don't veto ordinary execution; a real allocator OOM
     # is propagated by the adapter, without automatic retry.
+
+
+def test_complete_step_growth_charges_changed_region_without_scaling_fixed_work():
+    mem=Memory(10000);manager=ResidencyManager(mem)
+    selected=register(manager,mem,'selected',{})
+    reward=register(manager,mem,'reward',{})
+    manager.begin_step();selected.resolve(20,False)
+    mem.a=40;mem.p=40;reward.resolve(20,False)
+    mem.a=50;mem.p=105;manager.end_step()
+    assert manager._full_envelope()==95
+    # Doubling just reward rows adds that phase's65-byte suffix requirement.
+    # It does not double the fixed selected/encoder prefix too.
+    assert manager._full_envelope((reward,(2,20)))==160
+    assert manager._full_envelope((selected,(1,20)))==95
 
 def test_capture_deferral_preserves_complete_step_headroom():
     mem=Memory(150);m=ResidencyManager(mem);c=register(m,mem,'region',{})
@@ -140,6 +172,26 @@ def test_pressure_collects_removed_owner_before_selecting_another_victim():
         if previous:gc.enable()
 
 
+def test_post_release_collection_escalates_only_for_retired_cycles():
+    import gc,weakref
+    class Owner:
+        in_use=False
+    for cyclic in (False,True):
+        mem=Memory();calls=[]
+        def full():calls.append('full');gc.collect()
+        def young():calls.append('young');gc.collect(0)
+        mem.collect=full;mem.collect_released=young
+        manager=ResidencyManager(mem);cache=ReplayCache(4)
+        owner=Owner()
+        if cyclic:owner.cycle=owner
+        weakref.finalize(owner,lambda:setattr(mem,'free',mem.free+100))
+        cache.entries['old']=owner;del owner
+        manager.register(cache,'r',lambda key:(1,),lambda key:cache.entries.pop(key),
+                         resources=lambda entry:Resources(owner=entry))
+        assert manager.ensure(90) and manager.reclaims==1 and not cache.entries
+        assert calls==(['full','young','full'] if cyclic else ['full','young'])
+
+
 def test_residency_tables_and_complete_step_keep_incomparable_evidence():
     mem=Memory(10000);m=ResidencyManager(mem);c=register(m,mem,'r',{})
     for table in (m.observations,m.capture_observations,m.capture_residency):
@@ -149,11 +201,11 @@ def test_residency_tables_and_complete_step_keep_incomparable_evidence():
         assert m._estimate(table,'r',(2,20))==2000
         table['r'].append(((2,20),50))
         assert m._estimate(table,'r',(2,20))==50
-    m.native_steps=[({'r':(1,80)},1000)]
+    m.native_steps=[NativeStep({'r':(1,80)},1000)]
     assert m._full_envelope((c,(2,20)))==2000
-    m.native_steps.append(({'r':(1,10)},10))
+    m.native_steps.append(NativeStep({'r':(1,10)},10))
     assert m._full_envelope((c,(2,20)))==2000
-    m.native_steps.append(({'r':(2,20)},50))
+    m.native_steps.append(NativeStep({'r':(2,20)},50))
     assert m._full_envelope((c,(2,20)))==50
 
 
@@ -236,3 +288,27 @@ def test_standalone_cache_uses_shared_retirement_and_preserves_live_backward(mon
     assert cache.finish() and not cache.entries and cache.evictions==1
     assert cache.residency is manager and manager.calibration_steps==0
     assert not cache.finish() and mem.syncs==2
+
+
+def test_full_cache_proposal_does_not_reclaim_another_region():
+    mem=Memory(100);manager=ResidencyManager(mem)
+    selected=register(manager,mem,'selected',{40:(object(),)})
+    reward=register(manager,mem,'reward',{40:(object(),)})
+    selected.limit=1
+    mem.snapshot=lambda:[dict(segment_pool_id=(1,i),total_size=100,allocated_size=50) for i in (1,2)]
+    for i,cache in enumerate((selected,reward),1):
+        manager._registration(cache).resources=lambda entry,i=i:Resources(pools=((1,i),))
+        manager.observations[cache.residency_name]=[((1,40),100)]
+        manager.capture_residency[cache.residency_name]=[((1,40),100)]
+    manager.native_envelope=100;manager.modes.add('fp32');manager.begin_step()
+    selected.describe(20,(1,20))
+    for _ in range(4):admit=selected.observe(20)
+    lookup=dict(signature=lambda key:(),minimum=(20,),capacity=lambda key:(key,),cost=lambda key:key)
+    assert selected.resolve(20,admit,**lookup)==40
+    assert selected.retirement.pending==20 and not selected.allow_capture(20)
+    assert reward.entries and manager.reclaims==0 and mem.syncs==0
+    manager.end_step();assert manager.finish_counts()
+    assert not selected.entries and reward.entries  # Only the local victim retires.
+    manager.begin_step();admit=selected.observe(20)
+    assert selected.resolve(20,admit,**lookup)==20 and selected.allow_capture(20)
+    assert reward.entries and manager.reclaims==0

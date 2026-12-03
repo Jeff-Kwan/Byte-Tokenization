@@ -1,6 +1,9 @@
 # Investigate co-modulation training slowdown
 
-Status: planned; preliminary read-only audit completed on 3 December 2026.
+Status: implemented and checked on 3 December 2026. See the
+[findings, fixes and matched measurement](../reports/CO_MODULATION_TRAINING_RUNTIME.md).
+The preliminary evidence below describes the historical run; the report
+separates it from the current-runtime learned-checkpoint diagnostic.
 
 ## Question
 

@@ -30,6 +30,23 @@ def test_configurable_admission_eviction_and_recapture():
     assert not policy.recent and not policy.access and policy.clock==0
 
 
+def test_compatible_service_counts_as_use_and_old_regimes_can_return():
+    policy=BucketDemand(admission_hits=2,history_size=4,cooldown=0)
+    for _ in range(4):
+        policy.observe(20)
+        policy.accessed(40)  # Capacity40 repeatedly serves requested capacity20.
+    assert policy.victim([40,20])==20
+    policy.forget(20)
+    # Once demand changes, the formerly hot graph becomes the LRU victim.
+    for _ in range(4):
+        policy.observe(10)
+        policy.accessed(10)
+    assert policy.victim([40,10])==40
+    policy.forget(40)
+    assert not policy.observe(40)
+    assert policy.observe(40)  # No permanent ban after retirement.
+
+
 @pytest.mark.parametrize('kwargs',[dict(admission_hits=0),dict(admission_hits=33),dict(cooldown=-1)])
 def test_invalid_settings(kwargs):
     with pytest.raises(ValueError):BucketDemand(**kwargs)

@@ -45,8 +45,12 @@ class BucketDemand:
         self.access[key] = self.clock
 
     def eviction_order(self, keys):
-        """Stale exact demand first, then oldest actual access; stable on ties."""
-        return sorted(keys, key=lambda key: (key in self.recent, self.access.get(key, -1)))
+        """Least recently served first; exact demand breaks unused/access ties.
+
+        A larger graph can serve every request without its own key appearing in
+        requested demand. Such compatible service is still real cache use.
+        """
+        return sorted(keys, key=lambda key: (self.access.get(key, -1), key in self.recent))
 
     def victim(self, keys):
         ordered = self.eviction_order(keys)

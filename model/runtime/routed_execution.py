@@ -44,13 +44,23 @@ def ceiling_policy(model, policy):
     return (logits, execution, eligible), rejected
 
 
-def ceiling_decode(model, function, rows, rejected, length, *, scores=True):
-    """Filter before adapter/capture; restore zeros for original loss denominator."""
+def ceiling_decode(model, function, rows, rejected, length, *, scores=True, pad=False):
+    """Mask padded dummy rows or compact rewards; retain the loss denominator.
+
+    Execution masks already zero rejected rows. Padding preserves replay's row
+    shape; masking costs afterwards removes their prediction gradients too.
+    A completely rejected group needs no predictor execution.
+    """
     if rejected is None:
         return function(None)
     keep = (~rejected.index_select(0, rows)).nonzero().flatten()
     if keep.numel() == rows.numel():
         return function(None)
+    if pad and keep.numel():
+        value, losses = function(None)
+        inactive = rejected.index_select(0, rows)[:, None, None]
+        losses = losses.masked_fill(inactive, 0)
+        return (value.masked_fill(inactive[..., None], 0) if scores else None), losses
     cost = torch.zeros(rows.numel(), 1, length, device=rows.device)
     output = torch.zeros(rows.numel(), 1, length, model.readout.out_features, device=rows.device) if scores else None
     if keep.numel():
@@ -126,7 +136,7 @@ def routed_training(model, tokens, fine, routes, actions, run_stage, ablate, thr
         return model._packed_route_objective(tokens, fine, selected_rows, selected_masks, run_stage, ablate,
             prepared=prepared, slots=selected_n, identity_rows=keep is None)
 
-    scores, selected_costs = ceiling_decode(model, selected_call, rows, rejected, length)
+    scores, selected_costs = ceiling_decode(model, selected_call, rows, rejected, length, pad=True)
     with torch.no_grad():
         reward_costs = None
         if reward_count:
@@ -142,7 +152,8 @@ def routed_training(model, tokens, fine, routes, actions, run_stage, ablate, thr
                         prepared=reward_prepared, slots=reward_n)
                 return None, reward_replay(tokens, fine.detach(), rr, rm, ablate, reward_prepared,
                     max_rows=batch * (routes - 1), emission_count=reward_n)
-            _, reward_costs = ceiling_decode(model, reward_call, reward_rows, rejected, length, scores=False)
+            _, reward_costs = ceiling_decode(model, reward_call, reward_rows, rejected, length,
+                                             scores=False, pad=not dedup)
         costs = restore_route_costs(selected_costs, reward_costs, first, compact, compiled=optimized)
     result_builder = getattr(run_stage, 'result', None) if optimized else None
     if result_builder is not None:

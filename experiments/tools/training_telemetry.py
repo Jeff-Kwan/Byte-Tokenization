@@ -2,6 +2,15 @@
 import bisect
 import json
 from collections import Counter
+from itertools import accumulate
+
+
+def _length_summary(histogram):
+    ordered=sorted(histogram)
+    cumulative=list(accumulate(histogram[n] for n in ordered));count=cumulative[-1]
+    median=sum(ordered[bisect.bisect_right(cumulative,rank)] for rank in ((count-1)//2,count//2))/2
+    return dict(count=count,min=ordered[0],mean=sum(n*k for n,k in histogram.items())/count,
+                median=median,max=ordered[-1])
 
 
 class TrainingTelemetry:
@@ -10,6 +19,7 @@ class TrainingTelemetry:
         self.step=0;self.context=[];self.submitted=0;self.level_observations=Counter();self.examined=0;self.skipped=0;self.batches=0
         self.level_triggers=Counter({i:0 for i in range(levels)});self.actual=Counter();self.padded=Counter()
         self._seen=set();self._skipped=set();self._last_skip_step=None;self._sources=set();self.pending=[]
+        self.sampled_lengths={}
 
     def begin(self, step, context):
         if step!=self.step:self._seen.clear();self._skipped.clear()
@@ -18,6 +28,7 @@ class TrainingTelemetry:
     def observe(self, level, counts, eligible, first, rejected, ceiling):
         """All arguments are Python values read through existing route metadata."""
         self.level_observations[level]+=len(counts)
+        if counts:self.sampled_lengths.setdefault(level,Counter()).update(n for row in counts for n in row)
         for row,(a,e,representatives,blocked) in enumerate(zip(counts,eligible,first,rejected)):
             identity=self.context[row];key=(self.step,identity['batch_row'])
             if key not in self._seen:self.examined+=1;self._seen.add(key)
@@ -48,6 +59,7 @@ class TrainingTelemetry:
             metadata_coverage_percent=100*self.examined/self.submitted if self.submitted else None,windows_skipped=self.skipped,
             distinct_source_windows_skipped=len(self._sources),skip_percent=100*self.skipped/self.examined if self.examined else None,
             batches_with_skip=self.batches,per_level_trigger_counts=dict(self.level_triggers),
+            sampled_coarse_sequence_lengths={level:_length_summary(h) for level,h in self.sampled_lengths.items()},
             actual_coarse_token_volume=dict(self.actual),padded_coarse_token_volume=dict(self.padded))
 
     def flush(self):

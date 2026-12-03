@@ -60,12 +60,16 @@ class ReplayCache:
             if serving is not None:manager.proposals.add((self,serving))
         try:
             candidate=enabled and admit and request not in self.entries and self.limit>0
-            # Memory approval precedes abandoning compatible service or proposing
-            # local count replacement. A refusal preserves the serving graph.
-            if candidate and (manager is None or manager.allow_capture(self,request)):
-                self.approved=(request,self.demand.clock)
-                if len(self.entries)<self.limit or self.retirement is None:return request
-                self.retirement.propose(request)
+            if candidate:
+                full=self.retirement is not None and len(self.entries)>=self.limit
+                # A deferred count replacement cannot capture on this call.
+                # Preview feasibility without reclaiming another region's graphs.
+                if full:
+                    if manager is None or manager.allow_capture(self,request,reserve=False):
+                        self.retirement.propose(request)
+                elif manager is None or manager.allow_capture(self,request):
+                    self.approved=(request,self.demand.clock)
+                    return request
             if serving is not None:
                 self.compatible_hits+=int(serving!=request)
                 return serving

@@ -9,7 +9,7 @@ automatically; load stress checks live separately in `diagnostics`.
 
 | Module | Job | Interface |
 | --- | --- | --- |
-| [profile_global_middle.py](profile_global_middle.py) | Random-init PG19 baseline/hierarchy training-step measurements using the production compiler and replay paths | Direct command |
+| [profile_global_middle.py](profile_global_middle.py) | Fixed-weight PG19 baseline/hierarchy training-step measurements using the production compiler and replay paths | Direct command |
 | [training.py](training.py) | Model-independent measurement of a complete step and named components | `TrainingProfiler` API |
 | [metrics.py](metrics.py) | NVML sampling, time-weighted utilization, timing statistics and state-preserving callable wrappers | Shared helpers |
 
@@ -26,6 +26,10 @@ The driver uses the PG19 training corpus, batch 16, context 16,384, four heads,
 SWA outer layers and global causal attention with coarse-index RoPE in the middle.
 The baseline is `[4]`; the hierarchy is `[1,2]+[1]`, G3, Flex pooling and FiLM fusion.
 Width is configurable; `--config` selects a resolved training configuration. The resolved configuration is saved in `report.json`.
+Use `--checkpoint RUN/weights.pt` with the matching configuration to measure a
+learned routing policy; otherwise initialization is random. The checkpoint uses
+the trainer's named-model format. Fresh caches and optimizer state make this a
+fixed-weight runtime diagnostic, rather than a continuation of the original run.
 
 There are 320 warmup steps before the measured window. AdamW executes at LR zero
 and parameters are checked unchanged. Input loading is included; training logging,

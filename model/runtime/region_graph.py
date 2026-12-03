@@ -121,25 +121,22 @@ class UpstreamGraphs:
 
 class ResultRegion(torch.nn.Module):
     """Only the joint loss is an autograd output; diagnostics use side buffers."""
-    def __init__(self, model, sharing, skip_routing,has_prediction_active=False):
+    def __init__(self, model, sharing, skip_routing, use_active=True):
         super().__init__()
         # Only configuration and parameter-free model methods are used here.
         # Avoid passing every backbone parameter as an unused capture input.
         object.__setattr__(self, 'model', model)
         self.sharing, self.skip_routing = sharing, skip_routing
-        self.has_prediction_active=has_prediction_active
+        self.use_active=use_active
 
-    def forward(self, selected_costs, costs, *values):
-        prediction_active=None
-        if self.has_prediction_active:
-            prediction_active,*values=values
+    def forward(self, selected_costs, costs, prediction_active, *values):
         policies = [tuple(values[i:i+3]) for i in range(0, len(values), 3)]
         policies = [(logits.expand_as(actions) if flags[0] else logits, actions,
                      eligible.expand_as(actions) if flags[1] else eligible)
                     for (logits, actions, eligible), flags in zip(policies, self.sharing)]
         ntp_loss = selected_costs.mean()
         loss,route_loss,byte_loss=self.model._loss_terms(costs.detach(),policies,ntp_loss,
-            skip_routing=self.skip_routing,prediction_active=prediction_active)
+            skip_routing=self.skip_routing,prediction_active=prediction_active if self.use_active else None)
         probabilities=tuple(self.model.policy_probability(z.detach())*eligible for z,_,eligible in policies)
         self.diagnostics=tuple(value.detach() for value in (byte_loss,route_loss,ntp_loss,*probabilities))
         return loss
@@ -169,11 +166,15 @@ class ResultGraphs:
             sharing.append(flags)
             compact.extend((logits[:, :1] if flags[0] else logits, actions,
                             eligible[:, :1] if flags[1] else eligible))
-        has_active=prediction_active is not None
-        inputs = (selected_costs, costs.detach(),*((prediction_active,) if has_active else ()), *compact)
+        # G1 has no policy loss: absent activity must keep gate grad=None.
+        # For grouped training every ceiling state uses the same mask signature.
+        use_active=costs.size(1)>1 or prediction_active is not None
+        if prediction_active is None:
+            prediction_active=torch.ones(costs.size(0),dtype=torch.bool,device=costs.device)
+        inputs = (selected_costs, costs.detach(),prediction_active, *compact)
         key = (tuple((x.device, x.dtype, x.shape, x.stride(), x.requires_grad) for x in inputs),
-               tuple(sharing), skip_routing,has_active)
-        self.cache.describe(key,tuple(costs.shape),semantic=(tuple(sharing),skip_routing,has_active,tuple(x.requires_grad for x in inputs)))
+               tuple(sharing), skip_routing,use_active)
+        self.cache.describe(key,tuple(costs.shape),semantic=(tuple(sharing),skip_routing,use_active,tuple(x.requires_grad for x in inputs)))
         seen=self.cache.observe(key)
         eligible = (self.model.training and torch.is_grad_enabled() and selected_costs.is_cuda
                     and torch.is_autocast_enabled('cuda')
@@ -181,7 +182,7 @@ class ResultGraphs:
         self.cache.resolve(key,seen,enabled=eligible)
         if eligible and key not in self.graphs and seen and len(self.graphs) < self.max_shapes and self.cache.allow_capture(key):
             began=self.cache.captured()
-            region = ResultRegion(self.model, tuple(sharing), skip_routing,has_active)
+            region = ResultRegion(self.model, tuple(sharing), skip_routing,use_active)
             self.graphs[key] = TrainingEntry(capture_region(region, inputs), module=region)
             self.cache.capture_finished(began)
         if eligible and key in self.graphs:
@@ -190,7 +191,7 @@ class ResultGraphs:
             replay, region = entry.owner, entry.module
             loss = replay(*inputs)
         else:
-            region = ResultRegion(self.model, tuple(sharing), skip_routing,has_active)
+            region = ResultRegion(self.model, tuple(sharing), skip_routing,use_active)
             loss = region(*inputs)
         byte_loss, route_loss, ntp_loss, *probabilities = region.diagnostics
         return dict(loss=loss, byte_loss=byte_loss,  route_loss=route_loss,
