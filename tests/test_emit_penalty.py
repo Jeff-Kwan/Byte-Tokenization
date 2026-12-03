@@ -1,7 +1,7 @@
 import pytest
 import torch
-from model.attention_hierarchy import AttentionHierarchy
-from model.routed import RoutedByteModel
+from model.architecture.attention_hierarchy import AttentionHierarchy
+from model.objective.routed import RoutedByteModel
 
 
 def objective(logits, eligible, *, extra=(), levels=None):
@@ -132,7 +132,7 @@ def test_confidence_penalty_and_gradient():
 def test_confidence_result_replay():
     import pytest
     if not torch.cuda.is_available(): pytest.skip('CUDA replay')
-    from experiments.region_graph import ResultGraphs
+    from model.runtime.region_graph import ResultGraphs
     m = AttentionHierarchy((1, 1), dim=8, lambda_emit=.1,
                            lambda_gate_confidence=1., gate_confidence_bound=4.).cuda()
     graph = ResultGraphs(m)

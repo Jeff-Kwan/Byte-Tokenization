@@ -1,7 +1,7 @@
 import copy
 import pytest
 import torch
-from model.slot_fusion import SlotCrossAttentionFusion,_fourway
+from model.architecture.slot_fusion import SlotCrossAttentionFusion,_fourway
 
 
 def test_fourway_matches_sdpa():
@@ -46,7 +46,7 @@ def test_cuda_backends_gradients(backend):
 @pytest.mark.parametrize('backend',['flex'])
 @pytest.mark.slow
 def test_replay_handles_changing_boundaries_at_fixed_capacity(backend):
-    from experiments.region_graph import capture_region
+    from model.runtime.region_graph import capture_region
     torch.manual_seed(5);m=SlotCrossAttentionFusion(32,64,backend=backend).cuda();ref=copy.deepcopy(m);ref.backend='native'
     x=torch.randn(2,1,128,32,device='cuda',requires_grad=True);c=torch.randn(2,1,128,64,device='cuda',requires_grad=True);mask=torch.zeros(2,1,128,device='cuda',dtype=torch.bool)
     replay=capture_region(m,(x,c,mask))
@@ -92,7 +92,7 @@ def test_flex_preparation_matches_native_projections_and_sparse_ranges():
 @pytest.mark.parametrize('heads',[2,4])
 def test_fusion_factory_inherits_fine_decoder_heads(heads):
     import argparse
-    from experiments.experiment import models
+    from experiments.tools.experiment import models
     c=argparse.Namespace(layers_per_scale=[[1,1]],width=16,head_dim=16//heads,
         coarse_width=32,scale_integration='slot-flex',
         lambda_byte=1.,lambda_route=1.,compile=False,fused_regions=False,

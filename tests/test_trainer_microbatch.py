@@ -5,11 +5,11 @@ from copy import deepcopy
 from types import SimpleNamespace
 import numpy as np
 import torch
-from execution.cache import ReplayCache
-from execution.lifetime import OwnedReplay
-from execution.residency import ResidencyManager
-from execution.spec import Resources
-from experiments.backbone_graph import AttentionBackboneGraphs
+from cuda_runtime.cache import ReplayCache
+from cuda_runtime.lifetime import OwnedReplay
+from cuda_runtime.residency import ResidencyManager
+from cuda_runtime.spec import Resources
+from model.runtime.backbone_graph import AttentionBackboneGraphs
 
 
 class Memory:
@@ -49,7 +49,7 @@ def test_chunk_measurements_cover_remaining_optimizer_step_and_keep_pins():
 
 @pytest.mark.slow
 def test_actual_trainer_accumulates_microbatches_and_short_tail_in_one_runtime_step(tmp_path,monkeypatch):
-    from experiments import experiment
+    from experiments.tools import experiment
     runtimes=[];optimizers=[]
 
     class Model(torch.nn.Module):

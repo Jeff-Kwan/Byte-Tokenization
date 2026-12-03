@@ -3,7 +3,7 @@ import argparse
 import copy
 import pytest
 import torch
-from model.scale_integration import CoModulationFusion, make_scale_integration
+from model.architecture.scale_integration import CoModulationFusion, make_scale_integration
 
 
 def reference(module, fine, coarse, closed):
@@ -80,7 +80,7 @@ def test_fullgraph_trace_with_variable_and_empty_shapes():
 
 
 def test_model_factory_selects_fusion():
-    from experiments.experiment import models
+    from experiments.tools.experiment import models
     config = argparse.Namespace(layers_per_scale=[[1,1]], width=8, head_dim=4,
         coarse_width=12, scale_integration='co-modulation',
         lambda_byte=1., lambda_route=1.,

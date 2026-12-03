@@ -3,8 +3,8 @@ import copy
 import pytest
 import torch
 from torch import nn
-from model.attention_hierarchy import LocalAttentionBlock
-from execution.compile import CompiledMethod
+from model.architecture.attention_hierarchy import LocalAttentionBlock
+from cuda_runtime.compile import CompiledMethod
 
 
 @pytest.mark.extended
@@ -33,8 +33,8 @@ def test_compiler_traces_changed_activation_and_norm():
 @pytest.mark.compile
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA compiled replay')
 def test_actual_block_public_flash_replay_reuse_and_shape():
-    from model.global_attention import GlobalAttention
-    from experiments.region_graph import capture_region,attention_resources
+    from model.architecture.global_attention import GlobalAttention
+    from model.runtime.region_graph import capture_region,attention_resources
     torch.manual_seed(127)
     native=LocalAttentionBlock(32,2).cuda()
     native.attention=GlobalAttention(32,2,'rope',backend='flash').cuda()

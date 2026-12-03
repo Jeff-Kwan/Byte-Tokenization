@@ -1,4 +1,4 @@
-"""Serial PG19 config queue with isolated workers and advisory hierarchy checks."""
+"""Serial PG19 training queue with isolated workers; no automatic diagnostics."""
 import argparse
 import json
 from datetime import datetime,timezone
@@ -14,8 +14,8 @@ def write(path,value):
 
 def train_one(path):
     import torch
-    from experiments.experiment import train,save_json
-    from experiments.config import load_config
+    from experiments.tools.experiment import train,save_json
+    from experiments.tools.config import load_config
     c=load_config(path)
     if not torch.cuda.is_available():raise RuntimeError('CUDA required')
     report=train(c,Path(c.output),torch.device('cuda'))
@@ -29,20 +29,6 @@ def queue(manifest):
         row=dict(entry,status='starting',started=datetime.now(timezone.utc).isoformat())
         records.append(row);write(status,records)
         output=Path(entry['output']);output.mkdir(parents=True,exist_ok=True)
-        if entry['hierarchy'] and entry.get('preflight',True):
-            row['status']='preflight';write(status,records)
-            config=json.loads(Path(entry['config']).read_text())
-            stress=config.get('emission_ceiling')
-            stress=.6 if stress is None else stress
-            with (output/'preflight-console.log').open('x') as log:
-                check=subprocess.run([sys.executable,'-u','-m','experiments.hierarchy_readiness','preflight',
-                    '--config',entry['config'],'--output',str(output/'preflight'),'--stress-rate',str(stress)],stdout=log,stderr=subprocess.STDOUT)
-            report=output/'preflight/report.json'
-            row['preflight']=json.loads(report.read_text()).get('status') if report.exists() else 'process_failed'
-            if check.returncode:
-                row.update(status='preflight_failed',returncode=check.returncode,finished=datetime.now(timezone.utc).isoformat())
-                write(status,records);continue
-            # warning_oom is advisory; the fresh training worker keeps exact B/G.
         row['status']='training';write(status,records)
         with (output/'console.log').open('x') as log:
             result=subprocess.run([sys.executable,'-u','-m','experiments.pg19_queue','train-one','--config',entry['config']],stdout=log,stderr=subprocess.STDOUT)

@@ -4,8 +4,8 @@ import pytest
 import torch
 from torch import nn
 from torch.nn import functional as F
-from model.routed import RoutedByteModel
-from execution.compile import CompiledMethod
+from model.objective.routed import RoutedByteModel
+from cuda_runtime.compile import CompiledMethod
 
 
 def head(width,vocab,kind):

@@ -2,7 +2,7 @@ import pytest
 import copy
 import torch
 from torch import nn
-from experiments.compiled_baseline import compile_baseline
+from model.runtime.compiled_baseline import compile_baseline
 
 
 @pytest.mark.extended
@@ -33,8 +33,8 @@ def test_compiled_loss_reporting_alias_retains_gradients(monkeypatch):
 @__import__('pytest').mark.skipif(not torch.cuda.is_available(),reason='CUDA training-step capture')
 @pytest.mark.slow
 def test_complete_step_replay_preserves_initial_state_and_updates():
-    from experiments.static_baseline_step import StaticBaselineStep
-    from experiments.experiment import set_learning_rate
+    from model.runtime.static_baseline_step import StaticBaselineStep
+    from experiments.tools.experiment import set_learning_rate
     class Toy(nn.Module):
         def __init__(self):
             super().__init__();self.net=nn.Sequential(nn.Linear(4,8),nn.SiLU(),nn.Linear(8,4));self.gates=nn.ModuleList()

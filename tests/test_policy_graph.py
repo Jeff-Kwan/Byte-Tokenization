@@ -1,8 +1,8 @@
 import pytest
 import torch
 
-import model.route_dedup as route_dedup
-from experiments.policy_graph import PolicyLayoutGraphs
+import model.runtime.route_dedup as route_dedup
+from model.runtime.policy_graph import PolicyLayoutGraphs
 
 
 def exercise(device):

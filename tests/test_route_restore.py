@@ -1,7 +1,7 @@
 """Representative reward restoration is an exact gather, not reward arithmetic."""
 import pytest
 import torch
-from model.route_dedup import restore_route_costs
+from model.runtime.route_dedup import restore_route_costs
 
 
 def reference(selected, reward, first, compact):

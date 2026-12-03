@@ -1,9 +1,9 @@
 import pytest
 import torch
-from execution.cache import ReplayCache
-from execution.lifetime import OwnedReplay
-from execution.residency import ResidencyManager,CudaMemory
-from execution.spec import Resources
+from cuda_runtime.cache import ReplayCache
+from cuda_runtime.lifetime import OwnedReplay
+from cuda_runtime.residency import ResidencyManager,CudaMemory
+from cuda_runtime.spec import Resources
 
 class Memory:
     def __init__(self,free=0):self.free=free;self.a=10;self.p=10;self.syncs=0;self.queries=0
@@ -155,11 +155,12 @@ def test_inventory_deduplicates_pool_and_static_storage():
     assert m.inventory['static_outside_private_bytes']==x.untyped_storage().nbytes()
 
 
-def test_unknown_modes_and_regions_request_one_native_calibration():
+def test_unknown_native_capacity_measures_in_place_without_forced_replay_bypass():
     mem=Memory(1000);m=ResidencyManager(mem);c=register(m,mem,'new',{})
     m.modes.add('fp32');m.next_calibration=False;m.begin_step();c.resolve(20,False)
-    assert m.next_calibration
-    m.end_step();m.begin_step();assert m.calibrating
+    assert m.measuring and not m.calibrating and c.replay_allowed
+    assert not m.next_calibration
+    m.end_step();m.begin_step();assert not m.calibrating
     c.resolve(20,False);m.end_step()
     assert m.calibration_steps==1 and not m.next_calibration
     with torch.autocast('cpu',dtype=torch.bfloat16):
@@ -169,7 +170,7 @@ def test_unknown_modes_and_regions_request_one_native_calibration():
 
 @pytest.mark.slow
 def test_peak_ledger_preserves_measurement_windows(monkeypatch):
-    from execution import memory_metrics as ledger
+    from cuda_runtime import memory_metrics as ledger
     state={'allocated':40,'reserved':80};monkeypatch.setattr(torch.cuda,'current_device',lambda:0)
     monkeypatch.setattr(torch.cuda,'max_memory_allocated',lambda device=None:state['allocated'])
     monkeypatch.setattr(torch.cuda,'max_memory_reserved',lambda device=None:state['reserved'])
@@ -180,7 +181,7 @@ def test_peak_ledger_preserves_measurement_windows(monkeypatch):
 
 
 def test_capture_inventory_includes_private_cotangents_not_model_parameters():
-    from execution.capture import replay_tensors
+    from cuda_runtime.capture import replay_tensors
     module=torch.nn.Linear(3,3);staging=torch.ones(5);cotangent=torch.ones(7)
     def factory():
         weight=module.weight
@@ -227,16 +228,16 @@ def test_dense_history_expires_without_erasing_known_measurements():
     c.demand.clock+=256;assert m._estimate(m.observations,'r',(1,2))==100
 
 
-def test_mixed_path_measurement_keeps_upstream_replay_and_forces_target_native():
+def test_known_capacity_in_new_context_keeps_replay_and_does_not_schedule_probe():
     mem=Memory(10000);m=ResidencyManager(mem)
     a=register(m,mem,'a',{20:(object(),)});b=register(m,mem,'b',{})
     m._registration(b).dependencies=('a',)
     m.observations['b']=[((1,20),100)];m.modes.add('fp32');m.next_calibration=False
     m.begin_step();a.resolve(20,False);a.accessed(20);b.resolve(20,False)
-    assert m.next_probe=={b};m.end_step();m.begin_step()
-    assert m.measuring and not m.calibrating and a.replay_allowed and not b.replay_allowed
-    a.resolve(20,False);a.accessed(20);b.resolve(20,False);mem.p=100;m.end_step()
-    assert any(name.startswith('b|') for name in m.observations)
+    assert m.next_probe is None and not m.next_calibration and not m.measuring
+    m.end_step();m.begin_step()
+    assert not m.measuring and a.replay_allowed and b.replay_allowed
+    m.end_step()
 
 
 def test_opaque_entry_resources_need_no_tuple_contract():
@@ -305,7 +306,7 @@ def test_unseen_neighbor_cannot_undercut_contrary_measurements():
 
 
 def test_cheap_dominated_observation_preserves_incomparable_forecast():
-    from execution.estimates import forecast
+    from cuda_runtime.estimates import forecast
     assert forecast((2,20),[((1,80),1000)])==2000
     assert forecast((2,20),[((1,80),1000),((1,10),10)])==2000
     # Direct/covering evidence can replace extrapolation; this is not a
@@ -366,7 +367,7 @@ def test_pressure_retry_observes_lifetime_release_without_waiting():
 
 
 def test_explicit_attention_resources_and_shared_model_storage_are_accounted():
-    from experiments.residency_adapter import training_resources,forward_resources
+    from model.runtime.residency_adapter import training_resources,forward_resources
     own=torch.ones(100);shared=torch.ones(50)
     class Mask:
         def as_tuple(self):return (own,own[:20])
@@ -378,7 +379,7 @@ def test_explicit_attention_resources_and_shared_model_storage_are_accounted():
     assert m.inventory['shared_model_tensor_bytes']==200
     class Graph:
         def pool(self):return (1,2)
-    from execution.regions import ForwardEntry
+    from cuda_runtime.regions import ForwardEntry
     c.entries[1]=ForwardEntry(Graph(),(shared,),None,(Mask(),own))
     m._registration(c).resources=forward_resources;m._refresh()
     assert m.inventory['static_outside_private_bytes']==400

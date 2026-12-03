@@ -1,7 +1,7 @@
 import itertools
 import pytest
 import torch
-from model.compiled_attention import CompiledAttention
+from model.runtime.compiled_attention import CompiledAttention
 from torch.nn.attention.flex_attention import create_block_mask
 
 
@@ -35,7 +35,7 @@ def test_execution_contexts_then_singleton_validation_outputs_and_gradients():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA FlexAttention')
 @pytest.mark.slow
 def test_training_batches_then_validation_and_outer_compile():
-    from model.local_attention import LocalAttention
+    from model.architecture.local_attention import LocalAttention
     module=LocalAttention(32,2,64).cuda()
     for batch in (16,64,1):
         with torch.no_grad(),torch.autocast('cuda',dtype=torch.bfloat16):

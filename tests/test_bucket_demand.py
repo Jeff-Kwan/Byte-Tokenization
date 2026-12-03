@@ -1,7 +1,7 @@
-from execution.regions import ForwardEntry
+from cuda_runtime.regions import ForwardEntry
 from types import SimpleNamespace
 import pytest
-from execution.replay_policy import BucketDemand
+from cuda_runtime.replay_policy import BucketDemand
 
 
 def test_fallback_access_does_not_hide_requested_bucket_and_cooldown():
@@ -37,7 +37,7 @@ def test_admission_requires_recent_repetition_and_lru_breaks_ties():
 def test_reward_capacity_evicts_stale_exact_demand_before_recent_fallback(monkeypatch):
     import torch
     from types import SimpleNamespace
-    from experiments.backbone_graph import RewardGraphs
+    from model.runtime.backbone_graph import RewardGraphs
     cache = RewardGraphs(torch.nn.Linear(1,1), 2, cache_gib=1, cache_policy='bucket')
     cache.graphs.update(large=ForwardEntry(SimpleNamespace(pool=lambda:(1,0)),(),None), small=ForwardEntry(SimpleNamespace(pool=lambda:(2,0)),(),None))
     cache.pool_bytes.update(large=100, small=100)
@@ -59,10 +59,10 @@ def test_reward_capacity_evicts_stale_exact_demand_before_recent_fallback(monkey
 @pytest.mark.cpu
 def test_selected_graph_eviction_only_at_explicit_boundary(monkeypatch):
     import torch
-    from experiments.region_graph import SelectedGraphs
+    from model.runtime.region_graph import SelectedGraphs
     cache=SelectedGraphs(None,1,1024)
-    from execution.regions import TrainingEntry
-    from execution.lifetime import OwnedReplay
+    from cuda_runtime.regions import TrainingEntry
+    from cuda_runtime.lifetime import OwnedReplay
     old=OwnedReplay(lambda x:x);cache.graphs['old']=TrainingEntry(old)
     for _ in range(4):cache.demand.observe('new')
     cache.boundary_eviction.propose('new')
@@ -76,7 +76,7 @@ def test_selected_graph_eviction_only_at_explicit_boundary(monkeypatch):
 @pytest.mark.cpu
 def test_owned_replay_pins_resources_until_autograd_graph_is_released(monkeypatch):
     import gc,weakref,torch
-    from execution.lifetime import OwnedReplay,BoundaryEviction
+    from cuda_runtime.lifetime import OwnedReplay,BoundaryEviction
     class Resource:pass
     resource=Resource();ref=weakref.ref(resource)
     owner=OwnedReplay(lambda x:x.square(),resources=[resource]);del resource
@@ -100,7 +100,7 @@ def test_owned_replay_pins_resources_until_autograd_graph_is_released(monkeypatc
 @pytest.mark.cpu
 def test_disabled_training_cache_never_synchronizes_for_eviction(monkeypatch):
     import torch
-    from execution.lifetime import BoundaryEviction
+    from cuda_runtime.lifetime import BoundaryEviction
     d=BucketDemand()
     for _ in range(4):d.observe('new')
     retirement=BoundaryEviction();retirement.propose('new')

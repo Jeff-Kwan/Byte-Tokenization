@@ -2,11 +2,11 @@
 import copy
 import pytest
 import torch
-from execution.cache import ReplayCache
-from execution.capture import capture_autograd
-from execution.residency import ResidencyManager
-from execution.spec import Resources
-from execution.staging import OutputRegistry,binding_key
+from cuda_runtime.cache import ReplayCache
+from cuda_runtime.capture import capture_autograd
+from cuda_runtime.residency import ResidencyManager
+from cuda_runtime.spec import Resources
+from cuda_runtime.staging import OutputRegistry,binding_key
 
 pytestmark=[pytest.mark.compile,pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay')]
 

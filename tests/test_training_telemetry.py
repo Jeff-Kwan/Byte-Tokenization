@@ -1,6 +1,6 @@
 import json
 import pytest
-from experiments.training_telemetry import TrainingTelemetry,compact_replay_stats,buffered_telemetry
+from experiments.tools.training_telemetry import TrainingTelemetry,compact_replay_stats,buffered_telemetry
 
 
 def test_unique_skip_accounting_buffering_and_identity(tmp_path):
@@ -39,7 +39,7 @@ def test_flush_on_error_and_compact_stats(tmp_path):
 @pytest.mark.parametrize("split",[False,True])
 def test_metadata_hook_preserves_math_rng_and_records_volume(tmp_path,split):
     import copy,torch
-    from model.attention_hierarchy import AttentionHierarchy
+    from model.architecture.attention_hierarchy import AttentionHierarchy
     from tests.attention_reference import cpu_attention
     torch.set_num_threads(1);torch.manual_seed(12)
     m=cpu_attention(AttentionHierarchy((1,1),dim=8,heads=2,window=4,lambda_emit=.1,emission_ceiling=.5))
@@ -62,7 +62,7 @@ def test_metadata_hook_preserves_math_rng_and_records_volume(tmp_path,split):
 
 @pytest.mark.slow
 def test_runtime_identity_fields_and_workspace_env_decoding(monkeypatch, tmp_path):
-    from execution import runtime_identity as identity
+    from cuda_runtime import runtime_identity as identity
     monkeypatch.setattr(identity, '_cache', None)
     cases = ((None, 'unset', False), ('0', '0', False), ('1', '1', True),
              ('true', 'true', True), ('false', 'false', False), ('yes', 'invalid:yes', False))
@@ -92,7 +92,7 @@ def test_runtime_identity_fields_and_workspace_env_decoding(monkeypatch, tmp_pat
 
 @pytest.mark.slow
 def test_capture_lifetime_journal_records_stream_ids_and_restores(tmp_path):
-    import execution.capture as capture
+    import cuda_runtime.capture as capture
     from torch.cuda import CUDAGraph
     original = CUDAGraph.capture_begin
     assert capture._JOURNAL is None and CUDAGraph.capture_begin is original

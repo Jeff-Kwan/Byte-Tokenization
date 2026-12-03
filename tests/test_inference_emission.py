@@ -1,8 +1,8 @@
 import argparse
 import pytest
 import torch
-from model.attention_hierarchy import AttentionHierarchy
-from experiments.experiment import score
+from model.architecture.attention_hierarchy import AttentionHierarchy
+from experiments.tools.experiment import score
 
 
 def test_inference_threshold_and_explicit_sampling():

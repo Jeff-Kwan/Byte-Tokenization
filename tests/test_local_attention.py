@@ -1,6 +1,6 @@
 import pytest
 import torch
-from model.local_attention import LocalAttention
+from model.architecture.local_attention import LocalAttention
 from model import ALiBiLocalAttention
 from torch.nn.functional import scaled_dot_product_attention
 

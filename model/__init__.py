@@ -1,2 +1,2 @@
 """Reusable model components."""
-from .local_attention import ALiBiLocalAttention
+from .architecture.local_attention import ALiBiLocalAttention

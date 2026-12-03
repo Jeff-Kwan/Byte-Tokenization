@@ -8,7 +8,7 @@ import torch
 from torch._inductor.autotune_process import TensorMeta, TritonBenchmarkRequest
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner
-from execution.backend_lifetime import install_backend_lifetime_guards
+from cuda_runtime.backend_lifetime import install_backend_lifetime_guards
 
 
 @pytest.fixture
@@ -136,7 +136,7 @@ def test_early_benchmark_close_protects_shared_candidates_only(backend_scope):
 
 def test_generated_wrapper_isolates_attrs_cached_inner_tuner_without_mutation(tmp_path):
     from types import SimpleNamespace
-    from execution.backend_lifetime import _RequestCodeCache
+    from cuda_runtime.backend_lifetime import _RequestCodeCache
     def source_function():pass
     shared = object.__new__(CachingAutotuner)
     shared.fn = SimpleNamespace(fn=source_function)

@@ -2,7 +2,7 @@ from argparse import Namespace
 
 import torch
 
-from experiments.experiment import cosine_lr, learning_rate_metrics, make_optimizer, set_learning_rate
+from experiments.tools.experiment import cosine_lr, learning_rate_metrics, make_optimizer, set_learning_rate
 
 
 def test_gate_learning_rate_default_override_and_cosine():
@@ -34,8 +34,8 @@ def test_gate_learning_rate_default_override_and_cosine():
 
 def test_tokenizer_learning_rate_group_covers_fine_encoder():
     import pytest
-    from experiments.experiment import tokenizer_parameters
-    from model.attention_hierarchy import AttentionHierarchy
+    from experiments.tools.experiment import tokenizer_parameters
+    from model.architecture.attention_hierarchy import AttentionHierarchy
 
     model = AttentionHierarchy((1, 1))
     optimizer = make_optimizer(model, 1e-3, 1., .25)
@@ -60,7 +60,7 @@ def test_tokenizer_learning_rate_group_covers_fine_encoder():
 
 def test_centered_gate_readout_decay_preserves_other_decay_and_lr():
     import pytest
-    from model.attention_hierarchy import AttentionHierarchy
+    from model.architecture.attention_hierarchy import AttentionHierarchy
     for tokenizer in [None,.25]:
         model=AttentionHierarchy((1,1),dim=8)
         opt=make_optimizer(model,.001,.1 if tokenizer is None else 1.,tokenizer,
@@ -79,7 +79,7 @@ def test_centered_gate_readout_decay_preserves_other_decay_and_lr():
         for p in model.parameters():torch.testing.assert_close(p,torch.full_like(p,expected[id(p)]))
 
 def test_global_clipping_precedes_adamw_across_parameter_groups():
-    from experiments.experiment import optimizer_step
+    from experiments.tools.experiment import optimizer_step
     model=torch.nn.Linear(1,1)
     model.weight.grad=torch.full_like(model.weight,3.)
     model.bias.grad=torch.full_like(model.bias,4.)
@@ -93,7 +93,7 @@ def test_global_clipping_precedes_adamw_across_parameter_groups():
 
 
 def test_cosine_floor_and_configurable_weight_decay():
-    from experiments.experiment import cosine_lr
+    from experiments.tools.experiment import cosine_lr
     assert cosine_lr(1,101,.001,.0001)==.001
     assert cosine_lr(101,101,.001,.0001)==.0001
     assert abs(cosine_lr(51,101,.001,.0001)-.00055)<1e-12

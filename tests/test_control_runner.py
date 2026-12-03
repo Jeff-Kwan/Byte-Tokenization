@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
 import pytest
-from scripts import check
+from tests import check
 
 
 def xml_report(path, outcomes):
@@ -41,14 +41,14 @@ def test_runner_uses_executed_coverage_not_clean_exit(tmp_path, monkeypatch, tie
         xml_report(xml, outcomes)
         return SimpleNamespace(stdout=io.StringIO('mock pytest: clean exit\n'), wait=lambda: 0)
     monkeypatch.setattr(check.subprocess, 'Popen', popen)
-    assert check.main([tier, 'execution']) == expected_code
+    assert check.main([tier, 'cuda_runtime']) == expected_code
     report = json.loads(next((tmp_path / 'runs/checks').glob('*/report.json')).read_text())
     assert report['status'] == expected_status
     assert report['gpu_lock_wait_seconds'] == 1234.
     coverage = report['measurement']['coverage']
     assert coverage['executed'] == sum(outcome != 'skipped' for _, outcome in outcomes)
     assert coverage['gpu_skipped'] == sum(gpu and outcome == 'skipped' for gpu, outcome in outcomes)
-    assert '-p' in commands[0] and 'scripts.check' in commands[0]
+    assert '-p' in commands[0] and 'tests.check' in commands[0]
 
 
 def test_unavailable_prewarm_does_not_repeat_skipped_suite(tmp_path, monkeypatch):
@@ -62,7 +62,7 @@ def test_unavailable_prewarm_does_not_repeat_skipped_suite(tmp_path, monkeypatch
         xml_report(path, [(True, 'skipped')])
         return dict(returncode=0, elapsed_seconds=.1, coverage=check.junit_coverage(path))
     monkeypatch.setattr(check, 'run', run)
-    assert check.main(['gpu', 'execution', '--prewarm']) == 3
+    assert check.main(['gpu', 'cuda_runtime', '--prewarm']) == 3
     assert len(calls) == 1
     report = json.loads(next((tmp_path / 'runs/checks').glob('*/report.json')).read_text())
     assert report['status'] == 'prewarm_unavailable' and 'measurement' not in report

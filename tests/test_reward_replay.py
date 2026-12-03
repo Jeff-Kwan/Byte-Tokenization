@@ -2,8 +2,8 @@
 import copy
 import pytest
 import torch
-from model.attention_hierarchy import AttentionHierarchy
-from experiments.backbone_graph import RewardGraphs
+from model.architecture.attention_hierarchy import AttentionHierarchy
+from model.runtime.backbone_graph import RewardGraphs
 
 @pytest.fixture
 def deterministic_cuda():
@@ -21,7 +21,7 @@ def deterministic_cuda():
 @pytest.mark.parametrize("bucket", [True])
 @pytest.mark.slow
 def test_selected_capacity_gradients_and_optimizer(deterministic_cuda,bucket):
-    from experiments.region_graph import SelectedGraphs
+    from model.runtime.region_graph import SelectedGraphs
     torch.manual_seed(74)
     reference=AttentionHierarchy((1,2),dim=64,heads=2,window=32,post_depth=1).cuda()
     model=copy.deepcopy(reference)
@@ -91,7 +91,7 @@ def test_bucket_reward_shrinks_and_recaptures_after_eviction():
 @pytest.mark.compile
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay')
 def test_selected_bucket_replaces_only_after_completed_step(deterministic_cuda):
-    from experiments.region_graph import SelectedGraphs
+    from model.runtime.region_graph import SelectedGraphs
     torch.manual_seed(119)
     model=AttentionHierarchy((1,1),dim=32,heads=1,window=32,post_depth=1).cuda()
     reference=copy.deepcopy(model)
@@ -159,7 +159,7 @@ def test_bucket_replay_padding_weight_updates_and_adamw():
         # Rewards train policy only; use identical features/actions to expose
         # differences through the actual routing loss and AdamW states.
         costs=a[:,0].unflatten(0,(1,count));refcosts=b[:,0].unflatten(0,(1,count))
-        from model.routed import routing_loss
+        from model.objective.routed import routing_loss
         features=torch.randn(1,count,128,64,device='cuda')
         for m,opt,c in zip((model,reference),opts,(costs,refcosts)):
             opt.zero_grad(set_to_none=True)

@@ -1,8 +1,8 @@
-"""CPU sparse-fusion bounds/oracle controls; no CUDA execution."""
+"""CPU sparse-fusion bounds/oracle controls; no CUDA cuda_runtime."""
 import copy
 import pytest
 import torch
-from model.slot_fusion import SlotCrossAttentionFusion,_fourway
+from model.architecture.slot_fusion import SlotCrossAttentionFusion,_fourway
 
 
 @pytest.mark.parametrize('length,capacity',[(1,0),(129,128),(511,256)])

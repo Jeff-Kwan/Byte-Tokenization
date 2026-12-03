@@ -4,8 +4,8 @@ import copy
 import pytest
 import torch
 
-from experiments.region_graph import ResultGraphs,ResultRegion
-from model.routed import RoutedByteModel
+from model.runtime.region_graph import ResultGraphs,ResultRegion
+from model.objective.routed import RoutedByteModel
 
 
 def objective_model():

@@ -1,14 +1,14 @@
-from execution.regions import ForwardEntry
+from cuda_runtime.regions import ForwardEntry
 from types import SimpleNamespace
 """CPU stubs verify adapter vetoes preserve compatible replay and planning."""
 import pytest
 import torch
-from experiments.backbone_graph import RewardGraphs
+from model.runtime.backbone_graph import RewardGraphs
 
 
 def test_reward_staging_never_overwrites_changed_borrowed_producer():
-    from execution.lifetime import OwnedReplay
-    from execution.staging import BorrowedInputs,BufferBinding,TensorMetadata
+    from cuda_runtime.lifetime import OwnedReplay
+    from cuda_runtime.staging import BorrowedInputs,BufferBinding,TensorMetadata
     producer=torch.ones(1,1,8,4,requires_grad=True)
     owner=OwnedReplay(lambda x:x)
     binding=BufferBinding(owner,'hidden',TensorMetadata.of(producer))
@@ -75,7 +75,7 @@ class CpuCudaView(torch.Tensor):
 
 @pytest.mark.parametrize('bad', [0, -1, 33, 1.5, True])
 def test_reward_admission_range_validated_before_model_setup(bad):
-    from experiments.backbone_graph import AttentionBackboneGraphs
+    from model.runtime.backbone_graph import AttentionBackboneGraphs
     for constructor in (
             lambda: RewardGraphs(None,4,admission_hits=bad),
             lambda: AttentionBackboneGraphs(None,reward_admission_hits=bad)):
@@ -84,8 +84,8 @@ def test_reward_admission_range_validated_before_model_setup(bad):
 
 
 def test_reward_admission_override_reaches_runtime():
-    from model.attention_hierarchy import AttentionHierarchy
-    from experiments.backbone_graph import AttentionBackboneGraphs
+    from model.architecture.attention_hierarchy import AttentionHierarchy
+    from model.runtime.backbone_graph import AttentionBackboneGraphs
     model=AttentionHierarchy((1,1),dim=8,heads=1)
     model.optimize_routes=True
     graph=AttentionBackboneGraphs(model,selected_replay=True,reward_replay=True,
@@ -162,7 +162,7 @@ def test_reward_capture_veto_preserves_serving_or_plans_native(monkeypatch, veto
     if compatible:
         static = (tokens.clone(), fine.clone(), torch.zeros(4, dtype=torch.long),
                   torch.zeros(4, 8, dtype=torch.bool))
-        cache.graphs[resident] = ForwardEntry(replay, static, torch.full((4, 1, 8), 9.), contract=__import__('execution.staging',fromlist=['BorrowedInputs']).BorrowedInputs.capture((tokens,fine,rows,masks),{}))
+        cache.graphs[resident] = ForwardEntry(replay, static, torch.full((4, 1, 8), 9.), contract=__import__('cuda_runtime.staging',fromlist=['BorrowedInputs']).BorrowedInputs.capture((tokens,fine,rows,masks),{}))
     if veto == 'retry':
         cache.retry_after[request] = 100
     elif veto == 'cooldown':
@@ -194,7 +194,7 @@ def reward_capture_stub(monkeypatch):
     """Exercise the adapter on CPU; only capture and allocator APIs are fake.
 
     Scheduler, staging, budget accounting and served values are the real code.
-    A separate tiny CUDA control verifies actual graph lifetime and execution.
+    A separate tiny CUDA control verifies actual graph lifetime and cuda_runtime.
     """
     class Model(torch.nn.Module):
         post=None
@@ -215,8 +215,8 @@ def reward_capture_stub(monkeypatch):
             def pool():return (1,1)
         return Graph(),output
 
-    import execution.capture
-    monkeypatch.setattr(execution.capture,'capture_forward',capture)
+    import cuda_runtime.capture
+    monkeypatch.setattr(cuda_runtime.capture,'capture_forward',capture)
     monkeypatch.setattr(torch,'is_autocast_enabled',lambda *args:True)
     monkeypatch.setattr(torch,'get_autocast_dtype',lambda *args:torch.bfloat16)
     monkeypatch.setattr(torch.cuda,'synchronize',lambda:None)
@@ -242,7 +242,7 @@ def test_measured_oversized_reward_cache_rejection_can_return_later(reward_captu
     assert cache.captures==1 and cache.admission_rejections==1
     assert not cache.graphs and not cache.pool_bytes and not cache.shared_inputs
     assert cache.too_large
-    # Rejection concerns retained cache overhead, not hardware execution.
+    # Rejection concerns retained cache overhead, not hardware cuda_runtime.
     # Changing the budget permits recapture after the normal cooldown.
     cache.byte_budget=2**20
     for _ in range(64):step(cache,32)

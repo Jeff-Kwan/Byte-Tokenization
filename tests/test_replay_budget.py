@@ -2,18 +2,18 @@ import pytest
 from types import SimpleNamespace
 
 import torch
-from execution.regions import ForwardEntry
+from cuda_runtime.regions import ForwardEntry
 
 
 class Pool:
     def __init__(self, identity): self.identity = identity
     def pool(self): return (self.identity, 0)
 
-from experiments.backbone_graph import RewardGraphs
+from model.runtime.backbone_graph import RewardGraphs
 
 
 def test_borrowed_storage_is_not_new_reward_cache_overhead():
-    from execution.accounting import cache_footprint
+    from cuda_runtime.accounting import cache_footprint
     x=torch.zeros(8)
     entries={'first':ForwardEntry(Pool(1),(x,),None), 'second':ForwardEntry(Pool(2),(x.view(2,4),),None)}
     assert cache_footprint({},entries)['static_input_bytes']==x.untyped_storage().nbytes()
@@ -79,3 +79,11 @@ def test_eager_work_has_no_guessed_workspace_ceiling_or_oom_retry(monkeypatch):
     model.oom=True;before=model.calls
     with pytest.raises(torch.OutOfMemoryError):cache(tokens,fine,rows,masks,False,emission_count=8)
     assert model.calls==before+1
+
+
+def test_cache_budget_deduplicates_shared_input_storage():
+    from cuda_runtime.accounting import cache_footprint
+    x=torch.zeros(16);a=torch.zeros(4)
+    entries={'a':ForwardEntry(Pool(1),(x,a),None),'b':ForwardEntry(Pool(2),(x[:8],),None)}
+    r=cache_footprint({'a':100,'b':200},entries)
+    assert r==dict(private_pool_bytes=300,static_input_bytes=80,total_bytes=380)

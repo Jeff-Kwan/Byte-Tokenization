@@ -3,9 +3,9 @@ import gc
 import weakref
 import pytest
 import torch
-from execution.cache import ReplayCache
-from execution.lifetime import OwnedReplay
-from execution.staging import OutputRegistry,retire_dependents,BorrowedInputs
+from cuda_runtime.cache import ReplayCache
+from cuda_runtime.lifetime import OwnedReplay
+from cuda_runtime.staging import OutputRegistry,retire_dependents,BorrowedInputs
 
 
 def test_owned_buffers_reject_overlap_and_retained_backward():
@@ -87,8 +87,8 @@ def test_borrowed_empty_contract_uses_storage_identity_not_only_pointer():
 @pytest.mark.slow
 @pytest.mark.cpu
 def test_capture_helper_installs_borrow_guard_before_graphed_staging(monkeypatch):
-    from execution.capture import capture_autograd
-    monkeypatch.setattr('execution.backend_lifetime.install_backend_lifetime_guards',lambda:None)
+    from cuda_runtime.capture import capture_autograd
+    monkeypatch.setattr('cuda_runtime.backend_lifetime.install_backend_lifetime_guards',lambda:None)
     source=torch.ones(2)
     producer=OwnedReplay(lambda x:x)
     registry=OutputRegistry();registry.publish(source,producer,'fine')
@@ -187,7 +187,7 @@ def test_reset_does_not_destroy_resources_needed_by_backward():
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay')
 @pytest.mark.gpu_smoke
 def test_captured_borrowers_protect_retained_backward_and_reuse():
-    from execution.capture import capture_autograd
+    from cuda_runtime.capture import capture_autograd
     torch.manual_seed(29)
     source=torch.nn.Linear(8,8).cuda()
     target=torch.nn.Linear(8,4).cuda()

@@ -3,9 +3,9 @@ import copy
 import types
 import pytest
 import torch
-from model.attention_hierarchy import AttentionHierarchy
-from model.scale_integration import FiLMFusion
-from experiments.experiment import models
+from model.architecture.attention_hierarchy import AttentionHierarchy
+from model.architecture.scale_integration import FiLMFusion
+from experiments.tools.experiment import models
 
 
 def test_width_layout_factory_and_empty_coarse_fusion():

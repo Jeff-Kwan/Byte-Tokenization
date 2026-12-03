@@ -7,7 +7,7 @@ provenance record.
 """
 from pathlib import Path
 
-from execution.runtime_identity import workspace_cache_setting
+from cuda_runtime.runtime_identity import workspace_cache_setting
 
 
 def test_launch_script_documents_default_policy_without_enforcement():

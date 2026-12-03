@@ -2,9 +2,9 @@ import argparse
 import pytest
 import torch
 from torch import nn
-from model.variable_width_attention import VariableWidthAttentionBaseline
-from model.attention_hierarchy import LocalAttentionBlock
-from experiments.experiment import models
+from model.architecture.variable_width_attention import VariableWidthAttentionBaseline
+from model.architecture.attention_hierarchy import LocalAttentionBlock
+from experiments.tools.experiment import models
 
 
 def test_layout_and_factory():

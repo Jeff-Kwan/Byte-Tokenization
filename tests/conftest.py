@@ -1,6 +1,6 @@
 """Explicit control tiers; tests use production compiler limits.
 
-Large stress and sanitizer reproducers live in scripts/development. A small named set
+Standalone load diagnostics live in diagnostics/. A small named set
 of real CUDA controls forms the smoke tier; inexpensive mocked CUDA contracts are
 CPU tests. This mapping never drops a collected test.
 """
@@ -34,7 +34,7 @@ def cpu_never_initializes_cuda_or_compiles(request, monkeypatch):
         return
     # CPU controls exercise routing arithmetic through the exact undecorated
     # functions. CUDA smoke/extended checks cover their compiled wrappers.
-    import model.route_dedup as route_dedup
+    import model.runtime.route_dedup as route_dedup
     for name in ('first_occurrences', 'route_layout'):
         fn = getattr(route_dedup, name)
         monkeypatch.setattr(route_dedup, name, getattr(fn, '_torchdynamo_orig_callable', fn))

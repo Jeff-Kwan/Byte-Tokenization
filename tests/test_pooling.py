@@ -2,7 +2,7 @@ import argparse
 import pytest
 import torch
 
-from model.pooling import (POOLING_METHODS, FlexMeanQueryAttentionPool, MeanPool,
+from model.architecture.pooling import (POOLING_METHODS, FlexMeanQueryAttentionPool, MeanPool,
                            MeanQueryAttentionPool)
 
 
@@ -30,7 +30,7 @@ def test_registry_is_flex_default_plus_mean_control_only():
 
 
 def test_default_pooling_resolves_to_flex_and_explicit_mean_is_control():
-    from experiments.experiment import models
+    from experiments.tools.experiment import models
     base = dict(layers_per_scale=[[1, 2]], width=32, head_dim=16, coarse_width=64,
                 post_fine_layers=0, attention_window=32, lambda_byte=1.,
                 lambda_route=1.)

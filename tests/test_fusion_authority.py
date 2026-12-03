@@ -2,9 +2,9 @@
 import copy
 import pytest
 import torch
-from model.scale_integration import FiLMFusion, CoModulationFusion, align_completed
-from model.slot_fusion import SlotCrossAttentionFusion, _fourway
-from execution.compile import CompiledMethod
+from model.architecture.scale_integration import FiLMFusion, CoModulationFusion, align_completed
+from model.architecture.slot_fusion import SlotCrossAttentionFusion, _fourway
+from cuda_runtime.compile import CompiledMethod
 
 
 @pytest.mark.parametrize('kind', ['film', 'co-modulation'])

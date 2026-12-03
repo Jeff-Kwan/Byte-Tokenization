@@ -3,7 +3,7 @@ import copy
 import pytest
 import torch
 
-from model.attention_hierarchy import AttentionHierarchy
+from model.architecture.attention_hierarchy import AttentionHierarchy
 
 pytestmark = [pytest.mark.compile, pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA attention')]
 

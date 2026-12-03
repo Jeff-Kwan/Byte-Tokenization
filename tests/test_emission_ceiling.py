@@ -2,10 +2,10 @@ import copy
 import numpy as np
 import pytest
 import torch
-from experiments.experiment import filter_all_nul_windows
-from model.attention_hierarchy import AttentionHierarchy
+from experiments.tools.experiment import filter_all_nul_windows
+from model.architecture.attention_hierarchy import AttentionHierarchy
 from tests.attention_reference import cpu_attention
-from experiments.experiment import models
+from experiments.tools.experiment import models
 
 
 def test_nul_filter_preserves_mixed_and_short_windows():
@@ -39,7 +39,7 @@ def test_fast_ceiling_skips_only_rejected_window_and_matches_gradient(optimized,
     for (name,p),q in zip(m.named_parameters(),ref.parameters()):
         assert (p.grad is None)==(q.grad is None),name
         if p.grad is not None:torch.testing.assert_close(p.grad,q.grad,atol=2e-6,rtol=2e-4)
-    from experiments.experiment import make_optimizer
+    from experiments.tools.experiment import make_optimizer
     opts=[make_optimizer(model,.0001,1.,weight_decay=.1) for model in (m,ref)]
     for opt in opts:opt.step()
     for p,q in zip(m.parameters(),ref.parameters()):
@@ -55,9 +55,9 @@ def test_fast_ceiling_skips_only_rejected_window_and_matches_gradient(optimized,
 
 
 def test_policy_region_layout_runs_once_and_manages_rejected_results(monkeypatch):
-    import model.route_dedup as routing
-    from experiments.backbone_graph import AttentionBackboneGraphs
-    from model.pooling import MeanPool
+    import model.runtime.route_dedup as routing
+    from model.runtime.backbone_graph import AttentionBackboneGraphs
+    from model.architecture.pooling import MeanPool
     torch.manual_seed(180)
     fast=cpu_attention(AttentionHierarchy((1,1),dim=8,heads=2,window=4,post_depth=1,
                          pooling_factory=MeanPool,lambda_emit=.1,emission_ceiling=.5,
@@ -112,13 +112,13 @@ def test_policy_region_layout_runs_once_and_manages_rejected_results(monkeypatch
 def test_ceiling_replay_mixed_all_rejected_and_revisit(tmp_path):
     import argparse,json
     from pathlib import Path
-    from experiments.hierarchy_readiness import runtime
-    from experiments.experiment import make_optimizer
+    from profiling.model_setup import runtime
+    from experiments.tools.experiment import make_optimizer
     torch.set_num_threads(1)
     c=argparse.Namespace(**json.loads(Path('configs/pg19-hierarchy-128d-p01-window-penalty.json').read_text()))
     c.batch_size=2;c.length=256;c.coarse_bucket_size=128;c.emission_ceiling=.5
     torch.manual_seed(321);native=next(iter(models(c,'cuda').values()));fast=next(iter(models(c,'cuda').values()));fast.load_state_dict(native.state_dict())
-    from experiments.training_telemetry import TrainingTelemetry
+    from experiments.tools.training_telemetry import TrainingTelemetry
     tracker=TrainingTelemetry(tmp_path/'events.jsonl',model_name='fast')
     fast.training_observer=tracker
     graph=runtime(fast,c);opts=[make_optimizer(m,.0001,1.,weight_decay=.1) for m in (native,fast)]

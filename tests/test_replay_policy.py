@@ -1,6 +1,6 @@
 """Policy contract tests use opaque keys and no GPU/model fixtures."""
 import pytest
-from execution.replay_policy import BucketDemand, smallest_compatible
+from cuda_runtime.replay_policy import BucketDemand, smallest_compatible
 
 
 def test_generic_capacity_matching_preserves_semantics():

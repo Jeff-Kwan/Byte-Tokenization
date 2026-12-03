@@ -3,8 +3,8 @@ from copy import deepcopy
 import pytest
 import torch
 
-from experiments.region_graph import capture_region
-from experiments.microbatch import backward_microbatch
+from model.runtime.region_graph import capture_region
+from experiments.tools.microbatch import backward_microbatch
 
 
 class ReplayedStage(torch.nn.Module):

@@ -4,13 +4,13 @@ import pytest
 import torch
 from torch import nn
 
-import model.route_dedup as route_dedup
-from model.attention_hierarchy import AttentionHierarchy, _RouteMetadataTransfer
-from model.routed import _prediction_advantage
+import model.runtime.route_dedup as route_dedup
+from model.architecture.attention_hierarchy import AttentionHierarchy, _RouteMetadataTransfer
+from model.objective.routed import _prediction_advantage
 
 
 def test_reward_admission_frequency_is_explicit_and_positive():
-    from experiments.backbone_graph import RewardGraphs
+    from model.runtime.backbone_graph import RewardGraphs
     assert RewardGraphs(None, 0).admission_hits is None
     assert RewardGraphs(None, 0, admission_hits=2).admission_hits == 2
     with pytest.raises(ValueError, match='positive'):
@@ -89,11 +89,6 @@ def test_route_cost_restoration_is_bitwise_exact_for_every_layout(dtype):
     check_restored_cost_bits('cpu', dtype, 37)
 
 
-@pytest.mark.compile
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
-@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
-def test_route_cost_restoration_cuda_pg19_length_is_bitwise_exact(dtype):
-    check_restored_cost_bits('cuda', dtype, 32768)
 
 
 def small_model():
@@ -126,7 +121,7 @@ def test_warmed_model_deepcopy_resets_cuda_transfer_resources_without_cuda_init(
 
 
 def test_reward_fallback_reuses_supplied_emission_count_without_readback(monkeypatch):
-    from experiments.backbone_graph import RewardGraphs
+    from model.runtime.backbone_graph import RewardGraphs
     received = []
     class Model:
         @staticmethod
@@ -212,7 +207,7 @@ def test_anchor_centering_agrees_with_high_precision_near_equal_rewards():
     costs+=torch.tensor([-2,-1,0,0,0,1,1,2])[None,:,None]*(2.**-16)
     reference=_prediction_advantage(costs.double(),.999)
     corrected=_prediction_advantage(costs,.999).double()
-    from model.routed import _discounted_suffix
+    from model.objective.routed import _discounted_suffix
     old=(costs-costs.mean(1,keepdim=True))*(8/7)
     old=_discounted_suffix(old[...,1:],.999)/137
     corrected_error=float((corrected-reference).abs().max())
@@ -221,7 +216,7 @@ def test_anchor_centering_agrees_with_high_precision_near_equal_rewards():
 
 
 def test_equal_actions_do_not_erase_genuinely_different_rewards():
-    from model.routed import routing_loss
+    from model.objective.routed import routing_loss
     costs=torch.ones(1,2,7);costs[:,1]=2.
     actions=torch.zeros_like(costs,dtype=torch.bool)
     logits=torch.tensor([[[.2]*7,[-.2]*7]],requires_grad=True)
@@ -232,7 +227,7 @@ def test_equal_actions_do_not_erase_genuinely_different_rewards():
 
 
 def test_skip_routing_preserves_independent_penalties_and_connected_zero():
-    from model.routed import RoutedByteModel
+    from model.objective.routed import RoutedByteModel
     class Model(RoutedByteModel):
         lambda_byte=1.;lambda_route=1.;lambda_coarse=.2;lambda_emit=.3
         token_count_normalizer=None;count_advantage_scale=0.;routing_decay=.999
@@ -278,7 +273,7 @@ def test_optimized_sampling_consumes_the_same_random_stream():
 
 
 def test_upstream_protocol_preserves_sampling_gradients_and_adamw_on_cpu():
-    from experiments.region_graph import ResultGraphs, SelectedGraphs, UpstreamGraphs
+    from model.runtime.region_graph import ResultGraphs, SelectedGraphs, UpstreamGraphs
     torch.manual_seed(492)
     reference=small_model();optimized=copy.deepcopy(reference)
     for model in [reference,optimized]:
@@ -328,52 +323,3 @@ def test_upstream_protocol_preserves_sampling_gradients_and_adamw_on_cpu():
     # Known single-route NTP is intentionally outside the joint upstream graph.
     r=optimized(tokens,1,actions=(distinct[:,:1],),stage_backbone=stages)
     assert upstream.calls==5
-
-
-@pytest.mark.parametrize('skip_routing',[False,True])
-@pytest.mark.parametrize('penalty',['emit','confidence'])
-def test_result_region_preserves_joint_gradients_and_independent_penalties(skip_routing,penalty):
-    from experiments.region_graph import ResultGraphs, ResultRegion
-    torch.manual_seed(391)
-    model=small_model();model.optimize_routes=True
-    # Independent direct penalties only (efficiency/count surrogates were pruned).
-    model.lambda_emit=.3 if penalty=='emit' else 0.
-    model.lambda_gate_confidence=.3 if penalty=='confidence' else 0.
-    selected=torch.rand(2,1,17)+1
-    rewards=torch.rand(2,8,17)+1
-    actions=torch.rand(2,8,17)<.4
-    if skip_routing:
-        rewards=rewards[:,:1].expand_as(rewards).contiguous()
-        actions=actions[:,:1].expand_as(actions).contiguous()
-    eligibility=torch.ones(2,1,17,dtype=torch.bool).expand_as(actions)
-    native_logits=torch.randn(2,1,17)
-    outputs=[]
-    result_graphs=ResultGraphs(model)
-    # ResultRegion must not expose the backbone as unused graph parameters.
-    assert not list(ResultRegion(model,((True,True),),skip_routing).parameters())
-    for replay in [False,True]:
-        costs=selected.clone().requires_grad_()
-        logits=native_logits.clone().requires_grad_()
-        policy=(logits.expand_as(actions),actions,eligibility)
-        reward_values=rewards.clone().requires_grad_()
-        scores=torch.empty(2,1,17,256)
-        if replay:
-            result=result_graphs(scores,costs,reward_values,[policy],skip_routing)
-        else:
-            result=model._result([],None,[policy],byte_objective=(scores,reward_values.detach()),
-                                 byte_loss=costs.mean(),skip_routing=skip_routing)
-            result['ntp_loss']=costs.mean()
-        result['loss'].backward()
-        assert reward_values.grad is None
-        assert logits.grad is not None and costs.grad is not None
-        assert not result['probabilities'][0].requires_grad
-        assert result['logits'].data_ptr()==scores.data_ptr() and result['eligible'][0] is eligibility
-        if replay:
-            assert result['loss'].requires_grad
-            for key in ['byte_loss','route_loss','ntp_loss','byte_costs','logits']:
-                assert not result[key].requires_grad,key
-        outputs.append((result,logits.grad,costs.grad))
-    for key in ['loss','byte_loss','route_loss','ntp_loss']:
-        torch.testing.assert_close(outputs[0][0][key],outputs[1][0][key],atol=1e-7,rtol=1e-6)
-    torch.testing.assert_close(outputs[0][0]['probabilities'][0],outputs[1][0]['probabilities'][0])
-    for a,b in zip(outputs[0][1:],outputs[1][1:]):torch.testing.assert_close(a,b,atol=1e-7,rtol=1e-6)

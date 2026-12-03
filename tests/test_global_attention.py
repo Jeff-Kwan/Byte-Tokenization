@@ -1,6 +1,6 @@
 import pytest
 import torch
-from model.global_attention import GlobalAttention
+from model.architecture.global_attention import GlobalAttention
 
 
 @pytest.mark.parametrize('position', ['none', 'rope'])
@@ -11,9 +11,9 @@ def test_global_causal_formula_and_gradients(position):
     y=m(x)
     changed=x.detach().clone(); changed[:,9:]+=10
     torch.testing.assert_close(y[:,:9],m(changed)[:,:9])
-    from model.global_attention import _rotate_pair
+    from model.architecture.global_attention import _rotate_pair
     q,k,v=m.qkv(x).unflatten(-1,(3,2,16)).unbind(2)
-    if position=='rope':q,k=_rotate_pair(q,k,m.rope_cos,m.rope_sin)
+    if position=='rope':q,k=_rotate_pair(q,k,m.rope_cos[:,:x.size(1)],m.rope_sin[:,:x.size(1)])
     q,k,v=[a.transpose(1,2) for a in (q,k,v)]
     score=(q@k.transpose(-1,-2))/4
     mask=torch.ones(17,17,dtype=torch.bool).tril()
@@ -25,14 +25,16 @@ def test_global_causal_formula_and_gradients(position):
 
 
 def test_no_dense_mask_and_replay_adapter_contract():
-    from model.local_attention import LocalAttention
-    from experiments.region_graph import attention_resources
+    from model.architecture.local_attention import LocalAttention
+    from model.runtime.region_graph import attention_resources
     m=GlobalAttention(32,2)
     assert isinstance(m,LocalAttention)
     resources=attention_resources([m],17,torch.device('cpu'))
     assert len(resources)==1 and m.block_mask is None
     old=m.rope_cos
     m.prepare(33,'cpu')
+    assert resources[0][1] is old and m.rope_cos is old
+    m.prepare(old.size(1)+1,'cpu')
     assert resources[0][1] is old and m.rope_cos is not old
     with pytest.raises(ValueError):GlobalAttention(position_encoding='alibi')
 
@@ -46,9 +48,9 @@ def test_coarse_right_padding_does_not_change_valid_prefix():
 
 
 def test_coarse_factory_checkpoint_and_rng():
-    from experiments.hierarchy_readiness import config
-    from experiments.experiment import models
-    from model.local_attention import ALiBiLocalAttention
+    from profiling.model_setup import config
+    from experiments.tools.experiment import models
+    from model.architecture.local_attention import ALiBiLocalAttention
     c=config();c.compile=False;c.coarse_mixer='swa'
     torch.manual_seed(52);old=next(iter(models(c,torch.device('cpu')).values()))
     state=torch.random.get_rng_state()
@@ -70,7 +72,7 @@ def test_coarse_factory_checkpoint_and_rng():
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay')
 def test_regional_rope_replay_gradients_and_optimizer():
     import copy
-    from experiments.region_graph import capture_region,attention_resources
+    from model.runtime.region_graph import capture_region,attention_resources
     torch.set_num_threads(1);torch.manual_seed(7)
     fast=GlobalAttention(64,2,'rope',backend='flash').cuda()
     native=copy.deepcopy(fast);native.use_compile=False

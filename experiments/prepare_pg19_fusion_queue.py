@@ -16,7 +16,7 @@ VARIANTS=('film','co-modulation','flex','film-confidence')
 def prepare(output):
     output=output.resolve();output.mkdir(parents=True,exist_ok=False)
     source=output/'source';source.mkdir();hashes={}
-    for directory in ('execution','model','experiments','scripts'):
+    for directory in ('cuda_runtime','model','experiments','profiling','diagnostics'):
         for path in (ROOT/directory).rglob('*.py'):
             relative=path.relative_to(ROOT);dest=source/relative
             dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(path,dest)
@@ -26,7 +26,7 @@ def prepare(output):
         c=json.loads((ROOT/f'configs/pg19-128d-fusion-{name}.json').read_text())
         c['output']=str(output/f'{index:02d}-{name}')
         config=configs/f'{index:02d}-{name}.json';config.write_text(json.dumps(c,indent=2)+'\n')
-        entries.append(dict(name=name,config=str(config),output=c['output'],hierarchy=True,preflight=False))
+        entries.append(dict(name=name,config=str(config),output=c['output'],hierarchy=True))
     manifest=output/'manifest.json'
     manifest.write_text(json.dumps(dict(source=str(source),runs=entries),indent=2)+'\n')
     (output/'source-manifest.json').write_text(json.dumps(dict(

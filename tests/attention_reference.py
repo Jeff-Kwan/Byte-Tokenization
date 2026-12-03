@@ -1,8 +1,8 @@
 """Small CPU SDPA reference for SWA functional controls."""
 import torch
 from torch.nn import functional as F
-from model.local_attention import LocalAttention
-from model.global_attention import GlobalAttention
+from model.architecture.local_attention import LocalAttention
+from model.architecture.global_attention import GlobalAttention
 
 
 def cpu_attention(model):

@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 import torch
 
-from experiments.experiment import windows
+from experiments.tools.experiment import windows
 
 
 @pytest.mark.parametrize('device', ['cpu', 'cuda'])
@@ -20,7 +20,7 @@ def test_byte_windows_preserve_integer_tokens(device):
 
 
 def test_staging_cpu_exact_order_capacity_and_reuse():
-    from experiments.input_pipeline import PinnedWindowLoader
+    from experiments.tools.input_pipeline import PinnedWindowLoader
     stream=np.tile(np.arange(256,dtype=np.uint8),5)
     loader=PinnedWindowLoader(stream,3,257,'cpu')
     for starts,length in [([0,17,263],257),([22,531],128),([4,39,220],257),([99],17),([80,300],256)]:
@@ -38,7 +38,7 @@ def test_staging_cpu_exact_order_capacity_and_reuse():
 @pytest.mark.compile
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA staging lifetime')
 def test_pinned_staging_preserves_tokens_with_asynchronous_consumers():
-    from experiments.input_pipeline import PinnedWindowLoader
+    from experiments.tools.input_pipeline import PinnedWindowLoader
     stream=np.tile(np.arange(256,dtype=np.uint8),5)
     loader=PinnedWindowLoader(stream,3,257,'cuda')
     history=[]

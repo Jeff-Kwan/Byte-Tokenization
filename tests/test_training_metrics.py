@@ -4,7 +4,7 @@ from collections import Counter
 import pytest
 import torch
 
-from experiments.experiment import Metrics, emitted_lengths, emitted_length_histogram
+from experiments.tools.experiment import Metrics, emitted_lengths, emitted_length_histogram
 
 
 def result(actions, loss=1.25):
@@ -54,7 +54,7 @@ def test_packed_metrics_match_weighted_values_and_keep_details_optional(monkeypa
 
 def test_light_metrics_never_compute_histograms(monkeypatch):
     def forbidden(*args):raise AssertionError('histogram must be omitted')
-    monkeypatch.setattr('experiments.experiment.emitted_length_histogram',forbidden)
+    monkeypatch.setattr('experiments.tools.experiment.emitted_length_histogram',forbidden)
     m=Metrics(Namespace(),details=False)
     m.add(result(torch.ones(1,8,5,dtype=torch.bool)),torch.zeros(1,5,dtype=torch.long))
     assert 'token_length_counts_bytes' not in m.summary()['gates'][0]
@@ -70,7 +70,7 @@ def test_baseline_metrics_have_no_gates_or_route_fields():
 
 @pytest.mark.slow
 def test_replay_flags_reject_invalid_combinations_before_data_access(tmp_path,monkeypatch):
-    from experiments import experiment
+    from experiments.tools import experiment
     config=Namespace(steps=1,length=5,batch_size=2,eval_windows=1,log_every=1,head_dim=2,width=4,
                      checkpoint_every=250,layers_per_scale=[[2,2]],group_size=8,lr=.001,cuda_graph_selected=True)
     monkeypatch.setattr(experiment,'open_bytes',lambda *args:pytest.fail('validation must precede data access'))
@@ -82,7 +82,8 @@ def test_replay_flags_reject_invalid_combinations_before_data_access(tmp_path,mo
 def test_training_wires_region_replay_without_nested_stage_graphs(tmp_path,monkeypatch):
     import json
     import numpy as np
-    from experiments import experiment,region_graph
+    from experiments.tools import experiment
+    from model.runtime import region_graph
     calls=[];hierarchy=True
 
     class Model(torch.nn.Module):
