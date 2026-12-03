@@ -2,7 +2,8 @@ from argparse import Namespace
 
 import torch
 
-from experiments.tools.experiment import cosine_lr, learning_rate_metrics, make_optimizer, set_learning_rate
+from experiments.tools.experiment import cosine_lr
+from experiments.tools.optimizer import learning_rate_metrics, make_optimizer, set_learning_rate
 
 
 def test_gate_learning_rate_default_override_and_cosine():

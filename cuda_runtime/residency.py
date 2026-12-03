@@ -12,7 +12,7 @@ from collections import deque
 import torch
 from cuda_runtime import memory_metrics
 from cuda_runtime.spec import Allocation,Resources
-from cuda_runtime.estimates import forecast,scaling
+from cuda_runtime.estimates import forecast
 
 
 class CudaMemory:
@@ -55,7 +55,7 @@ class Registration:
 
 class ResidencyManager:
     def __init__(self,memory=None,*,shared_resources=lambda:()):
-        self.memory=memory or CudaMemory();self.registrations=[];self.active=False
+        self.memory=memory or CudaMemory();self.registrations=[];self.by_cache={};self.by_name={};self.active=False
         self.step_changed=False;self.boundary_pressure=False;self.calibrating=False;self.next_calibration=True;self.current=set()
         self.modes=set();self.mode=None;self.observations={};self.capture_observations={};self.capture_residency={};self.margin={};self.native_margin={}
         self.native_steps=[];self.native_envelope=0;self.events=deque(maxlen=128);self.clock=0;self.access={}
@@ -65,18 +65,18 @@ class ResidencyManager:
         self.native_base_ordinary=0;self.native_origin=None;self.last_calibration=[]
         self.memory_epoch=0;self.entry_signature=None;self.deferred={};self.deferred_skips=0
         self.proposals=set()
-        self.execution={};self.phase_names={};self.next_probe=None;self.force_native=set();self.measuring=False
+        self.execution={};self.phase_names={};self.measuring=False
         self.operating={};self.operating_features={};self.error_evidence={}
         self.boundary_capture_need=0
-        self.step_clock=0;self.last_native_step=0
-        self.chunk_clock=0
+        self.step_clock=0
         self.owner_tokens=weakref.WeakKeyDictionary()
         self.shared_resources=shared_resources
         self.ensure_clock=0;self.pressure_failures={};self.pressure_skips=0
         self.static_storage={};self.shared_storage={}
 
     def register(self,cache,name,size,release,*,resources=lambda entry:Resources(),features=None,dependencies=()):
-        self.registrations.append(Registration(cache,name,size,release,resources,features,tuple(dependencies)));cache.residency=self
+        registration=Registration(cache,name,size,release,resources,features,tuple(dependencies))
+        self.registrations.append(registration);self.by_cache[cache]=registration;self.by_name[name]=registration;cache.residency=self
         cache.resources=resources
         cache.residency_name=name
 
@@ -85,7 +85,7 @@ class ResidencyManager:
 
     def _features(self,name,size):
         base=name.split('|')[0].split('/')[0]
-        r=next((r for r in self.registrations if r.name==base),None)
+        r=self.by_name.get(base)
         return tuple(r.features(size)) if r is not None and r.features is not None else (*size,math.prod(size))
 
     @staticmethod
@@ -95,17 +95,13 @@ class ResidencyManager:
         if self.active:raise RuntimeError('finish the previous step before beginning residency planning')
         mode=str(torch.get_autocast_dtype('cuda')) if torch.is_autocast_enabled('cuda') else 'fp32'
         self.step_clock+=1
-        self.chunk_clock=0
         self.mode=mode
-        probe=self.next_probe;self.next_probe=None
-        self.active=True;self.calibrating=mode not in self.modes or (self.next_calibration and probe is None)
-        self.measuring=self.calibrating or probe is not None
-        self.force_native=set() if probe is None else set(probe)
+        self.active=True;self.calibrating=mode not in self.modes or self.next_calibration
+        self.measuring=self.calibrating
         self.next_calibration=False;self.execution={};self.phase_names={};self.operating_features={}
         self.step_changed=False;self.current.clear();self.features={};self.phase=None;self.segments=[];self.native_origin=None
         self.boundary_capture_need=0
         if self.measuring:self.memory.reset_segment()
-        self.start_allocated=self.memory.allocated()
 
     def begin_chunk(self):
         """One forward/backward chunk within the current optimizer step.
@@ -121,7 +117,6 @@ class ResidencyManager:
                 raise RuntimeError('optimizer-step chunks must use the same outer autocast mode')
             if self.measuring:self._close_phase()
             self.execution.clear();self.phase_names.clear();self.requests.clear()
-        self.chunk_clock+=1
 
     def _ordinary_allocated(self):
         method=getattr(self.memory,'ordinary_allocated',None)
@@ -131,7 +126,7 @@ class ResidencyManager:
         method=getattr(self.memory,'exact_available',None) if exact else None
         return method(self.snapshot) if method is not None else self.memory.available(self.snapshot)
 
-    def replay_allowed(self,cache):return not self.calibrating and cache not in self.force_native
+    def replay_allowed(self,cache):return not self.calibrating
 
     def _base_name(self,cache):
         return cache.residency_name if self.mode in (None,'fp32') else cache.residency_name+'/'+self.mode
@@ -144,7 +139,7 @@ class ResidencyManager:
     def _name(self,cache):return self.phase_names.get(cache,self._base_name(cache))
 
     def _registration(self,cache):
-        return next(r for r in self.registrations if r.cache is cache)
+        return self.by_cache[cache]
 
     def _refresh(self,snapshot=None):
         self.snapshot=self.memory.snapshot() if snapshot is None else snapshot;self.dirty=False
@@ -198,10 +193,6 @@ class ResidencyManager:
             if live:self.owner_tokens[owner]=live
             else:del self.owner_tokens[owner]
 
-    @staticmethod
-    def _ratio(wanted,have):
-        return scaling(wanted,have)
-
     def _estimate(self,table,name,size):
         wanted=self._features(name,size)
         groups=[table[name]] if table.get(name) else [values for key,values in table.items() if key.split('|')[0]==name.split('|')[0]]
@@ -219,7 +210,7 @@ class ResidencyManager:
 
     def _context_clock(self,name):
         base=name.split('|')[0].split('/')[0]
-        r=next((r for r in self.registrations if r.name==base),None)
+        r=self.by_name.get(base)
         return max(self.step_clock,r.cache.demand.clock) if r is not None else self.step_clock
 
     def _error(self,kind,name,value):
@@ -280,13 +271,6 @@ class ResidencyManager:
             if serving is not None:self.proposals.discard((cache,serving))
         self._mark(stage_name,size)
         return fits
-
-    def resume(self,cache,key):
-        if not self.active:return
-        if self.measuring:self._close_phase()
-        allocation=self._allocation(cache,key);name=self._phase_name(cache,allocation)
-        self.requests[cache]=key;self.phase_names[cache]=name
-        self._mark(name,allocation.capacity,cache)
 
     def _full_envelope(self,extra=None):
         wanted={}
@@ -463,7 +447,9 @@ class ResidencyManager:
             leaf=next(t for t in remaining if not any(self._resource_owner(*entries[t]) in entries[u][0].resources(entries[u][1]).dependencies for u in remaining if u!=t))
             ordered.append(leaf);remaining.remove(leaf)
         for token in ordered:
-            r,removed=entries.pop(token);r.release(token[1]);self.access.pop(token,None);del removed
+            r,removed=entries.pop(token);r.release(token[1]);r.cache.evictions+=1
+            if r.cache.retirement is not None:r.cache.retirement.evictions+=1
+            self.access.pop(token,None);del removed
         self._drop_bookkeeping();self.memory.collect();self._refresh()
         return ordered
 
@@ -486,6 +472,33 @@ class ResidencyManager:
         retirement.blocked+=1
         self._shortage(self._pressure_key(0,False,context),0,float('-inf'),0)
         return False
+
+    def trim(self,cache,*,limit=None,byte_budget=None,footprint=lambda:0,incoming=0,keep=()):
+        """Reclaim a cache's local excess with one safe synchronization.
+
+        Local limits concern disposable cache residency, not hardware capacity.
+        Active autograd owners and their consumers remain protected. Forward-only
+        entries may be released after queued uses finish, even if accessed in
+        this step; their consumers already own copied results.
+        """
+        limit=cache.limit if limit is None else limit
+        keep=set(keep)
+        def excessive():
+            return len(cache.entries)>limit or (byte_budget is not None and footprint()+incoming>byte_budget)
+        if not excessive():return True
+        if set(cache.entries)<=keep:return False
+        self._quiesce();entries=self._entries()
+        for candidate in cache.demand.eviction_order(cache.entries):
+            if not excessive():break
+            if candidate in keep:continue
+            closure=self._closure((cache,candidate),entries)
+            if any(t[0] is cache and t[1] in keep for t in closure):continue
+            # No-grad replay has no outstanding autograd owner. Its output use
+            # completes at the single synchronization above.
+            pinned={t for t in closure if self._resource_owner(*entries[t]) is not None}
+            if self._protected(pinned,entries):continue
+            self._release_closure(entries,closure)
+        return not excessive()
 
     def ensure(self,needed,required=True,context=None):
         self.ensure_clock+=1
@@ -539,7 +552,6 @@ class ResidencyManager:
                 self.native_base_ordinary=max(self.native_base_ordinary,self.native_origin)
             self.last_calibration=[dict(region=n,capacity=s,ordinary_start=a,ordinary_suffix_peak=max(x[3] for x in self.segments[i:])) for i,(n,s,a,_) in enumerate(self.segments)]
             if self.calibrating:
-                self.last_native_step=self.step_clock
                 previous=next((i for i,(features,_) in enumerate(self.native_steps) if features==self.operating_features),None)
                 if previous is None:self.native_steps.append((dict(self.operating_features),observed))
                 else:self.native_steps[previous]=(dict(self.operating_features),max(observed,self.native_steps[previous][1]))
@@ -547,7 +559,7 @@ class ResidencyManager:
             self.modes.add(self.mode);self.calibration_steps+=1
             self.memory_epoch+=1;self.deferred.clear()
         changed=self.measuring or self.step_changed or self.boundary_pressure
-        self.active=False;self.calibrating=False;self.measuring=False;self.force_native.clear();self.current.clear();self.boundary_pressure=False
+        self.active=False;self.calibrating=False;self.measuring=False;self.current.clear();self.boundary_pressure=False
         # No snapshots/mem_get_info on steady replay hits or ordinary boundaries.
         if changed:self.ensure(max(self._full_envelope(),self.boundary_capture_need),required=False)
         # Demand-history turnover alone does not require calibration. Native
@@ -559,10 +571,10 @@ class ResidencyManager:
 
     def clear_step(self):
         """Called by the adapter after its quiescent clear; estimates survive."""
-        self.active=self.calibrating=self.measuring=False;self.current.clear();self.pending=None;self.force_native.clear()
+        self.active=self.calibrating=self.measuring=False;self.current.clear();self.pending=None
         self.requests.clear();self.phase=None;self.dirty=True
         self.deferred.clear()
-        self.operating.clear();self.proposals.clear();self.next_probe=None
+        self.operating.clear();self.proposals.clear()
         self.owner_tokens.clear();self.access.clear();self.pool_owners.clear();self.entry_signature=None
         self.pressure_failures.clear()
         self.static_storage.clear();self.shared_storage.clear()

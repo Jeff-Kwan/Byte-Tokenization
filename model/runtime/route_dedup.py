@@ -21,7 +21,7 @@ _compiled_restore_route_costs = torch.compile(_restore_route_costs_native, fullg
 
 
 @torch.no_grad()
-def restore_route_costs(selected_costs, reward_costs, first, compact):
+def restore_route_costs(selected_costs, reward_costs, first, compact, *, compiled=True):
     """Restore original route multiplicity without altering reward bits or RNG.
 
     ``compact`` retains route_layout's fixed capacity including dummy entries;
@@ -38,7 +38,7 @@ def restore_route_costs(selected_costs, reward_costs, first, compact):
                                     or reward_costs.dtype != selected_costs.dtype
                                     or reward_costs.device != selected_costs.device):
         raise ValueError('reward costs must match selected costs in length, dtype and device')
-    function = _compiled_restore_route_costs if selected_costs.is_cuda else _restore_route_costs_native
+    function = _compiled_restore_route_costs if compiled and selected_costs.is_cuda else _restore_route_costs_native
     # Integer views prevent pointwise compiler promotions from canonicalizing
     # NaN payloads in noncanonical floating dtypes. These are views, not casts.
     # The canonical FP32 CE-cost path is bit-tested on CUDA and stays unchanged.
@@ -50,7 +50,6 @@ def restore_route_costs(selected_costs, reward_costs, first, compact):
     return function(selected_costs, reward_costs, first, compact)
 
 
-@torch.compile(fullgraph=True, dynamic=True)
 def first_occurrences(actions):
     routes = actions.size(1)
     equal = (actions[:, :, None] == actions[:, None, :]).all(-1)

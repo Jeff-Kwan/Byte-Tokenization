@@ -19,12 +19,12 @@ class MeanPool(nn.Module):
         Offsets start at zero. Repeated final offsets denote empty padding.
         Byte states may be shared across all G routes.
         """
-        return self.forward_prepared((self.prepare(hidden),), ends, rows=rows)
+        return self.forward_prepared(self.prepare(hidden), ends, rows=rows)
 
     def prepare(self, hidden):
         """Build the shared byte prefix once before selecting route rows."""
         prefix = hidden.float().transpose(2, 3).contiguous().cumsum(-1).transpose(2, 3)
-        return F.pad(prefix, (0, 0, 1, 0))
+        return (F.pad(prefix, (0, 0, 1, 0)),)
 
     def forward_prepared(self, prepared, ends, *, rows=None):
         prefix, = prepared
@@ -90,7 +90,7 @@ class MeanQueryAttentionPool(nn.Module):
 
     def _prepare(self, hidden):
         normalized = self.kv_norm(hidden)
-        return self.key(normalized), self.value(normalized), self.mean.prepare(hidden)
+        return self.key(normalized), self.value(normalized), self.mean.prepare(hidden)[0]
 
     def prepare(self, hidden):
         if getattr(self, 'compile_preparation', False) and hidden.is_cuda:
@@ -106,7 +106,7 @@ class MeanQueryAttentionPool(nn.Module):
 
     def forward_prepared(self, prepared, ends, *, rows=None):
         keys, values, prefix = prepared
-        query = (self._query_compiler(self, prefix, ends, rows) if prefix.is_cuda else
+        query = (self._query_compiler(self, prefix, ends, rows) if self.compile_preparation and prefix.is_cuda else
                  self._patch_query(prefix, ends, rows))
         if query.size(2) == 0:
             return self.output(query).float()
@@ -115,7 +115,7 @@ class MeanQueryAttentionPool(nn.Module):
         return self.output(self._attention(query, keys, values, ends)).float()
 
     def _attention(self, query, keys, values, ends):
-        if query.is_cuda:
+        if self.compile_preparation and query.is_cuda:
             return self._attention_compiler(self, query, keys, values, ends)
         return self._segmented_attention(query, keys, values, ends)
 

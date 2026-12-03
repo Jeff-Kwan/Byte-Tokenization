@@ -39,13 +39,7 @@ def native_reference(model):
     model.__dict__.pop('_byte_objective_compiler', None)
     pool = model.pooling[0]
     pool.compile_preparation = False
-    def pool_forward(prepared, ends, *, rows=None):
-        keys, values, prefix = prepared
-        query = pool._patch_query(prefix, ends, rows)
-        if rows is not None:
-            keys, values = keys.index_select(0, rows), values.index_select(0, rows)
-        return pool.output(pool._segmented_attention(query, keys, values, ends)).float()
-    pool.forward_prepared = pool_forward
+    pool._attention = pool._segmented_attention
     model.merge.backend = 'native'
     return model
 
@@ -75,6 +69,12 @@ def workflow(tmp_path_factory):
     torch.nn.init.normal_(fast.gates[0].weight, std=.03)
     reference = native_reference(copy.deepcopy(fast))
     reference.optimize_routes = False
+    # Compare differentiation at identical detached RL returns. Tiny BF16 CE
+    # differences otherwise get amplified by leave-one-out reward centering;
+    # output/cost agreement remains checked independently below.
+    comparison_costs = {}
+    route_objective = reference._routing_objective
+    reference._routing_objective = lambda costs, policies: route_objective(comparison_costs['costs'], policies)
     graph = AttentionBackboneGraphs(fast, 2, selected_replay=True, reward_replay=True,
                 coarse_bucket_size=32, reward_cache=2, reward_admission_hits=2,
                 reward_cache_gib=1.)
@@ -113,14 +113,16 @@ def workflow(tmp_path_factory):
             fast.load_state_dict(reference.state_dict())
             optimizers[1].load_state_dict(copy.deepcopy(optimizers[0].state_dict()))
             tracker.begin(step, [dict(batch_row=i, source_byte_offset=i*128) for i in range(2)])
-            outputs = []
-            for model, optimizer, adapter in zip((reference, fast), optimizers, (None, graph)):
+            outputs = {}
+            for label,model,optimizer,adapter in (('fast',fast,optimizers[1],graph),
+                                                   ('reference',reference,optimizers[0],None)):
                 optimizer.zero_grad(set_to_none=True)
                 with torch.autocast('cuda', dtype=torch.bfloat16, cache_enabled=False):
                     result = model(tokens, 3, actions=(masks,), stage_backbone=adapter)
+                if label=='fast':comparison_costs['costs']=result['byte_costs'].detach()
                 result['loss'].backward()
-                outputs.append(result)
-            expected, actual = outputs
+                outputs[label]=result
+            expected, actual = outputs['reference'],outputs['fast']
             for key in ('loss', 'byte_loss', 'route_loss', 'byte_costs'):
                 close('outputs', f'{name}/{key}', actual[key], expected[key], atol=.02, rtol=.01)
             check('routing', name+'/actions', lambda: require(torch.equal(actual['actions'][0], masks), 'sampled actions changed'))
@@ -218,7 +220,7 @@ def native_cuda_controls(check,close,require,metrics):
     selected=torch.tensor([1.,-0.,float('inf'),float('nan')],device='cuda').view(1,1,4)
     reward=selected.flip(-1)
     first=torch.tensor([[0,1,1]],device='cuda');compact=torch.tensor([1,0],device='cuda')
-    restored=restore_route_costs(selected,reward,first,compact)
+    restored=restore_route_costs(selected,reward,first,compact,compiled=False)
     check('native_cuda','exact reward gather',lambda:require(torch.equal(restored.view(torch.int32),torch.cat((selected,reward,reward),1).view(torch.int32)), 'restored payload/multiplicity changed'))
     class TinyBaseline(torch.nn.Module):
         gates=()

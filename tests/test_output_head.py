@@ -21,7 +21,7 @@ def test_actual_output_modules_gradients_and_optimizer(width,vocab,kind):
     m=head(width,vocab,kind);reference=copy.deepcopy(m)
     x=torch.randn(2,1,7,width,requires_grad=True);y=x.detach().clone().requires_grad_()
     tokens=torch.randint(vocab,(2,7))
-    scores,costs=m._byte_objective([x],tokens)
+    scores,costs=m._byte_objective(x,tokens)
     expected=reference.readout(reference.out_norm(y))
     ce=F.cross_entropy(expected[:,:,:-1].reshape(-1,vocab).float(),tokens[:,1:].flatten(),reduction='none').reshape(2,1,6)
     torch.testing.assert_close(scores,expected)

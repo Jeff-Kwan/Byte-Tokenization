@@ -17,3 +17,13 @@ execution use these same methods and parameters.
 Training objectives belong in `../objective/`; execution adapters and compilation
 helpers in `../runtime/`. Changing an activation or projection should change its
 actual model method, not introduce another optimized formula.
+
+Local and global attention implement `prepare(length, device)` and
+`prepared_resources()`. Replay retains these resources through that interface;
+attention types do not inherit from one another for discovery. Pool preparation
+returns a tuple in every implementation. Mixers are constructed directly while
+preserving projection names and seeded initialization order.
+
+Training route planning, host metadata transfer and selected/reward execution
+live in `../runtime/routed_execution.py`; this directory defines the predictor
+computations used by both native and replay execution.

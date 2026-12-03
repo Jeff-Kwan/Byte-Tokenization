@@ -119,6 +119,7 @@ def main():
     parser.add_argument('--plot-max-age',type=int,default=16)
     parser.add_argument('--min-count',type=int,default=100)
     parser.add_argument('--bootstrap',type=int,default=2000)
+    parser.add_argument('--bootstrap-seed',type=int,help='bootstrap resampling seed (default collection seed)')
     args=parser.parse_args()
     if args.bins<1 or args.max_age<0 or args.bootstrap<1 or args.plot_max_age<1 or args.min_count<1:
         parser.error('positive bin/bootstrap/plot settings and nonnegative max age required')
@@ -126,7 +127,7 @@ def main():
     report=dict(window_count=meta['window_count'],window_length=meta['window_length'],provenance=meta,
         alignment='NLL at byte j predicts byte j from j-1; emission at j first affects prediction of j+1.',models={})
     for label,z in data.items():
-        report['models'][label]=summarize(z['costs'],z['emissions'],args.bins,args.max_age,seed=meta['seed'] if args.seed is None else args.seed,bootstrap=args.bootstrap)
+        report['models'][label]=summarize(z['costs'],z['emissions'],args.bins,args.max_age,seed=meta['seed'] if args.bootstrap_seed is None else args.bootstrap_seed,bootstrap=args.bootstrap)
         report['models'][label].update(byte_nll=float(z['costs'][:,1:].mean()) if raw.shape[1]>1 else None,
                                       emission_rate=float(z['emissions'].mean()))
     write_results(report,args.output,args.plot_max_age,args.min_count)

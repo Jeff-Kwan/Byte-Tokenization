@@ -10,7 +10,7 @@ class ReplayCache:
         self.limit=limit;self.entries={} if entries is None else entries
         self.demand=BucketDemand(admission_hits=admission_hits)
         self.retirement=BoundaryEviction() if training else None
-        self.requests=self.captures=self.replays=self.compatible_hits=0
+        self.requests=self.captures=self.replays=self.hits=self.compatible_hits=self.evictions=0
         self.capture_ms=0.
         self.residency=None
         self.allocations={};self.approved=None
@@ -29,8 +29,7 @@ class ReplayCache:
         if request in self.entries:return request
         return None if signature is None else smallest_compatible(self.entries,signature(request),minimum,signature,capacity,cost)
 
-    def resolve(self,request,admit,*,enabled=True,signature=None,minimum=(),capacity=None,cost=None,
-                prefer_admitted=False):
+    def resolve(self,request,admit,*,enabled=True,signature=None,minimum=(),capacity=None,cost=None):
         """Observe demand first; compatible service never erases requested demand.
 
         Training replacements wait for finish; forward-only adapters separately
@@ -74,8 +73,8 @@ class ReplayCache:
         if self.residency is not None:self.residency.capture_finished(self)
         return elapsed
 
-    def accessed(self,key):
-        self.replays+=1;self.demand.accessed(key)
+    def accessed(self,key,*,hit=True):
+        self.replays+=1;self.hits+=int(hit);self.demand.accessed(key)
         if self.residency is not None:self.residency.accessed(self,key)
 
     def finish(self,owner=None):
@@ -83,9 +82,16 @@ class ReplayCache:
             if self.residency is not None:return self.residency.retire_count(self)
             owner=owner or (lambda entry:self.resources(entry).owner)
             removed=self.retirement.finish(self.entries,self.demand,self.limit,owner)
-            if removed and self.residency is not None:self.residency.dirty=True
+            self.evictions+=int(removed)
             return removed
         return False
+
+    def stats(self):
+        return dict(calls=self.requests,hits=self.hits,replays=self.replays,
+                    captures=self.captures,capture_ms=self.capture_ms,
+                    compatible_hits=self.compatible_hits,evictions=self.evictions,
+                    shapes=len(self.entries),
+                    eviction_waits=self.retirement.blocked if self.retirement else 0)
 
     def reset(self):
         """Clear residency/demand after the adapter's safe completion strategy.

@@ -19,3 +19,10 @@ Do not duplicate model equations here. Preserve sampling/RNG consumption,
 multiplicity, gradient participation and producer lifetimes. See
 [CUDA runtime contracts](../../cuda_runtime/README.md) for admission, staging,
 headroom and safe retirement. Profiling and diagnostics are separate commands.
+
+`routed_execution.py` owns one route layout and cost-restoration flow for native
+and replay training, including the metadata transfer, deduplication and ceiling
+filtering. Model modules supply the actual prediction and loss computations.
+`execution.py` supplies `TrainingExecution(model, optimizer, config)` to training,
+profiling and diagnostics, with `finish_step()` and `close()` lifecycle methods.
+Telemetry is an optional observer; runtime code does not import experiment logging.

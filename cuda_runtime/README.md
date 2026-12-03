@@ -9,9 +9,9 @@ shape compatibility, resources and dependencies.
 
 | Module | Responsibility |
 | --- | --- |
-| `spec.py` | Allocation, resource and metadata-only tensor contracts |
+| `spec.py` | Allocation and retained-resource contracts |
 | `compile.py` | Compile actual module methods with isolated execution contexts |
-| `capture.py` | Differentiable and forward-only capture; optional lifetime journals |
+| `capture.py` | Differentiable and forward-only capture |
 | `regions.py` | Explicit training/forward entries and retained tensor inventory |
 | `lifetime.py` | Replay ownership, backward completion and overwrite protection |
 | `staging.py` | Producer-buffer publication, validated borrowing and binding identity |
@@ -22,7 +22,6 @@ shape compatibility, resources and dependencies.
 | `accounting.py` | Deduplicate retained storage and private-pool footprints |
 | `memory_metrics.py` | Preserve reporting peaks across residency measurement resets |
 | `backend_lifetime.py` | Version-checked Inductor benchmark/module ownership guards |
-| `runtime_identity.py` | Record runtime, backend and workspace-policy provenance |
 
 ## Environment
 
@@ -105,9 +104,22 @@ is reserved before compilation and sliced dynamically instead of replacing
 exact-length buffers on each coarse shape.
 
 Use focused output/gradient/optimizer and ownership controls for changed behavior.
-Compilation, variable-shape pressure and load tests are run only when relevant,
+The CPU suite is bounded to one minute and the shared GPU workflow to ten minutes,
+including compilation. Variable-shape pressure and load tests are run only when relevant,
 never automatically before training. Profiling lives in `profiling/`; the single
 standalone load command is `diagnostics.stress_training`. Performance evidence
 should distinguish compilation/capture from warmed timing, and replay hit rate
 from actual/padded token volume. No historical run result is a current correctness
 or capacity guarantee.
+
+Local cache limits and shared memory pressure use the same residency retirement
+transaction. `ReplayCache` owns scheduling counters; model adapters own only
+computation, padding and retained buffers. Optional capture journals live in
+`diagnostics.capture_journal`; run provenance lives in `experiments.tools.provenance`.
+
+Simplification check (PyTorch 2.15 / RTX 5090): matched 128D `[1,2]+[1]`,
+FiLM, Flex pooling, G3, B16/T16384, real PG19 windows, LR0 AdamW, 320 warmup
+and 100 measured steps, without tracing/logging/checkpoints. Before/after:
+40.39/40.52 ms per step (+0.3%), 1.56 GiB peak allocated and 7.78 GiB peak
+reserved in both. Short-window NVML utilization was 98.6%/92.8%; step time is
+unchanged within this single comparison, but this is not a utilization guarantee.

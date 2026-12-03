@@ -69,6 +69,8 @@ def probe_data(args):
             raise ValueError('checkpoint/key/label overrides apply to --runs only')
         cached = load(args.cache)
         meta = cached[0]
+        if args.seed is not None and args.seed != meta['seed']:
+            raise ValueError('cached collection seed is immutable; collect a new cache')
         if args.windows is not None and args.windows != meta['window_count']:
             raise ValueError('cached window selection is immutable; collect a new cache')
         if args.threshold is not None and args.threshold != meta['policy']['threshold']:

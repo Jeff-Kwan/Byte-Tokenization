@@ -4,14 +4,15 @@ Two bounded commands, each run once:
 
 ```bash
 .venv/bin/python -m tests.check cpu  # <1 minute including startup
-.venv/bin/python -m tests.check gpu  # <10 minutes INCLUDING fresh compilation
+.venv/bin/python -m tests.check gpu  # <10 minutes including compilation on cache misses
 .venv/bin/python -m tests.check all  # CPU first, then GPU
 ```
 
 The runner enforces the deadline, terminates the worker group on timeout, and
 records timing, individual cases and status under ignored `runs/checks/`.
-Missing CUDA or skipped coverage is **unavailable**, never passed. There is no
-prewarm pass, repeated benchmark, extended tier or per-feature compile matrix.
+Missing CUDA or skipped coverage is **unavailable**, never passed. Compiler artifacts are reused across calls, with compilation on misses inside
+the deadline. There is no prewarm pass, repeated benchmark, extended tier or
+per-feature compile matrix.
 Normal `pytest` selects CPU checks; direct GPU selection is `pytest -o addopts=
 -m gpu -s`. Use the runner for enforced time limits. Tests are never training hooks.
 
@@ -37,7 +38,9 @@ One module-scoped fixture executes a coherent sequence; eight reported cases
 reuse its observations:
 
 - Output/loss agreement with a native dense/segmented reference.
-- Per-parameter gradients and exact `grad=None` participation; module error report.
+- Per-parameter gradients at shared detached RL returns and exact `grad=None`
+  participation; full byte costs remain independently compared. This separates
+  differentiation error from BF16 noise amplified by centered reward differences.
 - Own-gradient AdamW updates, state participation, moments and counters.
 - Partial duplicates, all-off routes, mixed and completely ceiling-rejected windows.
 - Encoder/preparation, selected, reward, layout and result replay, capacity change
@@ -46,6 +49,8 @@ reuse its observations:
 - Model/optimizer serialization and CUDA RNG restoration.
 - Native CUDA borrowing/overwrite protection, exact reward restoration and full
   baseline AdamW step replay, with **no additional Inductor compilation**.
+  This supplemental restoration check explicitly uses the native tensor operation;
+  compiled restoration is exercised in the shared hierarchy steps.
 
 The native reference is not compiled. Fixture setup failures are reported as
 setup failures, not feature passes. Tolerances allow BF16 arithmetic variation;
@@ -54,6 +59,10 @@ is a correctness control, not a full-size capacity or performance guarantee.
 The standalone load investigation remains `diagnostics.stress_training`, run
 only when directly requested.
 
-Verified on PyTorch 2.15.0 / RTX 5090: **70 CPU checks in 13.16s** and
-**8 GPU observations in 436.29s**, including a fresh compiler cache and teardown.
-These are small correctness controls; full-size load investigations remain separate.
+Verified after simplification on PyTorch 2.15.0 / RTX 5090: **73 CPU checks
+in 13.62s**; **8 GPU observations in 133.64s** with compiler-cache reuse. The
+initial cold run completed in 493.13s but exposed sensitivity of small centered
+RL returns to BF16 CE differences. The gradient control now uses identical
+detached returns (0.17% gate-gradient difference), while independently checking
+full byte costs; tolerances were not relaxed. All 12 PG19 presets retain exact
+seeded parameters, checkpoint keys, RNG state and optimizer groups.

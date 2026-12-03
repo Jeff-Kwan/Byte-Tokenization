@@ -15,10 +15,6 @@ class LocalAttention(nn.Module):
             raise ValueError("position_encoding must be none or alibi")
         self.position_encoding = position_encoding
         self.head_dim = dim // heads
-        # Common prepared-resource interface used by replay adapters. Global
-        # attention supplies RoPE tables; SWA leaves these entries empty.
-        self.register_buffer("rope_cos", None, persistent=False)
-        self.register_buffer("rope_sin", None, persistent=False)
         # Standard ALiBi slope construction, including non-power-of-two heads.
         def slopes(n):
             power = 2 ** (n.bit_length() - 1)
@@ -50,6 +46,10 @@ class LocalAttention(nn.Module):
                                                 Q_LEN=length, KV_LEN=length, device=device,
                                                 _compile=True)
             self.mask_shape = shape
+
+    def prepared_resources(self):
+        """Resources read by a captured attention invocation."""
+        return (self.block_mask,)
 
     def forward(self, x):
         if not torch.compiler.is_compiling():

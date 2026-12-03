@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from experiments.tools.experiment import book_windows, training_batches
+from experiments.data import book_windows, training_batches
 
 
 def test_training_discards_tails_and_partial_batch_but_validation_keeps_bytes(tmp_path):

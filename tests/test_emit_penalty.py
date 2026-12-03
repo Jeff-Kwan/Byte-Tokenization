@@ -4,15 +4,14 @@ from model.architecture.attention_hierarchy import AttentionHierarchy
 from model.objective.routed import RoutedByteModel
 
 
-def objective(logits, eligible, *, extra=(), levels=None):
+def objective(logits, eligible):
     model = RoutedByteModel()
     model.lambda_byte = 1.
     model.lambda_route = 0.
     model.lambda_emit = .1
-    model.lambda_emit_levels = levels
     actions = torch.zeros_like(eligible)
     costs = torch.zeros_like(eligible, dtype=logits.dtype)
-    return model._result([], None, [(logits, actions, eligible), *extra],
+    return model._result(None, None, [(logits, actions, eligible)],
                          byte_objective=(None, costs), skip_routing=True)['loss']
 
 
@@ -83,7 +82,7 @@ def test_confidence_penalty_and_gradient():
     a = torch.zeros(1, 3, 6, dtype=torch.bool)
     mask = torch.ones_like(a); mask[..., -1] = False
     costs = torch.zeros_like(a, dtype=torch.float)
-    result = m._result([], None, [(z.expand_as(a), a, mask)], byte_objective=(None, costs))
+    result = m._result(None, None, [(z.expand_as(a), a, mask)], byte_objective=(None, costs))
     expected = .1 * z[..., :5].sigmoid().mean().square() + (z[..., :5].abs()-4).relu().square().mean()
     torch.testing.assert_close(result['loss'], expected)
     torch.testing.assert_close(torch.autograd.grad(result['loss'], z)[0], torch.autograd.grad(expected, z)[0])

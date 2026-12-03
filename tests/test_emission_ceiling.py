@@ -2,10 +2,10 @@ import copy
 import numpy as np
 import pytest
 import torch
-from experiments.tools.experiment import filter_all_nul_windows
+from experiments.data import filter_all_nul_windows
 from model.architecture.attention_hierarchy import AttentionHierarchy
 from tests.attention_reference import cpu_attention
-from experiments.tools.experiment import models
+from experiments.tools.model_factory import models
 
 
 def test_nul_filter_preserves_mixed_and_short_windows():
@@ -39,7 +39,7 @@ def test_fast_ceiling_skips_only_rejected_window_and_matches_gradient(optimized,
     for (name,p),q in zip(m.named_parameters(),ref.parameters()):
         assert (p.grad is None)==(q.grad is None),name
         if p.grad is not None:torch.testing.assert_close(p.grad,q.grad,atol=2e-6,rtol=2e-4)
-    from experiments.tools.experiment import make_optimizer
+    from experiments.tools.optimizer import make_optimizer
     opts=[make_optimizer(model,.0001,1.,weight_decay=.1) for model in (m,ref)]
     for opt in opts:opt.step()
     for p,q in zip(m.parameters(),ref.parameters()):

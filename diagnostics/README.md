@@ -8,6 +8,7 @@ no checks. Run a diagnostic directly only when its investigation is needed.
 
 | Module | Job | Interface |
 | --- | --- | --- |
+| [capture_journal.py](capture_journal.py) | Scoped graph capture/replay/lifetime logging | Python context manager |
 | [stress_training.py](stress_training.py) | Exercise hierarchy forward, backward and optimizer execution under changing routing load, retaining warmed replay caches | Direct command |
 
 ## Training load stress
@@ -51,3 +52,7 @@ This is a load diagnostic, not a model-quality experiment or a routine launch
 requirement. Its forced masks, repeated inputs and changing cache state make its
 NLL and timings unsuitable as normal training results. Keep artifacts under
 ignored `runs/`.
+
+For a specifically requested lifetime investigation, wrap the operation in
+`diagnostics.capture_journal.capture_lifetime_journal(path)`. Importing it installs
+no hooks. The scoped context restores its hooks when finished.

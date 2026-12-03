@@ -135,3 +135,12 @@ def learning_rate_metrics(config, lr):
         rates["tokenizer_lr"] = lr * tokenizer
     return rates
 
+
+
+def make_training_optimizer(model, config, *, lr=None):
+    """Use exactly the configured parameter roles in every training-step caller."""
+    full_step = config.cuda_graph_train_step
+    return make_optimizer(model, config.lr if lr is None else lr,
+        config.gate_lr_multiplier, config.tokenizer_lr_multiplier,
+        config.gate_output_weight_decay, weight_decay=config.weight_decay,
+        fused=True if full_step else None, capturable=full_step)

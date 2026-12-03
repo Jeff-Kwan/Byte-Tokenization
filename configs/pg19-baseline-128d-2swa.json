@@ -70,14 +70,11 @@
   "lr": 0.001,
   "seed": 5678,
   "coarse_mixer": "swa",
-  "stage_mixers": null,
-  "scale_widths": null,
   "layer_mixers": [
     "swa",
     "swa"
   ],
   "pinned_input": true,
   "optimize_routes": true,
-  "deduplicate_routes": true,
-  "reward_cache_policy": "bucket"
+  "deduplicate_routes": true
 }

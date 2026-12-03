@@ -1,15 +1,4 @@
-"""Persisted runtime/backend provenance for reproducible failure diagnosis.
-
-The original intermittent training failures did not record the runtime identity,
-cuBLAS workspace mode, capture-stream ids or graph lifetimes that later diagnosis
-needed. Every run now writes a `runtime.json` next to its config, and the opt-in
-capture journal (`cuda_runtime.capture.capture_lifetime_journal`) records native
-stream ids and graph capture/replay/reset/destroy events.
-
-CPU-safe: no CUDA work is required to read the environment/flags, GPU fields are
-only probed when CUDA is available, and `include_gpu=False`/`include_inductor=False`
-keep tests fast. The record is cached per process; pass refresh=True to re-read.
-"""
+"""Run provenance, backend settings and atomic runtime.json publication."""
 import json
 import os
 import platform
@@ -17,13 +6,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _TORCH_CUBLAS_WORKSPACE_CACHE = 'TORCH_CUBLAS_WORKSPACE_CACHE'
 _CUBLAS_WORKSPACE_CONFIG = 'CUBLAS_WORKSPACE_CONFIG'
 _TORCH_CUDNN_V8_API = 'TORCH_CUDNN_V8_API'
-
-_cache = None
 
 
 def _env(name):
@@ -140,11 +127,8 @@ def _inductor():
         return dict(probe_error=repr(error))
 
 
-def runtime_identity(*, include_gpu=True, include_inductor=True, refresh=False, repo=None):
+def runtime_identity(*, include_gpu=True, include_inductor=True, repo=None):
     """Return a JSON-safe provenance record for the current process."""
-    global _cache
-    if _cache is not None and not refresh:
-        return dict(_cache)
     import torch
     triton_version = None
     try:
@@ -183,8 +167,7 @@ def runtime_identity(*, include_gpu=True, include_inductor=True, refresh=False, 
     )
     if include_inductor:
         identity['inductor'] = _inductor()
-    _cache = identity
-    return dict(identity)
+    return identity
 
 
 def _utc_now():
@@ -192,11 +175,10 @@ def _utc_now():
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
 
 
-def write_runtime_identity(directory, *, include_gpu=True, include_inductor=True,
-                           refresh=True):
+def write_runtime_identity(directory, *, include_gpu=True, include_inductor=True):
     """Write/refresh `runtime.json` in a run directory; returns the record."""
     identity = runtime_identity(include_gpu=include_gpu,
-                                include_inductor=include_inductor, refresh=refresh)
+                                include_inductor=include_inductor)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / 'runtime.json'

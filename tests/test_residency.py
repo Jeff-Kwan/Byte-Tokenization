@@ -114,7 +114,7 @@ def test_denied_specialization_preserves_compatible_service_and_no_replacement()
     m.observations['r']=[((1,40),100)];m.capture_residency['r']=[((1,40),100)]
     m.begin_step()
     for _ in range(4):admit=c.observe(20)
-    key=c.resolve(20,admit,prefer_admitted=True,signature=lambda k:(),minimum=(20,),capacity=lambda k:(k,),cost=lambda k:k)
+    key=c.resolve(20,admit,signature=lambda k:(),minimum=(20,),capacity=lambda k:(k,),cost=lambda k:k)
     assert key==40 and 40 in c.entries and c.retirement.pending is None
     assert not c.allow_capture(20) and not m.reclaims
     assert list(c.demand.recent)==[20]*4
@@ -178,3 +178,17 @@ def test_unchanged_fallback_shortages_do_not_repeat_sync_or_collection():
     assert m.pressure_skips==9
     mem.free=70;m.begin_step();c.observe(20);c.resolve(20,False);m.end_step()
     assert mem.syncs==1  # Cheap allocator progress can satisfy the reservation.
+
+
+def test_local_forward_cache_limits_reclaim_once_and_keep_candidate():
+    mem=Memory();manager=ResidencyManager(mem);cache=ReplayCache(4,training=False)
+    cache.entries.update(old=(object(),),recent=(object(),),candidate=(object(),))
+    def release(key):
+        del cache.entries[key];cache.demand.forget(key);mem.free+=100
+    manager.register(cache,'reward',lambda key:(1,),release,resources=lambda entry:Resources())
+    # Completed forward-only outputs may be reclaimed after quiescence. The
+    # current candidate and all active autograd owners remain protected.
+    manager.current.update((cache,key) for key in cache.entries)
+    assert manager.trim(cache,limit=1,keep=('candidate',))
+    assert list(cache.entries)==['candidate']
+    assert mem.syncs==1 and cache.evictions==2

@@ -28,12 +28,13 @@ def test_no_dense_mask_and_replay_adapter_contract():
     from model.architecture.local_attention import LocalAttention
     from model.runtime.region_graph import attention_resources
     m=GlobalAttention(32,2)
-    assert isinstance(m,LocalAttention)
+    assert not isinstance(m,LocalAttention)
+    assert callable(m.prepared_resources)
     resources=attention_resources([m],17,torch.device('cpu'))
-    assert len(resources)==1 and m.block_mask is None
+    assert len(resources)==1 and len(resources[0])==2
     old=m.rope_cos
     m.prepare(33,'cpu')
-    assert resources[0][1] is old and m.rope_cos is old
+    assert resources[0][0] is old and m.rope_cos is old
     m.prepare(old.size(1)+1,'cpu')
-    assert resources[0][1] is old and m.rope_cos is not old
+    assert resources[0][0] is old and m.rope_cos is not old
     with pytest.raises(ValueError):GlobalAttention(position_encoding='alibi')

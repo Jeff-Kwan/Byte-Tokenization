@@ -1,6 +1,7 @@
 """Single CLI/default contract for training, evaluation and saved JSON configs."""
 import argparse
 import json
+import math
 from pathlib import Path
 from model.architecture.pooling import POOLING_METHODS
 from experiments.tools.optimizer import DEFAULT_GATE_LR_MULTIPLIER
@@ -28,8 +29,6 @@ def build_parser():
     training.add_argument("--cpu-threads", type=int, help="CPU workers after seeded model initialization")
     training.add_argument("--coarse-bucket-size", type=int, default=128)
     training.add_argument("--reward-graph-cache-gib", type=float)
-    training.add_argument("--reward-cache-policy", choices=["bucket"], default="bucket",
-                          help="Adaptive bucket scheduling for reward, selected and backbone caches (deferred execution surface)")
     training.add_argument("--reward-graph-cache", type=int)
     training.add_argument("--reward-graph-admission-hits", type=int,
                           help="recent occurrences before reward capture; omitted preserves existing admission policy")
@@ -130,15 +129,17 @@ def normalize_config(config):
     values = vars(config).copy() if isinstance(config, argparse.Namespace) else dict(config)
     command = values.get('command', 'train')
     parser = build_parser()
-    commands = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
-    if command not in commands.choices:
+    if command not in ('train', 'evaluate'):
         raise ValueError(f'unknown command {command!r}')
-    actions = commands.choices[command]._actions
-    allowed = {a.dest for a in actions} | {'command'}
-    unknown = set(values) - allowed
+    # The public parser supplies the same defaults as the CLI; no private
+    # argparse action inspection or second configuration schema.
+    defaults = vars(parser.parse_args([command, '--output', str(values.get('output') or '')]))
+    policy = values.pop('reward_cache_policy', 'bucket')
+    if policy != 'bucket':
+        raise ValueError('only adaptive bucket replay is supported')
+    unknown = set(values) - set(defaults)
     if unknown:
         raise ValueError(f'unknown configuration fields: {sorted(unknown)}')
-    defaults = {a.dest: a.default for a in actions if a.dest != 'help'}
     defaults.update(values)
     result = argparse.Namespace(**defaults)
     result.command = command
@@ -152,6 +153,23 @@ def normalize_config(config):
         # Baselines need no hierarchy adapter; gated models require selected replay.
         if result.cuda_graph_backbone is None:
             result.cuda_graph_backbone = result.cuda_graph_selected
+        if result.scale_widths is not None:
+            widths = result.scale_widths
+            if result.coarse_width is not None or len(widths) != 2 or widths[0] != result.width or any(len(layers)!=2 for layers in result.layers_per_scale):
+                raise ValueError('scale-widths requires two scales, the configured fine width and no coarse-width override')
+            result.coarse_width = widths[1]
+        if result.stage_mixers is not None:
+            if len(result.stage_mixers) != 1 or result.coarse_mixer != 'swa':
+                raise ValueError('choose one coarse mixer or stage-mixers alias')
+            result.coarse_mixer = result.stage_mixers[0]
+        if result.lambda_emit_levels is not None:
+            if len(result.lambda_emit_levels) != 1 or any(len(layers)!=2 for layers in result.layers_per_scale):
+                raise ValueError('one emission weight is required for the two-scale hierarchy')
+            result.lambda_emit = result.lambda_emit_levels[0]
+        del result.scale_widths, result.stage_mixers, result.lambda_emit_levels
+        if result.coarse_graph_cache is None:
+            result.coarse_graph_cache = 2 if result.cuda_graph_backbone else 0
+        validate_training(result)
         if not result.output:
             raise ValueError('output directory is required')
         result.data = str(Path(result.data).resolve())
@@ -160,3 +178,44 @@ def normalize_config(config):
 
 def load_config(path):
     return normalize_config(json.loads(Path(path).read_text()))
+
+
+def pg19_config():
+    return load_config(ROOT / 'configs/pg19-hierarchy-128d.json')
+
+
+def validate_training(config):
+    if not math.isfinite(config.min_lr) or not 0 <= config.min_lr <= config.lr:
+        raise ValueError('min LR must be finite and between zero and peak LR')
+    if config.max_grad_norm is not None and (not math.isfinite(config.max_grad_norm) or config.max_grad_norm <= 0):
+        raise ValueError('max gradient norm must be finite and positive')
+    if config.tokenizer_lr_multiplier is not None and (not math.isfinite(config.tokenizer_lr_multiplier) or config.tokenizer_lr_multiplier <= 0 or config.gate_lr_multiplier != 1):
+        raise ValueError('tokenizer LR multiplier must be positive and requires gate LR multiplier 1')
+    for field in ('steps', 'length', 'batch_size', 'eval_windows', 'log_every', 'head_dim', 'width', 'checkpoint_every', 'group_size'):
+        if getattr(config, field) < 1:
+            raise ValueError(f'{field} must be positive')
+    if config.epochs is not None and config.epochs < 1:
+        raise ValueError('epochs must be positive')
+    hierarchy = any(len(layers)>1 for layers in config.layers_per_scale)
+    if hierarchy and config.group_size < 2 and config.lambda_route != 0:
+        raise ValueError('group_size must be at least two for learned boundaries')
+    if config.log_details_every < 0 or config.loss_tail_steps < 0:
+        raise ValueError('logging and loss-tail intervals must be nonnegative')
+    if config.microbatch_size is not None and not 1 <= config.microbatch_size <= config.batch_size:
+        raise ValueError('microbatch size must be between 1 and batch size')
+    if config.cuda_graph_train_step and (config.microbatch_size is not None or config.max_grad_norm is not None or not config.drop_book_tails or not config.compile_whole_baseline or hierarchy):
+        raise ValueError('complete-step replay requires a whole-compiled baseline, full windows/batches, and no microbatching or clipping')
+    if config.cuda_graph_backbone and not config.cuda_graph_selected:
+        raise ValueError('hierarchy replay requires selected-region replay')
+    if config.cuda_graph_selected and not (config.cuda_graph_backbone and config.optimize_routes and hierarchy):
+        raise ValueError('selected replay requires an optimized hierarchy and backbone replay')
+    if config.coarse_graph_cache < 0:
+        raise ValueError('coarse graph cache must be nonnegative')
+    if any(n<1 for n in config.retain_checkpoint_steps) or (config.retain_checkpoint_every is not None and config.retain_checkpoint_every<1):
+        raise ValueError('retained checkpoint steps and interval must be positive')
+    if config.cpu_threads is not None and config.cpu_threads < 1:
+        raise ValueError('CPU thread count must be positive')
+    if config.drop_book_tails and not config.within_book:
+        raise ValueError('drop-book-tails requires within-book')
+    if config.within_book and not config.full_validation:
+        raise ValueError('within-book requires full validation')

@@ -97,3 +97,23 @@ def test_parameter_only_grad_query_releases_replay_use():
     torch.autograd.grad(z.sum(),w,retain_graph=True)
     with pytest.raises(RuntimeError,match='unfinished or retained'):owner(x)
     torch.autograd.grad(z.sum(),w);owner(x)
+
+
+def test_capture_journal_is_scoped_and_restores_hooks(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from diagnostics.capture_journal import capture_lifetime_journal
+    import cuda_runtime.capture as capture
+    class Graph:
+        def capture_begin(self):pass
+        def capture_end(self):pass
+        def replay(self):pass
+        def reset(self):pass
+        def pool(self):return (1,2)
+    original=Graph.replay
+    monkeypatch.setattr(torch.cuda,'CUDAGraph',Graph)
+    monkeypatch.setattr(torch.cuda,'current_stream',lambda:SimpleNamespace(cuda_stream=7))
+    with pytest.raises(ValueError),capture_lifetime_journal(tmp_path/'journal.jsonl'):
+        Graph().replay()
+        assert capture._JOURNAL is not None
+        raise ValueError('end scope')
+    assert capture._JOURNAL is None and Graph.replay is original

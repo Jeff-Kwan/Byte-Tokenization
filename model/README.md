@@ -33,6 +33,8 @@ trajectory execution:
 
 | Module | Responsibility |
 | --- | --- |
+| `execution.py` | Shared execution selection and lifecycle for training, profiling and load checks |
+| `routed_execution.py` | Shared route planning, metadata transfer, ceiling filtering and selected/reward execution |
 | `backbone_graph.py` | Hierarchy runtime coordinator and no-grad reward replay |
 | `region_graph.py` | Encoder/gate, pooling preparation, selected NTP and joint-loss replay regions |
 | `policy_graph.py` | Replayable sampling transforms, ceiling masks and route layout; random draws stay outside capture |

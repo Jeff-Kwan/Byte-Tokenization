@@ -17,12 +17,6 @@ def models(config, device):
             raise ValueError("the attention hierarchy supports one or two scales; three-scale training is retired")
         layer_widths = getattr(config, "layer_widths", None)
         coarse_width = getattr(config, "coarse_width", None)
-        scale_widths=getattr(config,'scale_widths',None)
-        if scale_widths is not None:
-            if coarse_width is not None or len(scale_widths)!=len(layers) or scale_widths[0]!=config.width or len(layers)<2:
-                raise ValueError('scale-widths must match hierarchy scales and start at width; cannot combine with coarse-width')
-            if len(layers)==2:coarse_width=scale_widths[1]
-
         if coarse_width is not None and (len(layers) != 2 or layer_widths):
             raise ValueError("--coarse-width requires a two-scale hierarchy")
         name = "-".join(map(str, layers))
@@ -32,8 +26,6 @@ def models(config, device):
             name += "-widths-" + "-".join(map(str, layer_widths))
         if coarse_width is not None:
             name += f"-widths-{config.width}-{coarse_width}"
-        elif scale_widths is not None:
-            name += '-widths-'+'-'.join(map(str,scale_widths))
         if name in models_by_name:
             raise ValueError(f"duplicate model specification {name}")
         if config.width % config.head_dim:
@@ -52,24 +44,15 @@ def models(config, device):
             window=getattr(config, "attention_window", 128), mlp_ratio=getattr(config, "mlp_ratio", 4),
             lambda_byte=config.lambda_byte, lambda_route=config.lambda_route,
             lambda_emit=getattr(config, "lambda_emit", 0.),
-            lambda_emit_levels=getattr(config, "lambda_emit_levels", None),
             emission_ceiling=getattr(config, "emission_ceiling", None),
             lambda_gate_confidence=getattr(config, "lambda_gate_confidence", 0.),
             gate_confidence_bound=getattr(config, "gate_confidence_bound", 4.),
             init_emit_prob=getattr(config, "init_emit_prob", 0.2),
-            coarse_dim=coarse_width,
+            coarse_dim=coarse_width, coarse_mixer=getattr(config, "coarse_mixer", "swa"),
             pooling_factory=POOLING_METHODS[getattr(config, "pooling", "mean-query-flex")],
             routing_decay=getattr(config, "routing_decay", 1.0),
             scale_integration=(getattr(config, "scale_integration", None) or "film"),
             post_depth=getattr(config, "post_fine_layers", 0),**extra).to(device)
-        stage_mixers=getattr(config,'stage_mixers',None)
-        if stage_mixers is not None:
-            if getattr(config,'coarse_mixer','swa')!='swa':raise ValueError('choose stage-mixers or coarse-mixer, not both')
-            from model.architecture.global_attention import configure_coarse_mixers
-            configure_coarse_mixers(model,stage_mixers)
-        elif getattr(config,'coarse_mixer','swa')=='global-rope':
-            from model.architecture.global_attention import use_coarse_rope
-            use_coarse_rope(model)
         if getattr(config, "scale_integration", None) in ("film", "co-modulation", "slot-flex") and getattr(model, "merge", None) is not None:
             model.merge.use_compile = bool(getattr(config, "compile", False))
         if getattr(config,"group_size",2) == 1 and config.lambda_route == 0:

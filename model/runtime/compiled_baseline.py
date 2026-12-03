@@ -1,7 +1,7 @@
 """Whole-baseline compilation for fixed training batches, native validation."""
 import torch
 from torch import nn
-from model.architecture.local_attention import LocalAttention
+from model.runtime.region_graph import attention_resources
 
 
 class BaselineLoss(nn.Module):
@@ -32,6 +32,5 @@ def compile_baseline(model,length,mode="default"):
     if model.gates:
         raise ValueError('whole-baseline compilation does not accept emission gates')
     device=next(model.parameters()).device
-    for module in model.modules():
-        if isinstance(module,LocalAttention):module.prepare(length,device)
+    attention_resources([model],length,device)
     return CompiledBaseline(model,mode)

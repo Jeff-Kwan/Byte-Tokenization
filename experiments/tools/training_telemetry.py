@@ -70,8 +70,3 @@ def buffered_telemetry(trackers):
     try:yield
     finally:
         for tracker in trackers.values():tracker.flush()
-
-
-def record_capacity(model,region,rows,slots):
-    observer=getattr(model,'training_observer',None)
-    if observer is not None:observer.capacity(region,rows,slots)

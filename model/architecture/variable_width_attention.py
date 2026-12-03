@@ -17,23 +17,16 @@ class VariableWidthAttentionBaseline(RoutedByteModel):
         if kwargs.get('post_depth',0):
             raise ValueError('variable-width baseline does not use post-fusion layers')
         self.embedding=nn.Embedding(256,widths[0])
-        blocks=[LocalAttentionBlock(widths[0],heads,window,mlp_ratio)]
-        for previous,width in zip(widths,widths[1:]):
-            if previous!=width:
-                blocks.extend([nn.RMSNorm(previous,eps=1e-5),nn.Linear(previous,width,bias=False)])
-            blocks.append(LocalAttentionBlock(width,heads,window,mlp_ratio))
         mixers=tuple(layer_mixers or ('swa',)*len(widths))
         if len(mixers)!=len(widths) or any(x not in ('swa','global-rope') for x in mixers):
             raise ValueError('one swa/global-rope mixer per baseline block required')
-        from model.architecture.global_attention import GlobalAttention
-        for block,kind in zip((b for b in blocks if isinstance(b,LocalAttentionBlock)),mixers):
-            if kind=='global-rope':
-                old=block.attention
-                with torch.random.fork_rng(devices=[]):
-                    replacement=GlobalAttention(old.qkv.in_features,heads,'rope',backend='flash')
-                replacement.qkv.load_state_dict(old.qkv.state_dict())
-                replacement.out.load_state_dict(old.out.state_dict())
-                block.attention=replacement
+        blocks=[]
+        previous=widths[0]
+        for width,mixer in zip(widths,mixers):
+            if previous!=width:
+                blocks.extend([nn.RMSNorm(previous,eps=1e-5),nn.Linear(previous,width,bias=False)])
+            blocks.append(LocalAttentionBlock(width,heads,window,mlp_ratio,mixer=mixer))
+            previous=width
         self.layer_mixers=mixers
         self.stages=nn.ModuleList([nn.Sequential(*blocks)])
         self.out_norm=nn.RMSNorm(widths[-1],eps=1e-5)
@@ -45,4 +38,4 @@ class VariableWidthAttentionBaseline(RoutedByteModel):
 
     def forward(self, tokens, group_size=1, **kwargs):
         hidden=self.stages[0](self.embedding(tokens.long()))
-        return self._result([hidden[:,None]],tokens,[])
+        return self._result(hidden[:,None],tokens,[])

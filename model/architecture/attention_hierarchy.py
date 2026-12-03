@@ -12,28 +12,22 @@ from model.objective.routed import RoutedByteModel, interval_offsets
 from model.architecture.scale_integration import make_scale_integration
 
 
-class _RouteMetadataTransfer:
-    """Per-model CUDA resources, rebuilt rather than copied with model weights."""
-
-    def __init__(self, device=None, host=None, event=None):
-        self.device, self.host, self.event = device, host, event
-
-    def __deepcopy__(self, memo):
-        result = type(self)()
-        memo[id(self)] = result
-        return result
-
-
 class LocalAttentionBlock(nn.Module):
     """Two residual branches: normalized attention, then normalized SiLU MLP."""
 
-    def __init__(self, dim=64, heads=2, window=128, mlp_ratio=4):
+    def __init__(self, dim=64, heads=2, window=128, mlp_ratio=4, *, mixer="swa"):
         super().__init__()
         if type(mlp_ratio) is not int or mlp_ratio < 1:
             raise ValueError("mlp_ratio must be a positive integer")
         self.fused_regions = False
         self.attention_norm = nn.RMSNorm(dim, eps=1e-5)
-        self.attention = ALiBiLocalAttention(dim, heads, window)
+        if mixer == "swa":
+            self.attention = ALiBiLocalAttention(dim, heads, window)
+        elif mixer == "global-rope":
+            from model.architecture.global_attention import GlobalAttention
+            self.attention = GlobalAttention(dim, heads, "rope", backend="flash")
+        else:
+            raise ValueError("mixer must be swa or global-rope")
         self.mlp_norm = nn.RMSNorm(dim, eps=1e-5)
         self.mlp = nn.Sequential(nn.Linear(dim, dim * mlp_ratio, bias=False),
                                  nn.SiLU(), nn.Linear(dim * mlp_ratio, dim, bias=False))
@@ -67,8 +61,8 @@ class AttentionHierarchy(RoutedByteModel):
                  pooling_factory=FlexMeanQueryAttentionPool,
                  init_emit_prob=.5, routing_decay=.95, lambda_byte=1., lambda_route=1.,
                  coarse_dim=None, emission_ceiling=None,
-                 lambda_emit=0., lambda_emit_levels=None, lambda_gate_confidence=0., gate_confidence_bound=4.,
-                 scale_integration=None, post_depth=0):
+                 lambda_emit=0., lambda_gate_confidence=0., gate_confidence_bound=4.,
+                 scale_integration=None, post_depth=0, coarse_mixer="swa"):
         super().__init__()
         if emission_ceiling is not None and (not math.isfinite(emission_ceiling) or not 0 < emission_ceiling <= 1):
             raise ValueError("emission ceiling must be in (0,1] or None")
@@ -81,14 +75,6 @@ class AttentionHierarchy(RoutedByteModel):
             raise ValueError("post-fusion blocks require a coarse scale")
         if not 0 < init_emit_prob < 1 or not 0 <= routing_decay <= 1:
             raise ValueError("invalid initial emission probability or routing decay")
-        emission_scales = len(depths) - 1
-        if lambda_emit_levels is not None:
-            if len(lambda_emit_levels) != emission_scales:
-                raise ValueError("one emission penalty weight per emission scale required")
-            if any(not math.isfinite(w) or w < 0 for w in lambda_emit_levels):
-                raise ValueError("emission penalty weights must be finite and nonnegative")
-            lambda_emit = max(lambda_emit_levels, default=0.)
-        self.lambda_emit_levels = tuple(lambda_emit_levels) if lambda_emit_levels is not None else None
         if not math.isfinite(gate_confidence_bound) or gate_confidence_bound < 0:
             raise ValueError("gate confidence bound must be finite and nonnegative")
         if any(not math.isfinite(w) or w < 0 for w in
@@ -105,7 +91,9 @@ class AttentionHierarchy(RoutedByteModel):
         if len(depths) == 2: scale_dims[1] = self.coarse_dim
         self.embedding = nn.Embedding(256, dim)
         self.stages = nn.ModuleList(nn.Sequential(*(
-            LocalAttentionBlock(width, heads, window, mlp_ratio) for _ in range(depth))) for width, depth in zip(scale_dims, depths))
+            LocalAttentionBlock(width, heads, window, mlp_ratio,
+                                mixer="swa" if level == 0 else coarse_mixer)
+            for _ in range(depth))) for level, (width, depth) in enumerate(zip(scale_dims, depths)))
         self.out_norm = nn.RMSNorm(dim, eps=1e-5) if len(depths) == 1 else nn.Identity()
         scale_integration = scale_integration or "film"
         self.merge = make_scale_integration(dim, scale_integration, self.coarse_dim, heads=heads) if len(depths) > 1 else None
@@ -119,7 +107,6 @@ class AttentionHierarchy(RoutedByteModel):
         self.pool_norms = nn.ModuleList(nn.RMSNorm(scale_dims[i+1], eps=1e-5) for i in range(len(self.gates)))
         self.deduplicate_routes = False
         self.optimize_routes = False
-        self.pad_coarse = False
         self.readout = nn.Linear(dim, 256, bias=False)
 
     def forward(self, tokens, group_size=3, *, actions=None, ablate_coarse=False, stage_backbone=None,
@@ -167,67 +154,30 @@ class AttentionHierarchy(RoutedByteModel):
             fine = run_stage(0, self.embedding(tokens))[:, None]
         use_dedup = self.deduplicate_routes if deduplicate is None else deduplicate
         if self.gates and self.training and torch.is_grad_enabled():
-            return self._split_result(tokens, fine, routes, actions[0], run_stage,
+            from model.runtime.routed_execution import routed_training
+            return routed_training(self, tokens, fine, routes, actions[0], run_stage,
                                       ablate_coarse, threshold, use_dedup,
                                       prepared=prepared, precomputed_logits=precomputed_logits)
-        if self.gates and self.training and torch.is_grad_enabled() and self.emission_ceiling is not None:
-            available = torch.ones(batch, routes, length, dtype=torch.bool, device=tokens.device)
-            endpoints = torch.arange(length, device=tokens.device).expand_as(available)
-            policy, _, _, _ = self._emit_intervals(0, fine, actions[0], available, endpoints, available,
-                                                  threshold=threshold, pool=False)
-            _, rejected = self._ceiling_policy(policy)
-            skip_any=False
-            if rejected is not None:
-                if getattr(self,'training_observer',None) is not None:
-                    from model.runtime.route_dedup import route_layout
-                    first,_,_=route_layout(policy[1],use_dedup)
-                    metadata=torch.cat((rejected.to(torch.int64),self._route_observation_payload(policy,first)))
-                    # Replaces the existing native .any() scalar host read.
-                    info=metadata.tolist()
-                    self._observe_route_metadata(policy,info,batch,0,info[:batch])
-                    skip_any=any(info[:batch])
-                else:skip_any=bool(rejected.any())
-            if skip_any:
-                keep = (~rejected).nonzero().flatten()
-                costs = fine.new_zeros(batch, routes, length)
-                if keep.numel():
-                    partial = self._deduplicated_result(tokens.index_select(0,keep), fine.index_select(0,keep),
-                        routes, policy[1].index_select(0,keep), run_stage, ablate_coarse, threshold)
-                    costs = costs.index_copy(0,keep,partial['byte_costs'])
-                result = self._result([],tokens,[policy],byte_objective=(None,costs),prediction_active=~rejected)
-                result['prediction_active'] = ~rejected
-                result['prediction_windows'] = keep.numel()
-                return result
-            actions = (policy[1],)
         if self.gates and use_dedup:
             return self._deduplicated_result(tokens, fine, routes, actions[0], run_stage, ablate_coarse, threshold, valid_available)
         if self.gates:
             available = (torch.ones(batch, routes, length, dtype=torch.bool, device=tokens.device)
                          if valid_available is None else valid_available)
-            endpoints = torch.arange(length, device=tokens.device).expand_as(available)
-            policy, intervals, _, _ = self._emit_intervals(
-                0, fine, actions[0], available, endpoints, available, threshold=threshold)
+            policy, intervals = self._emit_intervals(fine, actions[0], available, threshold=threshold)
             return self._hierarchy_result(tokens, fine, policy, intervals, run_stage, ablate_coarse)
-        return self._result([fine], tokens, [])
+        return self._result(fine, tokens, [])
 
     @staticmethod
     def coarse_slots(count, byte_length, grid=128):
         """Pad causal coarse work without extending past the full-byte grid."""
         return min((count + grid - 1) // grid * grid, (byte_length + 127) // 128 * 128)
 
-    def encode_policy_level(self,level,value,rows=None,masks=None,slots=None,prepared=None):
-        """Deterministic encoder/gate; sampling and representatives are external."""
-        if level==0:
-            hidden=self.stages[0](self.embedding(value))[:,None]
-        else:
-            from model.objective.routed import interval_offsets
-            offsets=interval_offsets(masks[:,None],slots)
-            pool=self.pooling[level-1]
-            pooled=(pool.forward_prepared(prepared,offsets,rows=rows) if prepared else
-                    pool(value,offsets,rows=rows))
-            pooled=self.pool_norms[level-1](pooled)
-            hidden=self.stages[level](pooled[:,0])[:,None]
-        return hidden,self.gates[level](hidden).squeeze(-1).float()
+    def encode_policy_level(self, level, tokens):
+        """Deterministic byte encoder/gate; sampling is external."""
+        if level != 0:
+            raise ValueError("only the byte emission stage is supported")
+        hidden = self.stages[0](self.embedding(tokens))[:, None]
+        return hidden, self.gates[0](hidden).squeeze(-1).float()
 
     def _hierarchy_result(self, tokens, fine, policy, intervals, run_stage, ablate):
         """Original full-group execution, also used when no duplicates are found."""
@@ -243,24 +193,18 @@ class AttentionHierarchy(RoutedByteModel):
             coarse = run_stage(1, sequence)[:, :n].unflatten(0, (batch, routes))
         fused = self.merge(fine, coarse, policy[1], ablate)
         if self.post is not None:
-            fused = self._decode_post(fused.flatten(0, 1), run_stage).unflatten(0, (batch, routes))
-        return self._result([fused], tokens, [policy], routing_objective=getattr(run_stage, "routing", None))
-
-    def _decode_post(self, sequence, run_stage):
-        replay = getattr(run_stage, "post", None)
-        return replay(sequence) if replay is not None else self.post(sequence)
+            fused = self.post(fused.flatten(0, 1)).unflatten(0, (batch, routes))
+        return self._result(fused, tokens, [policy])
 
     def _deduplicated_result(self, tokens, fine, routes, actions, run_stage, ablate, threshold, available=None):
         from model.runtime.route_dedup import unique_routes
         batch, length = tokens.shape
         if available is None:
             available = torch.ones(batch, routes, length, dtype=torch.bool, device=tokens.device)
-        endpoints = torch.arange(length, device=tokens.device).expand_as(available)
-        policy, _, _, _ = self._emit_intervals(
-            0, fine, actions, available, endpoints, available, threshold=threshold, pool=False)
+        policy, _ = self._emit_intervals(fine, actions, available, threshold=threshold, pool=False)
         rows, masks, inverse = unique_routes(policy[1])
         if rows is None:
-            _, intervals, _, _ = self._pack_intervals(0, fine, policy[1], endpoints, available, policy)
+            intervals = self._pack_intervals(fine, policy[1])
             result = self._hierarchy_result(tokens, fine, policy, intervals, run_stage, ablate)
             result["unique_routes"] = batch * routes
             result["dedup_fallback"] = True
@@ -270,8 +214,7 @@ class AttentionHierarchy(RoutedByteModel):
         # representative's multiplicities; routing sees the unchanged LOO group.
         scores = scores[:, 0].index_select(0, inverse).unflatten(0, (batch, routes))
         costs = costs[:, 0].index_select(0, inverse).unflatten(0, (batch, routes))
-        result = self._result([], tokens, [policy], byte_objective=(scores, costs),
-                              routing_objective=getattr(run_stage, "routing", None))
+        result = self._result(None, tokens, [policy], byte_objective=(scores, costs))
         result["unique_routes"] = rows.numel()
         return result
 
@@ -292,145 +235,6 @@ class AttentionHierarchy(RoutedByteModel):
             coarse = fine.new_empty(rows.numel(), 1, 0, self.coarse_dim)
         fused = self.merge(fine if identity_rows else fine.index_select(0, rows), coarse, masks[:, None], ablate)
         if self.post is not None:
-            fused = self._decode_post(fused[:, 0], run_stage)[:, None]
+            fused = self.post(fused[:, 0])[:, None]
         objective = getattr(self, "_packed_byte_objective", self._byte_objective)
-        return objective([fused], tokens if identity_rows else tokens.index_select(0, rows))
-
-    def _split_result(self, tokens, fine, routes, actions, run_stage, ablate, threshold, dedup,
-                      *, prepared=None, precomputed_logits=None):
-        """Differentiate slot zero's byte loss; retain the full group for routing.
-
-        Training logits contain only slot zero. Byte costs and reported byte_loss
-        retain the full group. Evaluation uses the ordinary full-group path.
-        """
-        from model.runtime.route_dedup import first_occurrences
-        batch, length = tokens.shape
-        available = (torch.ones(batch, 1, length, dtype=torch.bool, device=tokens.device).expand(batch, routes, length)
-                     if self.optimize_routes else
-                     torch.ones(batch, routes, length, dtype=torch.bool, device=tokens.device))
-        layout = getattr(run_stage, 'layout', None) if self.optimize_routes and precomputed_logits is not None else None
-        metadata = None
-        if layout is not None:
-            planned=layout(precomputed_logits,available,actions,threshold,dedup)
-            original_policy=planned.policy
-            policy=(original_policy[0],planned.execution_masks,original_policy[2])
-            first,compact,metadata,rejected=planned.first,planned.compact,planned.metadata,planned.rejected
-        else:
-            endpoints = torch.arange(length, device=tokens.device).expand_as(available)
-            policy, _, _, _ = self._emit_intervals(
-                0, fine, actions, available, endpoints, available, threshold=threshold, pool=False,
-                precomputed_logits=precomputed_logits)
-            original_policy=policy
-            policy,rejected=self._ceiling_policy(policy)
-        masks = policy[1]
-        rows = torch.arange(batch, device=tokens.device)
-        pool = self.pooling[0]
-        optimized = self.optimize_routes
-        if optimized:
-            from model.runtime.route_dedup import route_layout
-            with torch.no_grad():
-                if metadata is None:
-                    first, compact, metadata = route_layout(masks, dedup)
-                if masks.is_cuda:
-                    # One reusable pinned transfer. The event precedes pooling
-                    # preparation in the stream, so preparation may run while
-                    # the host waits only for route metadata.
-                    if rejected is not None:
-                        metadata = torch.cat((metadata, rejected.to(metadata.dtype)))
-                    metadata = torch.cat((metadata,self._route_observation_payload(original_policy,first)))
-                    device = masks.device
-                    cached = getattr(self, '_route_metadata_transfer', None)
-                    if cached is None or cached.device != device or cached.host.numel() != metadata.numel():
-                        cached = _RouteMetadataTransfer(
-                            device, torch.empty(metadata.numel(), dtype=metadata.dtype, pin_memory=True), torch.cuda.Event())
-                        self._route_metadata_transfer = cached
-                    host, event = cached.host, cached.event
-                    host.copy_(metadata, non_blocking=True)
-                    event.record(torch.cuda.current_stream(device))
-        if prepared is None:
-            preparer = getattr(run_stage, 'prepare_pool', None) if self.optimize_routes else None
-            prepared = preparer(fine) if preparer is not None else (pool.prepare(fine) if hasattr(pool, "prepare") else None)
-        # MeanPool prepares one tensor; projected pools prepare a tuple.
-        if isinstance(prepared, torch.Tensor):
-            prepared = (prepared,)
-        flags = [False]*batch
-        if optimized:
-            if masks.is_cuda:
-                event.synchronize()
-                info = host.tolist()
-                reward_count, selected_n, reward_n = info[:3]
-                flags=info[3:3+batch] if rejected is not None else [False]*batch
-                offset=3+(batch if rejected is not None else 0)
-                self._observe_route_metadata(original_policy,info,offset,0,flags)
-                if rejected is not None and not any(flags): rejected = None
-            else:
-                flags=[bool(v) for v in rejected.tolist()] if rejected is not None else [False]*batch
-                observation=torch.cat((metadata,self._route_observation_payload(original_policy,first))).tolist()
-                reward_count, selected_n, reward_n=observation[:3]
-                self._observe_route_metadata(original_policy,observation,3,0,flags)
-                if rejected is not None and not any(flags): rejected = None
-            remaining = compact[:reward_count]
-        if not optimized and getattr(self,'training_observer',None) is not None:
-            first=first_occurrences(masks) if dedup else torch.arange(routes,device=masks.device).expand(batch,-1)
-            head=rejected.to(torch.int64) if rejected is not None else torch.zeros(batch,dtype=torch.int64,device=masks.device)
-            info=torch.cat((head,self._route_observation_payload(original_policy,first))).tolist()
-            flags=info[:batch];self._observe_route_metadata(original_policy,info,batch,0,flags)
-            if rejected is not None and not any(flags):rejected=None
-        elif not optimized and rejected is not None and not bool(rejected.any()): rejected = None
-        def selected_call(keep):
-            selected_rows = rows if keep is None else rows.index_select(0, keep)
-            selected_masks = masks[:, 0] if keep is None else masks[:, 0].index_select(0, keep)
-            replay = getattr(run_stage, 'selected', None) if optimized else None
-            options = dict(emission_count=selected_n, identity_rows=keep is None) if optimized else {}
-            if replay is not None:
-                return replay(tokens, fine, selected_rows, selected_masks, ablate, prepared, **options)
-            return self._packed_route_objective(tokens, fine, selected_rows, selected_masks, run_stage, ablate,
-                prepared=prepared, slots=selected_n if optimized else None, identity_rows=keep is None)
-        scores, selected_costs = self._ceiling_decode(selected_call, rows, rejected, length)
-        # Slot zero is an original iid sample, preserving multiplicity-weighted
-        # sampling even when its mask has duplicates elsewhere in the group.
-        with torch.no_grad():
-            if not optimized:
-                indices = torch.arange(routes, device=tokens.device).expand(batch, -1)
-                first = first_occurrences(masks) if dedup else indices
-                remaining = ((first == indices) & (indices > 0)).flatten().nonzero().flatten()
-                table = selected_costs.new_empty(batch * routes, length)
-                table[rows * routes] = selected_costs[:, 0].detach()
-            reward_costs = None
-            if remaining.numel():
-                reward_rows = remaining // routes
-                reward_masks = masks.flatten(0, 1).index_select(0, remaining)
-                reward_prepared = None if prepared is None else tuple(x.detach() for x in prepared)
-                reward_replay = getattr(run_stage, "reward", None)
-                def reward_call(keep):
-                    rr = reward_rows if keep is None else reward_rows.index_select(0, keep)
-                    rm = reward_masks if keep is None else reward_masks.index_select(0, keep)
-                    if reward_replay is None:
-                        return self._packed_route_objective(tokens, fine.detach(), rr, rm, run_stage, ablate,
-                            prepared=reward_prepared, slots=reward_n if optimized else None)
-                    options = dict(emission_count=reward_n) if optimized else {}
-                    return None, reward_replay(tokens, fine.detach(), rr, rm, ablate, reward_prepared,
-                        max_rows=batch * (routes - 1), **options)
-                _, reward_costs = self._ceiling_decode(reward_call, reward_rows, rejected, length, scores=False)
-                if not optimized:
-                    table[remaining] = reward_costs[:, 0]
-            if optimized:
-                from model.runtime.route_dedup import restore_route_costs
-                costs = restore_route_costs(selected_costs, reward_costs, first, compact)
-            else:
-                inverse = (first + rows[:, None] * routes).flatten()
-                costs = table.index_select(0, inverse).unflatten(0, (batch, routes))
-        result_builder = getattr(run_stage, 'result', None) if optimized else None
-        if result_builder is not None:
-            result = result_builder(scores,selected_costs,costs,[original_policy],remaining.numel()==0,
-                                    prediction_active=None if rejected is None else ~rejected)
-        else:
-            ntp_loss = selected_costs.mean()
-            result = self._result([], tokens, [original_policy], byte_objective=(scores, costs),
-                                  prediction_active=None if rejected is None else ~rejected, byte_loss=ntp_loss, routing_objective=getattr(run_stage, "routing", None),
-                                  skip_routing=optimized and remaining.numel() == 0)
-            result["ntp_loss"] = ntp_loss
-        result["prediction_active"] = None if rejected is None else ~rejected
-        result["prediction_windows"] = batch - sum(flags) if optimized or getattr(self,'training_observer',None) is not None else (batch if rejected is None else batch-int(rejected.sum()))
-        result["unique_routes"] = batch + remaining.numel() - (0 if rejected is None else rejected.sum() + rejected.index_select(0, remaining // routes).sum())
-        return result
+        return objective(fused, tokens if identity_rows else tokens.index_select(0, rows))

@@ -12,7 +12,6 @@ automatically; load stress checks live separately in `diagnostics`.
 | [profile_global_middle.py](profile_global_middle.py) | Random-init PG19 baseline/hierarchy training-step measurements using the production compiler and replay paths | Direct command |
 | [training.py](training.py) | Model-independent measurement of a complete step and named components | `TrainingProfiler` API |
 | [metrics.py](metrics.py) | NVML sampling, time-weighted utilization, timing statistics and state-preserving callable wrappers | Shared helpers |
-| [model_setup.py](model_setup.py) | Load the current hierarchy preset and construct its execution runtime | Model-specific setup helpers |
 
 ## Run the existing model comparison
 
@@ -26,7 +25,7 @@ Run either command independently; each needs a new output directory:
 The driver uses the PG19 training corpus, batch 16, context 16,384, four heads,
 SWA outer layers and global causal attention with coarse-index RoPE in the middle.
 The baseline is `[4]`; the hierarchy is `[1,2]+[1]`, G3, Flex pooling and FiLM fusion.
-Width is configurable. The resolved configuration is saved in `report.json`.
+Width is configurable; `--config` selects a resolved training configuration. The resolved configuration is saved in `report.json`.
 
 There are 320 warmup steps before the measured window. AdamW executes at LR zero
 and parameters are checked unchanged. Input loading is included; training logging,
@@ -74,3 +73,6 @@ Overall peak allocated/reserved memory includes the resident working set. Missin
 NVML coverage is reported as unavailable, not zero utilization. Detailed tracing
 adds overhead; use clean timing for speed comparisons. Artifacts belong under
 ignored `runs/`, not in Git.
+
+Model execution is built with the same `TrainingExecution` and configured optimizer
+as training. Device counters are converted to reporting scalars only after measurement.

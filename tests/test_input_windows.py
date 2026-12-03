@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 import torch
 
-from experiments.tools.experiment import windows
+from experiments.data import windows
 
 
 def test_staging_cpu_exact_order_capacity_and_reuse():
