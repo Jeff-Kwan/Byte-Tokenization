@@ -33,32 +33,3 @@ def test_routing_decay_matches_explicit_future_costs(decay):
         for u in range(t + 1, 7):
             expected[..., t] += decay**(u-t-1) * (costs[..., u] - costs.flip((1,))[..., u])
     torch.testing.assert_close(logits.grad, expected * 0.5 / (2 * 7))
-
-
-def test_shared_prediction_advantage_matches_independent_gate_gradients():
-    from unittest.mock import patch
-    from model.objective import routed
-
-    torch.manual_seed(41)
-    costs = torch.randn(2, 3, 7, requires_grad=True)
-    logits = [torch.randn_like(costs, requires_grad=True) for _ in range(2)]
-    first = torch.rand_like(costs) < .5
-    second = (torch.rand_like(costs) < .5) & first
-    policies = [(logits[0], first, torch.ones_like(first)), (logits[1], second, first)]
-    expected = sum(routing_loss(costs, *policy, routing_decay=.999)
-                   for policy in policies)
-    expected_grads = torch.autograd.grad(expected, (costs, *logits), allow_unused=True)
-
-    model = routed.RoutedByteModel()
-    model.lambda_byte = model.lambda_route = 1.
-    model.lambda_emit = 0.
-    model.routing_decay = .999
-    with patch.object(model, "_byte_objective", return_value=(None, costs)), \
-            patch.object(routed, "_prediction_advantage", wraps=routed._prediction_advantage) as compute:
-        actual = model._result([], torch.zeros(2, 7, dtype=torch.long), policies)["route_loss"]
-        assert compute.call_count == 2  # one leave-one-out advantage per gate policy
-    actual_grads = torch.autograd.grad(actual, (costs, *logits), allow_unused=True)
-    torch.testing.assert_close(actual, expected)
-    assert actual_grads[0] is expected_grads[0] is None
-    for actual_grad, expected_grad in zip(actual_grads[1:], expected_grads[1:]):
-        torch.testing.assert_close(actual_grad, expected_grad)

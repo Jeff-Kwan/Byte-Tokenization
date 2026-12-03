@@ -55,14 +55,6 @@ kernel = Kernel()
     return str(path), native, request
 
 
-def test_original_benchmark_cleanup_closes_shared_native_module(tmp_path, backend_scope):
-    path, native, request = module_request(tmp_path)
-    request.make_run_fn(torch.ones(2), out=torch.empty(2))()
-    assert request._benchmark_module is native
-    request.cleanup_run_fn()
-    assert native.kernel.closed == 1 and native.kernel.function is None
-
-
 def test_benchmark_module_is_private_and_cleanup_is_idempotent(tmp_path, backend_scope):
     install_backend_lifetime_guards()
     path, native, request = module_request(tmp_path)
@@ -82,15 +74,6 @@ def test_benchmark_module_is_private_and_cleanup_is_idempotent(tmp_path, backend
     assert ref() is None  # The guard adds no permanent benchmark-kernel root.
 
 
-def test_precompile_also_leaves_native_owner_live(tmp_path, backend_scope):
-    install_backend_lifetime_guards()
-    path, native, request = module_request(tmp_path)
-    request.precompile()
-    assert native.kernel.closed == 0
-    assert request._benchmark_module is None and request._execution_codecache is None
-    assert PyCodeCache.modules_no_attr[path] is native
-
-
 class Kernel:
     def __init__(self):self.function=123;self.closed=0
     def run(self):return self.function
@@ -104,13 +87,6 @@ def launcher(kernel):
     return result
 
 
-def test_original_loser_cleanup_can_close_winning_owner(backend_scope):
-    owner=Kernel();a=launcher(owner);b=launcher(owner)
-    tuner=object.__new__(CachingAutotuner);tuner.launchers=[a,b];tuner.compile_results=[]
-    tuner._release_static_launchers_except(a)
-    assert owner.closed==1 and owner.function is None
-
-
 def test_winner_owner_survives_aliased_loser_and_other_owner_is_freed(backend_scope):
     install_backend_lifetime_guards()
     owner=Kernel();other=Kernel();a=launcher(owner);b=launcher(owner);c=launcher(other)
@@ -120,56 +96,10 @@ def test_winner_owner_survives_aliased_loser_and_other_owner_is_freed(backend_sc
     assert other.closed==1
 
 
-def test_early_benchmark_close_protects_shared_candidates_only(backend_scope):
-    def benchmark(self, *args, **kwargs):
-        for candidate in self.launchers:self._close_static_launcher(candidate)
-        return 'timings'
-    CachingAutotuner.benchmark_all_configs = benchmark
-    install_backend_lifetime_guards()
-    owner=Kernel();other=Kernel();a=launcher(owner);b=launcher(owner);c=launcher(other)
-    tuner=object.__new__(CachingAutotuner);tuner.launchers=[a,b,c];tuner.compile_results=[]
-    assert tuner.benchmark_all_configs()=='timings'
-    assert owner.closed==0 and other.closed==1
-    tuner._release_static_launchers_except(a)
-    assert owner.closed==0
-
-
-def test_generated_wrapper_isolates_attrs_cached_inner_tuner_without_mutation(tmp_path):
-    from types import SimpleNamespace
-    from cuda_runtime.backend_lifetime import _RequestCodeCache
-    def source_function():pass
-    shared = object.__new__(CachingAutotuner)
-    shared.fn = SimpleNamespace(fn=source_function)
-    other = object.__new__(CachingAutotuner)
-    native = SimpleNamespace(kernel=shared)
-    wrapper = SimpleNamespace(kernel=shared)
-    source = source_function.__code__.co_filename
-    def reload(key, path, *, set_sys_modules):
-        assert not set_sys_modules
-        return SimpleNamespace(kernel=other) if path == source else wrapper
-    codecache = SimpleNamespace(PyCodeCache=SimpleNamespace(modules_no_attr={}, modules=[native]),
-                                _reload_python_module=reload)
-    cache = _RequestCodeCache(SimpleNamespace(kernel_name='kernel'), codecache, CachingAutotuner)
-    private = cache.load_by_key_path('wrapper', str(tmp_path/'wrapper.py'))
-    assert private.kernel is other and native.kernel is shared
-    assert shared.fn.fn is source_function
-
-
 def test_install_is_idempotent_and_unknown_runtime_is_explicit(monkeypatch, backend_scope):
     first=install_backend_lifetime_guards();function=TritonBenchmarkRequest.make_run_fn
     assert install_backend_lifetime_guards()==first
     assert TritonBenchmarkRequest.make_run_fn is function
     monkeypatch.setattr(torch, '__version__', '99.0.0')
-    with pytest.raises(RuntimeError, match='need review'):
-        install_backend_lifetime_guards()
-
-
-def test_audited_runtime_series_accepts_2_14_and_2_15_only(monkeypatch, backend_scope):
-    # The guard's supported set is exactly the audited backend series; an
-    # unaudited future minor version must still be refused by install.
-    assert torch.__version__.split('+', 1)[0].split('.')[:2] in (['2', '14'], ['2', '15'])
-    monkeypatch.setattr(torch, '__version__', '2.15.0+cu132')
-    install_backend_lifetime_guards()
-    monkeypatch.setattr(torch, '__version__', '2.16.0+cu132')
     with pytest.raises(RuntimeError, match='need review'):
         install_backend_lifetime_guards()

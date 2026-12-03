@@ -31,17 +31,3 @@ def test_actual_output_modules_gradients_and_optimizer(width,vocab,kind):
     for p,q in zip(m.parameters(),reference.parameters()):torch.testing.assert_close(p.grad,q.grad)
     for model in (m,reference):torch.optim.AdamW(model.parameters(),lr=.001).step()
     for p,q in zip(m.parameters(),reference.parameters()):torch.testing.assert_close(p,q)
-
-
-@pytest.mark.extended
-@pytest.mark.compile
-def test_output_method_compiles_actual_modules():
-    m=head(8,17,'layer');reference=copy.deepcopy(m)
-    compiler=CompiledMethod('_byte_objective',backend='eager')
-    for length in (7,11):
-        x=torch.randn(2,1,length,8,requires_grad=True);y=x.detach().clone().requires_grad_()
-        tokens=torch.randint(17,(2,length))
-        a,loss=compiler(m,[x],tokens);b,want=reference._byte_objective([y],tokens)
-        torch.testing.assert_close(a,b);torch.testing.assert_close(loss,want)
-        for p,q in zip(torch.autograd.grad(loss.sum(),(x,*m.parameters())),
-                       torch.autograd.grad(want.sum(),(y,*reference.parameters()))):torch.testing.assert_close(p,q)

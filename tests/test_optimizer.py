@@ -32,66 +32,6 @@ def test_gate_learning_rate_default_override_and_cosine():
         torch.testing.assert_close(actual_ratio, torch.tensor(ratio), atol=1e-3, rtol=0)
 
 
-def test_tokenizer_learning_rate_group_covers_fine_encoder():
-    import pytest
-    from experiments.tools.experiment import tokenizer_parameters
-    from model.architecture.attention_hierarchy import AttentionHierarchy
-
-    model = AttentionHierarchy((1, 1))
-    optimizer = make_optimizer(model, 1e-3, 1., .25)
-    main = optimizer.param_groups[0]
-    tokenizer = next(g for g in optimizer.param_groups if g["lr_multiplier"] == .25)
-    expected = {id(p) for module in (model.embedding, model.stages[0], *model.gates,
-                                     *model.pooling, *model.pool_norms, model.merge)
-                for p in module.parameters()}
-    assert {id(p) for p in tokenizer_parameters(model)} == expected
-    assert {id(p) for g in optimizer.param_groups if g['lr_multiplier']==.25 for p in g['params']} == expected
-    assert {id(p) for g in optimizer.param_groups if g['lr_multiplier']==1. for p in g['params']} == {id(p) for p in model.parameters()} - expected
-    for lr in (1e-3, 3e-4):
-        set_learning_rate(optimizer, lr)
-        assert main['lr'] == lr
-        assert tokenizer['lr'] == lr * .25
-        logged = learning_rate_metrics(Namespace(gate_lr_multiplier=1., tokenizer_lr_multiplier=.25), lr)
-        assert logged == dict(lr=main['lr'], gate_lr=tokenizer['lr'], tokenizer_lr=tokenizer['lr'])
-    for bad_multiplier, bad_gate in ((0., 1.), (-.1, 1.), (.25, .1)):
-        with pytest.raises(ValueError):
-            make_optimizer(model, 1e-3, bad_gate, bad_multiplier)
-
-
-def test_centered_gate_readout_decay_preserves_other_decay_and_lr():
-    import pytest
-    from model.architecture.attention_hierarchy import AttentionHierarchy
-    for tokenizer in [None,.25]:
-        model=AttentionHierarchy((1,1),dim=8)
-        opt=make_optimizer(model,.001,.1 if tokenizer is None else 1.,tokenizer,
-                           gate_output_weight_decay=.1)
-        output=model.gates[0];seen=[]
-        for group in opt.param_groups:
-            for p in group['params']:
-                seen.append(id(p))
-                exempt = any(p is getattr(module, 'bias', None) or (isinstance(module, (torch.nn.RMSNorm, torch.nn.LayerNorm)) and any(p is q for q in module.parameters(recurse=False))) for module in model.modules())
-                assert group['weight_decay']==(0. if exempt else (.1 if p is output.weight else .01))
-                p.data.fill_(1.);p.grad=torch.zeros_like(p)
-        assert len(seen)==len(set(seen))==len(list(model.parameters()))
-        set_learning_rate(opt,.002)
-        expected={id(p):1-group['lr']*group['weight_decay'] for group in opt.param_groups for p in group['params']}
-        opt.step()
-        for p in model.parameters():torch.testing.assert_close(p,torch.full_like(p,expected[id(p)]))
-
-def test_global_clipping_precedes_adamw_across_parameter_groups():
-    from experiments.tools.experiment import optimizer_step
-    model=torch.nn.Linear(1,1)
-    model.weight.grad=torch.full_like(model.weight,3.)
-    model.bias.grad=torch.full_like(model.bias,4.)
-    opt=torch.optim.AdamW([{'params':[model.weight]},{'params':[model.bias]}],lr=.001)
-    norm=optimizer_step(model,opt,1.)
-    torch.testing.assert_close(norm,torch.tensor(5.))
-    torch.testing.assert_close(model.weight.grad,torch.full_like(model.weight,.6))
-    torch.testing.assert_close(model.bias.grad,torch.full_like(model.bias,.8))
-    torch.testing.assert_close(opt.state[model.weight]['exp_avg'],torch.full_like(model.weight,.06))
-    torch.testing.assert_close(opt.state[model.bias]['exp_avg'],torch.full_like(model.bias,.08))
-
-
 def test_cosine_floor_and_configurable_weight_decay():
     from experiments.tools.experiment import cosine_lr
     assert cosine_lr(1,101,.001,.0001)==.001

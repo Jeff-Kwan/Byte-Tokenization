@@ -1,4 +1,4 @@
-"""Prepare/freeze four matched128D PG19 fusion runs; launch only with --launch."""
+"""Prepare/freeze five matched128D PG19 baseline and fusion runs; launch only with --launch."""
 import argparse
 from datetime import datetime,timezone
 import hashlib
@@ -10,7 +10,11 @@ import subprocess
 import sys
 
 ROOT=Path(__file__).resolve().parents[1]
-VARIANTS=('film','co-modulation','flex','film-confidence')
+RUNS=(('baseline-2','pg19-baseline-128d-2swa.json'),
+      ('baseline-4','pg19-baseline-128d.json'),
+      ('film','pg19-128d-fusion-film.json'),
+      ('co-modulation','pg19-128d-fusion-co-modulation.json'),
+      ('flex','pg19-128d-fusion-flex.json'))
 
 
 def prepare(output):
@@ -22,22 +26,23 @@ def prepare(output):
             dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(path,dest)
             hashes[str(relative)]=hashlib.sha256(dest.read_bytes()).hexdigest()
     configs=output/'configs';configs.mkdir();entries=[]
-    for index,name in enumerate(VARIANTS,1):
-        c=json.loads((ROOT/f'configs/pg19-128d-fusion-{name}.json').read_text())
+    for index,(name,preset) in enumerate(RUNS,1):
+        c=json.loads((ROOT/'configs'/preset).read_text())
+        c['filter_all_nul_windows']=True
         c['output']=str(output/f'{index:02d}-{name}')
         config=configs/f'{index:02d}-{name}.json';config.write_text(json.dumps(c,indent=2)+'\n')
-        entries.append(dict(name=name,config=str(config),output=c['output'],hierarchy=True))
+        entries.append(dict(name=name,config=str(config),output=c['output'],hierarchy=len(c['layers_per_scale'][0])>1))
     manifest=output/'manifest.json'
     manifest.write_text(json.dumps(dict(source=str(source),runs=entries),indent=2)+'\n')
     (output/'source-manifest.json').write_text(json.dumps(dict(
         git_head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
-        files=hashes,controls='Fresh random initialization; B16/T16384/G3; one epoch; corrected bias/norm decay; NUL filter; ceiling0.5; asynchronous lightweight logging.'),indent=2)+'\n')
+        files=hashes,controls='Fresh random initialization; B16/T16384; hierarchy G3, baseline G1; one epoch; corrected bias/norm decay; NUL filter; ceiling0.5; asynchronous lightweight logging.'),indent=2)+'\n')
     return manifest
 
 
 def launch(manifest):
     manifest=manifest.resolve();spec=json.loads(manifest.read_text());source=Path(spec['source'])
-    session='pg19-fusion128-'+manifest.parent.name[-15:]
+    session='pg19-128d-'+manifest.parent.name[-15:]
     command=['env','PYTHONSAFEPATH=1','PYTHONPATH='+str(source),'CUDA_LAUNCH_BLOCKING=0',
              str(ROOT/'.venv/bin/python'),'-u','-m','experiments.pg19_queue','queue','--manifest',str(manifest)]
     shell=shlex.join(command)+' > '+shlex.quote(str(manifest.parent/'queue-console.log'))+' 2>&1'
@@ -52,7 +57,7 @@ def main():
     p.add_argument('--launch',action='store_true',help='explicitly start serial training in tmux')
     args=p.parse_args()
     if args.manifest and args.output:p.error('choose --manifest or --output')
-    manifest=args.manifest or prepare(args.output or ROOT/'runs/pg19-16k'/('fusion128-queue-'+datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')))
+    manifest=args.manifest or prepare(args.output or ROOT/'runs/pg19-16k'/('comparison128-queue-'+datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')))
     print('Prepared manifest:',manifest.resolve())
     if args.launch:launch(manifest)
 

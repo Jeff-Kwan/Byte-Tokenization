@@ -1,44 +1,59 @@
 # Correctness controls
 
-Keep tests of current mathematical behavior, gradient participation, optimizer
-updates and execution safety. Do not retain checks tied to a particular historical
-run, launch preset, benchmark sweep or investigation transcript. Extend an existing
-contract test rather than adding another implementation variant.
-
-## Inventory
-
-| Area | Retained coverage |
-| --- | --- |
-| Attention/model | Independent SWA/global attention references, causality, variable widths, inference boundaries and output-head gradients |
-| Pooling/fusion | Formula/gradient oracles, sparse metadata, selected rows, empty patches and representative compile/replay controls |
-| Objectives/routing | Predictive returns, penalties, per-window ceilings, sampling RNG, deduplication multiplicity and exact cost restoration |
-| CUDA runtime | Ownership/borrowing, retained backward, admission/compatible serving, safe retirement, shared accounting and complete-step headroom |
-| Backend compatibility | Supported workspace policy and independently reproduced kernel-owner cleanup contracts |
-| Training/data | Parameter groups/decay, explicit microbatching, input staging, window selection, validation/reporting and queue continuation |
-| Profiling | Timing/utilization aggregation and component memory accounting |
-| hg38 | Isolated dataset preparation and corruption checks (`hg38/test_preparation.py`) |
-
-## Run only the relevant controls
+Two bounded commands, each run once:
 
 ```bash
-.venv/bin/python -m tests.check cpu routing
-.venv/bin/python -m tests.check gpu cuda_runtime --list
-.venv/bin/python -m pytest -q tests/test_optimizer.py
+.venv/bin/python -m tests.check cpu  # <1 minute including startup
+.venv/bin/python -m tests.check gpu  # <10 minutes INCLUDING fresh compilation
+.venv/bin/python -m tests.check all  # CPU first, then GPU
 ```
 
-`tests.check` defaults to CPU controls and accepts `cpu`, `gpu` and `extended`
-tiers. Subsystems are `cuda_runtime`, `backend`, `global`, `baseline`, `routing`,
-`pooling`, `fusion`, `hierarchy`, `data` and `all`. CPU tests cannot initialize CUDA
-or compile kernels. GPU smoke controls are representative native contracts;
-compiler/model integration is extended and runs only when relevant. Retain the
-small generic own-gradient/AdamW replay control as an execution reference.
+The runner enforces the deadline, terminates the worker group on timeout, and
+records timing, individual cases and status under ignored `runs/checks/`.
+Missing CUDA or skipped coverage is **unavailable**, never passed. There is no
+prewarm pass, repeated benchmark, extended tier or per-feature compile matrix.
+Normal `pytest` selects CPU checks; direct GPU selection is `pytest -o addopts=
+-m gpu -s`. Use the runner for enforced time limits. Tests are never training hooks.
 
-The runner serializes GPU checks and records duration and executed/skipped
-coverage under ignored `runs/checks/`. Missing GPU coverage is unavailable, not
-passed. `--cold` and `--prewarm` are explicit diagnostic options, never defaults.
-Tests and load checks are not training prerequisites. The sole standalone load
-stress command remains `diagnostics.stress_training`, invoked directly.
+## CPU inventory
 
-Run hg38 controls in its preparation environment with
-`pytest --confcutdir=tests/hg38 tests/hg38`. Do not modify the main test environment
-to satisfy isolated dataset dependencies. Documentation-only edits need no tests.
+| Files | Contracts |
+| --- | --- |
+| `test_routing`, `test_emit_penalty`, `test_policy_graph`, `test_emission_ceiling` | Discounted credit, independent window penalties, RNG, single route layout, ceiling isolation and penalty-only rejected windows |
+| `test_mean_query_pool`, `test_fusion_authority`, `test_global_attention`, `test_output_head` | Independent native formula/gradient references, empty intervals, unequal widths, real module configuration and causal RoPE |
+| `test_execution_contracts`, `test_replay_policy`, `test_residency`, `test_backend_lifetime` | Borrowing, overwrite protection, retained backward, admission/compatible service, headroom, safe reclamation and backend ownership |
+| `test_optimizer`, `test_input_windows`, `test_book_windows`, `test_training_telemetry`, `test_pg19_queue` | Decay and None-grad behavior, byte windows, buffered telemetry, matched launch configuration and continuation after failure |
+| `test_profiling`, `test_runner` | Timing/accounting and control reporting |
+
+CPU controls cannot initialize CUDA or compile. `attention_reference.py` is a
+tiny dense attention oracle, not another production implementation. Historical
+experiment checks and duplicate compiler/model variants have been removed.
+
+## Shared GPU workflow
+
+`test_gpu_workflow.py` builds **one** small `[1,2]+[1]` G3 hierarchy with production
+whole-block compilation, global RoPE, Flex pooling/fusion and adaptive replay.
+One module-scoped fixture executes a coherent sequence; eight reported cases
+reuse its observations:
+
+- Output/loss agreement with a native dense/segmented reference.
+- Per-parameter gradients and exact `grad=None` participation; module error report.
+- Own-gradient AdamW updates, state participation, moments and counters.
+- Partial duplicates, all-off routes, mixed and completely ceiling-rejected windows.
+- Encoder/preparation, selected, reward, layout and result replay, capacity change
+  and revisit, and confirmation that actual block compilation ran.
+- Causal native inference and the default deterministic threshold.
+- Model/optimizer serialization and CUDA RNG restoration.
+- Native CUDA borrowing/overwrite protection, exact reward restoration and full
+  baseline AdamW step replay, with **no additional Inductor compilation**.
+
+The native reference is not compiled. Fixture setup failures are reported as
+setup failures, not feature passes. Tolerances allow BF16 arithmetic variation;
+small gate and pooling groups are checked individually. This compact workflow
+is a correctness control, not a full-size capacity or performance guarantee.
+The standalone load investigation remains `diagnostics.stress_training`, run
+only when directly requested.
+
+Verified on PyTorch 2.15.0 / RTX 5090: **70 CPU checks in 13.16s** and
+**8 GPU observations in 436.29s**, including a fresh compiler cache and teardown.
+These are small correctness controls; full-size load investigations remain separate.

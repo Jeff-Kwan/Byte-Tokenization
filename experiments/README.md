@@ -28,9 +28,9 @@ modules directly, for example `experiments.tools.optimizer.make_optimizer`.
 | Module or script | Responsibility |
 | --- | --- |
 | `data.py` | Corpus access, book/window selection, NUL filtering and training batch construction |
-| `prepare_pg19_fusion_queue.py` | Prepare matched PG19 fusion configurations and frozen source snapshots; launch only when requested |
+| `prepare_pg19_fusion_queue.py` | Prepare the ordered [2], [4], FiLM, co-modulation and Flex 128D PG19 configurations and frozen source snapshots; launch only when requested |
 | `pg19_queue.py` | Sequential isolated training workers; continue after a failed run |
-| `launch-pg19-128d-fusions.sh` | PG19 fusion queue launcher |
+| `launch-pg19-128d-fusions.sh` | 128D baseline/fusion queue launcher |
 | `prepare_hg38.py` | Download, prepare and verify hg38 data |
 | `prepare-hg38.sh` | hg38 preparation environment and command wrapper |
 

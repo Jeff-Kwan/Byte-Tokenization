@@ -46,33 +46,3 @@ def test_slot_projection_order_and_actual_finish_module():
     attended=_fourway(q,k,v,patch[:,:,0])
     expected=normalized+m.output(attended.transpose(1,2).reshape(1,3,7,8))
     torch.testing.assert_close(result, expected)
-
-
-@pytest.mark.compile
-@pytest.mark.parametrize('kind', ['film', 'co-modulation', 'slot'])
-def test_authoritative_methods_trace_with_eager_backend_and_own_gradients(kind):
-    torch.manual_seed(39)
-    module = (FiLMFusion(8,12) if kind == 'film' else CoModulationFusion(8,12)
-              if kind == 'co-modulation' else SlotCrossAttentionFusion(8,12,heads=2,backend='native'))
-    other=copy.deepcopy(module)
-    method = '_fuse' if kind != 'slot' else 'prepare'
-    compiled=CompiledMethod(method,backend='eager')
-    finish=CompiledMethod('finish',backend='eager') if kind=='slot' else None
-    for length,n in [(7,2),(11,3),(5,0)]:
-        fine=torch.randn(1,1,length,8,requires_grad=True)
-        coarse=torch.randn(1,2,n,12,requires_grad=True)
-        x=fine.detach().clone().requires_grad_();c=coarse.detach().clone().requires_grad_()
-        masks=torch.zeros(1,2,length,dtype=torch.bool)
-        if n:masks[...,-n:]=True
-        if kind=='slot':
-            norm,q,k,v,patch,*_=compiled(module,fine,coarse,masks)
-            actual=finish(module,_fourway(q,k,v,patch[:,:,0]),norm,False)
-        else:
-            actual=compiled(module,fine,coarse,masks,False)
-        expected=other(x,c,masks)
-        torch.testing.assert_close(actual,expected)
-        ga=torch.autograd.grad(actual.square().mean(),(fine,coarse,*module.parameters()),allow_unused=True)
-        gb=torch.autograd.grad(expected.square().mean(),(x,c,*other.parameters()),allow_unused=True)
-        for a,b in zip(ga,gb):
-            assert (a is None)==(b is None)
-            if a is not None:torch.testing.assert_close(a,b)
