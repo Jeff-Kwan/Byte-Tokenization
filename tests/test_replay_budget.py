@@ -1,22 +1,31 @@
+import pytest
 from types import SimpleNamespace
 
 import torch
+from execution.regions import ForwardEntry
+
+
+class Pool:
+    def __init__(self, identity): self.identity = identity
+    def pool(self): return (self.identity, 0)
+
 from experiments.backbone_graph import RewardGraphs
 
 
 def test_borrowed_storage_is_not_new_reward_cache_overhead():
     from execution.accounting import cache_footprint
     x=torch.zeros(8)
-    entries={'first':(None,(x,)), 'second':(None,(x.view(2,4),))}
+    entries={'first':ForwardEntry(Pool(1),(x,),None), 'second':ForwardEntry(Pool(2),(x.view(2,4),),None)}
     assert cache_footprint({},entries)['static_input_bytes']==x.untyped_storage().nbytes()
     borrowed={(x.device,x.untyped_storage().data_ptr())}
     assert cache_footprint({},entries,borrowed)['static_input_bytes']==0
 
 
+@pytest.mark.slow
 def test_other_training_pools_do_not_impose_a_hardware_fraction(monkeypatch):
     gib=2**30
     cache=RewardGraphs(torch.nn.Linear(1,1),16,cache_gib=16)
-    cache.graphs['old']=(None,())
+    cache.graphs['old']=ForwardEntry(SimpleNamespace(pool=lambda:(1,0)),(),None)
     cache.pool_bytes['old']=8*gib;cache.pool_shapes['old']=(56,32768)
     def forbidden(*args,**kwargs):raise AssertionError('no hardware fraction limit')
     monkeypatch.setattr(torch.cuda,'get_device_properties',forbidden)
@@ -25,21 +34,9 @@ def test_other_training_pools_do_not_impose_a_hardware_fraction(monkeypatch):
     assert list(cache.graphs)==['old']
 
 
-def test_fallback_releases_reward_pools_before_running_eager(monkeypatch):
-    cache=RewardGraphs(None,2)
-    cache.graphs.update(a=object(),b=object())
-    released=[]
-    def evict(key):
-        released.append(key)
-        del cache.graphs[key]
-    monkeypatch.setattr(cache,'_evict',evict)
-    monkeypatch.setattr(torch.cuda,'empty_cache',lambda:released.append('allocator'))
-    cache._release_for_fallback()
-    assert released==['a','b','allocator'] and not cache.graphs
-    cache._release_for_fallback()
-    assert len(released)==3
 
 
+@pytest.mark.slow
 def test_compatible_capacity_keeps_input_layout_and_zero_slot_branch():
     cache=RewardGraphs(None,4)
     def key(rows,slots,ablate=False,dtype=torch.float32):
@@ -57,6 +54,7 @@ def test_compatible_capacity_keeps_input_layout_and_zero_slot_branch():
     assert cache._compatible_key(key(2,64,dtype=torch.bfloat16),2) is None
 
 
+@pytest.mark.slow
 def test_eager_work_has_no_guessed_workspace_ceiling_or_oom_retry(monkeypatch):
     import pytest
     class Model(torch.nn.Module):
@@ -75,7 +73,7 @@ def test_eager_work_has_no_guessed_workspace_ceiling_or_oom_retry(monkeypatch):
     monkeypatch.setattr(torch.cuda,'memory_snapshot',forbidden)
     tokens=torch.zeros(1,8,dtype=torch.long);fine=torch.zeros(1,1,8,4);rows=torch.zeros(1,dtype=torch.long);masks=torch.ones(1,8,dtype=torch.bool)
     key=(tuple((t.device,t.dtype,t.shape) for t in (tokens,fine,rows,masks)),0,False)
-    cache.graphs[key]=(None,())
+    cache.graphs[key]=ForwardEntry(SimpleNamespace(pool=lambda:(1,0)),(),None)
     out=cache(tokens,fine,rows,masks,False,emission_count=8)
     assert out.shape==(1,1,8) and key in cache.graphs
     model.oom=True;before=model.calls

@@ -1,4 +1,5 @@
 """CPU trainer/runtime lifecycle controls for optimizer-step microbatches."""
+import pytest
 from argparse import Namespace
 from copy import deepcopy
 from types import SimpleNamespace
@@ -46,6 +47,7 @@ def test_chunk_measurements_cover_remaining_optimizer_step_and_keep_pins():
     assert manager.operating[cache][-1][2]==(2,8)
 
 
+@pytest.mark.slow
 def test_actual_trainer_accumulates_microbatches_and_short_tail_in_one_runtime_step(tmp_path,monkeypatch):
     from experiments import experiment
     runtimes=[];optimizers=[]
@@ -97,10 +99,10 @@ def test_actual_trainer_accumulates_microbatches_and_short_tail_in_one_runtime_s
     model=Model();reference=deepcopy(model)
     config=Namespace(steps=2,length=5,batch_size=5,microbatch_size=2,eval_windows=1,
         log_every=1,head_dim=2,width=4,checkpoint_every=250,layers_per_scale=[[1,1]],
-        group_size=3,lambda_route=1.,lr=.001,seed=23,cuda_graph_forward=False,
-        cuda_graph_selected=True,cuda_graph_backbone=True,single_route_ntp=True,
-        optimize_routes=True,data='unused',eval_split='validation',full_validation=False,
-        epochs=None,cosine=False,architecture='attention',log_details_every=0)
+        group_size=3,lambda_route=1.,lr=.001,seed=23,
+        cuda_graph_selected=True,cuda_graph_backbone=True,optimize_routes=True,deduplicate_routes=True,
+        data='unused',eval_split='validation',full_validation=False,
+        epochs=None,cosine=False,log_details_every=0)
     original_optimizer=experiment.make_optimizer
     def optimizer(*args,**kwargs):
         value=original_optimizer(*args,**kwargs);optimizers.append(value);return value
@@ -111,7 +113,9 @@ def test_actual_trainer_accumulates_microbatches_and_short_tail_in_one_runtime_s
     monkeypatch.setattr(experiment,'training_batches',lambda *args:iter([[0,5,10,15,20]]*2))
     monkeypatch.setattr(experiment,'initial_reference',lambda *args:{})
     monkeypatch.setattr(experiment,'evaluate_models',lambda *args:{'done':True})
-    assert experiment.train(config,tmp_path/'training',torch.device('cpu'))=={'done':True}
+    report=experiment.train(config,tmp_path/'training',torch.device('cpu'))
+    report.pop('runtime',None)  # provenance record is additive (task-7)
+    assert report=={'done':True}
 
     reference_optimizer=original_optimizer(reference,.001,1.,None,weight_decay=.01)
     for _ in range(2):

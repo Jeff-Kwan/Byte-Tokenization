@@ -38,7 +38,10 @@ class StaticBaselineStep:
         if any(p.grad is None for p in self.params):
             raise ValueError('all baseline parameters must participate in the loss')
         self.graph=torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph):body()
+        # PyTorch2.15 validates backward AccumulateGrad stream ownership.
+        # Warmup and capture must use the SAME stream, not the graph helper's
+        # implicit capture stream, so cached autograd nodes remain valid.
+        with torch.cuda.graph(self.graph, stream=warm):body()
         # Capture/warmup must not count as training updates. Keep storage
         # addresses fixed while restoring weights, moments, counters and LR.
         with torch.no_grad():
@@ -57,4 +60,4 @@ class StaticBaselineStep:
         self.tokens.copy_(tokens,non_blocking=True)
         self.graph.replay();self.calls+=1
         return dict(byte_loss=self.byte_loss,loss=self.loss,
-                    coarse_loss=None,route_loss=None,actions=(),probabilities=(),eligible=())
+                    route_loss=None,actions=(),probabilities=(),eligible=())

@@ -1,13 +1,24 @@
 """Fixed-shape deterministic policy preparation; random draws stay outside replay."""
 from collections import deque
+from typing import NamedTuple
 
 import torch
 from execution.cache import ReplayCache
+from execution.regions import ForwardEntry
 from experiments.residency_adapter import forward_resources
 
 
+class PolicyLayoutResult(NamedTuple):
+    policy: tuple
+    first: torch.Tensor
+    compact: torch.Tensor
+    metadata: torch.Tensor
+    execution_masks: torch.Tensor
+    rejected: object
+
+
 class PolicyLayoutGraphs:
-    """Replay probabilities, masking, exact representatives and capacities.
+    """Replay sampling transforms, ceiling and ONE execution-route layout.
 
     The original full-group random tensor is generated once per actual sampled
     call, outside warmup/capture. Captured work consumes no RNG. Returned policy
@@ -25,13 +36,13 @@ class PolicyLayoutGraphs:
 
     def __call__(self, native_logits, available, known=None, threshold=None, deduplicate=True):
         from model.route_dedup import route_layout
-        from model.routed import sample_emission_actions
+        from model.routed import sample_emission_actions,ceiling_masks
         if known is not None and (known.shape != available.shape or known.dtype != torch.bool):
             raise ValueError('boundary masks must be boolean [batch, group, bytes]')
         self.calls += 1
         enabled = self.model.training and torch.is_grad_enabled() and native_logits.is_cuda and self.cache.replay_allowed
-        flip_probability = getattr(self.model, 'route_flip_probability', None) if self.model.training else None
-        deterministic = getattr(self.model, 'deterministic_ntp_route', False) and self.model.training
+        ceiling=(getattr(self.model,'emission_ceiling',None)
+                 if self.model.training and torch.is_grad_enabled() else None)
         mode = 'known' if known is not None else ('sampled' if threshold is None else 'threshold')
         # Use precisely the original rand_like shape/strides, dtype and RNG
         # consumption. Repeated capture warmups use this same tensor.
@@ -41,24 +52,24 @@ class PolicyLayoutGraphs:
                       known if mode == 'known' else native_logits.new_empty(0))
             inputs = (native_logits.detach(), available, source)
             key = (tuple((x.device, x.dtype, x.shape, x.stride()) for x in inputs),
-                   mode, threshold, deduplicate, deterministic, getattr(self.model, 'policy_temperature', 1.), flip_probability, getattr(self.model, 'gate_policy_link', 'sigmoid'))
-            self.cache.describe(key,tuple(available.shape),semantic=(mode,deduplicate,deterministic))
+                   mode, threshold, deduplicate,ceiling)
+            self.cache.describe(key,tuple(available.shape),semantic=(mode,deduplicate,ceiling))
 
             def operation(native, valid, samples):
                 expanded = native.float().expand_as(valid)
-                beta = getattr(self.model, 'policy_temperature', 1.)
                 if mode != 'known':
                     effective = (self.model.policy_logits(expanded) if hasattr(self.model, 'policy_logits') else expanded)
-                    probability = (effective if beta == 1. else effective / beta).sigmoid()
+                    probability = effective.sigmoid()
                 if mode == 'sampled':
-                    masks = sample_emission_actions(probability, samples, flip_probability, deterministic)
+                    masks = sample_emission_actions(probability, samples)
                 elif mode == 'known':
                     masks = samples
                 else:
                     masks = probability >= threshold
                 masks = masks & valid
-                first, compact, metadata = route_layout(masks, deduplicate)
-                return masks, first, compact, metadata
+                execution_masks,rejected=ceiling_masks(masks,valid,ceiling)
+                first, compact, metadata = route_layout(execution_masks, deduplicate)
+                return masks, first, compact, metadata,execution_masks,rejected
 
             seen=self.cache.observe(key)
             self.recent.append(key)
@@ -66,21 +77,16 @@ class PolicyLayoutGraphs:
             if enabled and key not in self.graphs and seen and len(self.graphs) < self.max_shapes and self.cache.allow_capture(key):
                 began=self.cache.captured()
                 static = tuple(x.clone() for x in inputs)
-                from execution.capture import capture_forward
-                graph,outputs=capture_forward(operation,static)
-                self.graphs[key] = (graph, static, outputs)
+                self.graphs[key] = ForwardEntry.capture(operation, inputs, static=static)
                 self.cache.capture_finished(began)
             if enabled and key in self.graphs:
                 self.hits += 1;self.cache.accessed(key)
-                graph, static, outputs = self.graphs[key]
-                for destination, value in zip(static, inputs):
-                    destination.copy_(value)
-                graph.replay()
-                masks, first, compact, metadata = outputs
+                outputs = self.graphs[key].replay(inputs)
+                masks, first, compact, metadata,execution_masks,rejected = outputs
             else:
-                masks, first, compact, metadata = operation(*inputs)
+                masks, first, compact, metadata,execution_masks,rejected = operation(*inputs)
         policy = (native_logits.float().expand_as(available), masks, available)
-        return policy, first, compact, metadata
+        return PolicyLayoutResult(policy,first,compact,metadata,execution_masks,rejected)
 
     def step_boundary(self):
         self.cache.finish()

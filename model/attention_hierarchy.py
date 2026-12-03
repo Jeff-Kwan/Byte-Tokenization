@@ -7,8 +7,8 @@ from torch.nn import functional as F
 
 from model.emission import make_emission_gate
 from model.local_attention import ALiBiLocalAttention
-from model.pooling import ProjectedResidualAttentionPool
-from model.routed import RoutedByteModel, count_advantage_weight, interval_offsets
+from model.pooling import FlexMeanQueryAttentionPool
+from model.routed import RoutedByteModel, interval_offsets
 from model.scale_integration import make_scale_integration
 
 
@@ -39,23 +39,19 @@ class LocalAttentionBlock(nn.Module):
                                  nn.SiLU(), nn.Linear(dim * mlp_ratio, dim, bias=False))
 
     def forward(self, x):
-        if (getattr(self,'whole_byte_compile',False) and x.is_cuda
-                and not torch.compiler.is_compiling()
-                and self.attention.position_encoding=='alibi'
-                and self.attention.qkv.bias is None and self.attention.out.bias is None):
-            from model.fused_regions import compiled_byte_block
-            self.attention.prepare(x.size(1),x.device)
-            return compiled_byte_block(x,self.attention_norm.weight,
-                self.attention.qkv.weight,self.attention.out.weight,self.mlp_norm.weight,
-                self.mlp[0].weight,self.mlp[2].weight,
-                self.attention_norm.eps,self.mlp_norm.eps,self.attention.block_mask,self.attention.slopes)
-        if self.fused_regions and x.is_cuda:
-            from model.fused_regions import compiled_norm, compiled_mlp_residual
-            normalized = compiled_norm(x, self.attention_norm.weight,
-                self.attention_norm.normalized_shape, self.attention_norm.eps)
-            x = x + self.attention(normalized)
-            return compiled_mlp_residual(x, self.mlp_norm.weight,
-                self.mlp[0].weight, self.mlp[2].weight, self.mlp_norm.eps)
+        if self.fused_regions and x.is_cuda and not torch.compiler.is_compiling():
+            # Resource construction is outside the arithmetic compiler and is
+            # retained by the existing replay adapters for each captured shape.
+            prepare=getattr(self.attention,'prepare',None)
+            if prepare is not None:prepare(x.size(1),x.device)
+            if getattr(self,'_compiled_forward',None) is None:
+                from execution.compile import CompiledMethod
+                self._compiled_forward=CompiledMethod('_forward')
+            return self._compiled_forward(self,x)
+        return self._forward(x)
+
+    def _forward(self, x):
+        """The single block equation used by eager, compilation and replay."""
         x = x + self.attention(self.attention_norm(x))
         return x + self.mlp(self.mlp_norm(x))
 
@@ -68,15 +64,11 @@ class AttentionHierarchy(RoutedByteModel):
     """
 
     def __init__(self, depths=(2,), dim=64, heads=2, window=128, mlp_ratio=4, *,
-                 pooling_factory=ProjectedResidualAttentionPool, emission_gate="mlp",
+                 pooling_factory=FlexMeanQueryAttentionPool,
                  init_emit_prob=.5, routing_decay=.95, lambda_byte=1., lambda_route=1.,
-                 gate_weight_limit=4., coarse_dim=None, emission_ceiling=None,
-                 lambda_count_advantage=None, lambda_emit=0., lambda_emit_levels=None, token_count_penalty=False, emit_penalty_power=1, lambda_gate_confidence=0., gate_confidence_bound=4.,
-                 count_modulated_advantage=False, count_horizon_prior=False,
-                 count_standardized_advantage=None, efficiency_temperature=8.,
-                 efficiency_normalization="sign-mass", scale_integration=None, post_depth=0,
-                 rl_objective="reinforce", policy_temperature=1., value_loss="mse", value_huber_delta=1.,
-                 route_flip_probability=None, value_exclude_reference=False, route_exclude_reference=False, deterministic_ntp_route=False, gate_policy_link="sigmoid"):
+                 coarse_dim=None, emission_ceiling=None,
+                 lambda_emit=0., lambda_emit_levels=None, lambda_gate_confidence=0., gate_confidence_bound=4.,
+                 scale_integration=None, post_depth=0):
         super().__init__()
         if emission_ceiling is not None and (not math.isfinite(emission_ceiling) or not 0 < emission_ceiling <= 1):
             raise ValueError("emission ceiling must be in (0,1] or None")
@@ -89,7 +81,7 @@ class AttentionHierarchy(RoutedByteModel):
             raise ValueError("post-fusion blocks require a coarse scale")
         if not 0 < init_emit_prob < 1 or not 0 <= routing_decay <= 1:
             raise ValueError("invalid initial emission probability or routing decay")
-        emission_scales = getattr(self, 'emission_scale_count', len(depths) - 1)
+        emission_scales = len(depths) - 1
         if lambda_emit_levels is not None:
             if len(lambda_emit_levels) != emission_scales:
                 raise ValueError("one emission penalty weight per emission scale required")
@@ -97,73 +89,15 @@ class AttentionHierarchy(RoutedByteModel):
                 raise ValueError("emission penalty weights must be finite and nonnegative")
             lambda_emit = max(lambda_emit_levels, default=0.)
         self.lambda_emit_levels = tuple(lambda_emit_levels) if lambda_emit_levels is not None else None
-        if rl_objective not in ("reinforce", "action-value"):
-            raise ValueError("RL objective must be reinforce or action-value")
-        if not math.isfinite(policy_temperature) or policy_temperature <= 0:
-            raise ValueError("policy temperature must be finite and positive")
-        if rl_objective == "reinforce" and policy_temperature != 1.:
-            raise ValueError("policy temperature is currently configurable only for action-value")
-        if value_loss not in ("mse", "huber") or not math.isfinite(value_huber_delta) or value_huber_delta <= 0:
-            raise ValueError("invalid value regression loss or Huber delta")
-        if count_standardized_advantage is None:
-            count_standardized_advantage = rl_objective == "reinforce"
-        if rl_objective == "action-value":
-            if (lambda_emit or token_count_penalty or lambda_count_advantage not in (None, 0)
-                    or count_modulated_advantage or count_standardized_advantage or count_horizon_prior):
-                raise ValueError("action-value uses predictive returns only; disable efficiency terms")
-            lambda_count_advantage = 0.
-        if route_flip_probability is not None:
-            if (not math.isfinite(route_flip_probability) or not 0 <= route_flip_probability <= 1):
-                raise ValueError("route flip probability must be in [0,1]")
-        if value_exclude_reference and (rl_objective != "action-value" or route_flip_probability is None):
-            raise ValueError("excluding reference requires action-value correlated sampling")
-        if deterministic_ntp_route and (rl_objective != "reinforce" or route_flip_probability is not None or emission_gate != "linear"):
-            raise ValueError("deterministic NTP requires independent REINFORCE with a linear gate")
-        self.deterministic_ntp_route = deterministic_ntp_route
-        if route_exclude_reference and (rl_objective != "reinforce" or (route_flip_probability is None and not deterministic_ntp_route)):
-            raise ValueError("route reference exclusion requires correlated REINFORCE")
-        if gate_policy_link not in ("sigmoid", "sinh-sigmoid", "asinh-sigmoid"):
-            raise ValueError("invalid gate policy link")
-        if gate_policy_link != "sigmoid" and rl_objective != "reinforce":
-            raise ValueError("transformed policy links currently require REINFORCE")
-        self.gate_policy_link = gate_policy_link
-        self.route_exclude_reference = route_exclude_reference
-        self.value_exclude_reference = value_exclude_reference
-        self.route_flip_probability = route_flip_probability
-        self.rl_objective, self.policy_temperature = rl_objective, policy_temperature
-        self.value_loss, self.value_huber_delta = value_loss, value_huber_delta
-        if count_horizon_prior and not count_modulated_advantage:
-            raise ValueError("horizon prior requires count modulation")
-        if count_standardized_advantage and count_modulated_advantage:
-            raise ValueError("select one efficiency modulation")
-        if efficiency_normalization not in ("mean", "mass", "sign-mass") or (rl_objective == "reinforce" and
-                efficiency_normalization in ("mass", "sign-mass") and not count_standardized_advantage):
-            raise ValueError("mass normalization requires standardized modulation")
-        if not math.isfinite(efficiency_temperature) or efficiency_temperature <= 0:
-            raise ValueError("efficiency temperature must be finite and positive")
-        if count_modulated_advantage or count_standardized_advantage:
-            if lambda_emit or token_count_penalty or lambda_count_advantage not in (None, 0):
-                raise ValueError("efficiency modulation replaces additive penalties")
-            lambda_count_advantage = 0.
-        lambda_count_advantage = count_advantage_weight(lambda_count_advantage, lambda_emit, token_count_penalty)
-        if any(not math.isfinite(w) or w < 0 for w in
-               (lambda_byte, lambda_route, lambda_emit, lambda_count_advantage, lambda_gate_confidence)):
-            raise ValueError("loss weights must be finite and nonnegative")
-        if emit_penalty_power not in (1, 2):
-            raise ValueError("emit_penalty_power must be 1 or 2")
         if not math.isfinite(gate_confidence_bound) or gate_confidence_bound < 0:
             raise ValueError("gate confidence bound must be finite and nonnegative")
+        if any(not math.isfinite(w) or w < 0 for w in
+               (lambda_byte, lambda_route, lambda_emit, lambda_gate_confidence)):
+            raise ValueError("loss weights must be finite and nonnegative")
         self.lambda_gate_confidence = lambda_gate_confidence
         self.gate_confidence_bound = gate_confidence_bound
-        self.emit_penalty_power = emit_penalty_power
         self.lambda_byte, self.lambda_route, self.lambda_emit = lambda_byte, lambda_route, lambda_emit
         self.routing_decay = routing_decay
-        self.token_count_normalizer = init_emit_prob if token_count_penalty else None
-        self.count_advantage_scale = lambda_count_advantage / init_emit_prob
-        self.count_modulated_advantage = count_modulated_advantage
-        self.count_prior_probability = init_emit_prob if count_horizon_prior else 0.
-        self.count_standardized_advantage = count_standardized_advantage
-        self.efficiency_temperature, self.efficiency_normalization = efficiency_temperature, efficiency_normalization
         if coarse_dim is not None and (len(depths) != 2 or type(coarse_dim) is not int or coarse_dim < 1 or coarse_dim % heads):
             raise ValueError("coarse_dim requires two scales and a positive width divisible by heads")
         self.coarse_dim = dim if coarse_dim is None else coarse_dim
@@ -173,38 +107,22 @@ class AttentionHierarchy(RoutedByteModel):
         self.stages = nn.ModuleList(nn.Sequential(*(
             LocalAttentionBlock(width, heads, window, mlp_ratio) for _ in range(depth))) for width, depth in zip(scale_dims, depths))
         self.out_norm = nn.RMSNorm(dim, eps=1e-5) if len(depths) == 1 else nn.Identity()
-        scale_integration = scale_integration or ("concat" if self.coarse_dim != dim else "film")
+        scale_integration = scale_integration or "film"
         self.merge = make_scale_integration(dim, scale_integration, self.coarse_dim, heads=heads) if len(depths) > 1 else None
         self.post = (nn.Sequential(*(LocalAttentionBlock(dim, heads, window, mlp_ratio)
                                      for _ in range(post_depth))) if post_depth else None)
         self.post_norm = nn.RMSNorm(dim, eps=1e-5) if post_depth else None
-        self.gates = nn.ModuleList(make_emission_gate(dim, emission_gate, init_emit_prob,
-                                  weight_limit=gate_weight_limit) for _ in depths[1:])
-        # Keep p0 unchanged when the head predicts utility rather than logits.
-        with torch.no_grad():
-            for gate in self.gates:
-                output = gate if isinstance(gate, nn.Linear) else gate[-1]
-                output.bias.mul_(policy_temperature)
-                if gate_policy_link == "sinh-sigmoid":
-                    output.bias.copy_(output.bias.asinh())
-                elif gate_policy_link == "asinh-sigmoid":
-                    output.bias.copy_(output.bias.sinh())
+        self.gates = nn.ModuleList(make_emission_gate(dim, init_emit_prob) for _ in depths[1:])
         pool_heads = {"heads": heads} if getattr(pooling_factory, "requires_heads", False) else {}
-        if self.coarse_dim != dim:
-            if not isinstance(pooling_factory, type) or not issubclass(pooling_factory, ProjectedResidualAttentionPool):
-                raise ValueError("unequal scale widths require a projected attention pooling factory")
-            self.pooling = nn.ModuleList([pooling_factory(dim, out_dim=self.coarse_dim, **pool_heads)])
-        else:
-            self.pooling = nn.ModuleList(pooling_factory(dim, **pool_heads) for _ in self.gates)
+        self.pooling = nn.ModuleList(pooling_factory(dim, out_dim=scale_dims[i+1], **pool_heads)
+                                     for i in range(len(self.gates)))
         self.pool_norms = nn.ModuleList(nn.RMSNorm(scale_dims[i+1], eps=1e-5) for i in range(len(self.gates)))
         self.deduplicate_routes = False
-        self.single_route_ntp = False
         self.optimize_routes = False
         self.pad_coarse = False
-        self.scale_pool = None
         self.readout = nn.Linear(dim, 256, bias=False)
 
-    def forward(self, tokens, group_size=8, *, actions=None, ablate_coarse=False, stage_backbone=None,
+    def forward(self, tokens, group_size=3, *, actions=None, ablate_coarse=False, stage_backbone=None,
                 threshold="auto", deduplicate=None):
         """Run one scale or a hierarchy.
 
@@ -233,14 +151,14 @@ class AttentionHierarchy(RoutedByteModel):
         encode = getattr(run_stage, 'encode', None)
         use_encode = (encode is not None and getattr(run_stage, 'selected', None) is not None
                       and self.optimize_routes and self.gates and (routes > 1 or self.lambda_route == 0)
-                      and self.single_route_ntp and self.training and torch.is_grad_enabled())
+                      and self.training and torch.is_grad_enabled())
         precomputed_logits = prepared = None
         if use_encode:
             fine, precomputed_logits, prepared = encode(tokens)
         else:
             fine = run_stage(0, self.embedding(tokens))[:, None]
         use_dedup = self.deduplicate_routes if deduplicate is None else deduplicate
-        if self.gates and self.single_route_ntp and self.training and torch.is_grad_enabled():
+        if self.gates and self.training and torch.is_grad_enabled():
             return self._split_result(tokens, fine, routes, actions[0], run_stage,
                                       ablate_coarse, threshold, use_dedup,
                                       prepared=prepared, precomputed_logits=precomputed_logits)
@@ -383,16 +301,17 @@ class AttentionHierarchy(RoutedByteModel):
         layout = getattr(run_stage, 'layout', None) if self.optimize_routes and precomputed_logits is not None else None
         metadata = None
         if layout is not None:
-            policy, first, compact, metadata = layout(precomputed_logits, available, actions, threshold, dedup)
+            planned=layout(precomputed_logits,available,actions,threshold,dedup)
+            original_policy=planned.policy
+            policy=(original_policy[0],planned.execution_masks,original_policy[2])
+            first,compact,metadata,rejected=planned.first,planned.compact,planned.metadata,planned.rejected
         else:
             endpoints = torch.arange(length, device=tokens.device).expand_as(available)
             policy, _, _, _ = self._emit_intervals(
                 0, fine, actions, available, endpoints, available, threshold=threshold, pool=False,
                 precomputed_logits=precomputed_logits)
-        original_policy = policy
-        policy, rejected = self._ceiling_policy(policy)
-        if rejected is not None:
-            metadata = None  # execution layout excludes rejected groups
+            original_policy=policy
+            policy,rejected=self._ceiling_policy(policy)
         masks = policy[1]
         rows = torch.arange(batch, device=tokens.device)
         pool = self.pooling[0]
@@ -491,9 +410,10 @@ class AttentionHierarchy(RoutedByteModel):
             else:
                 inverse = (first + rows[:, None] * routes).flatten()
                 costs = table.index_select(0, inverse).unflatten(0, (batch, routes))
-        result_builder = getattr(run_stage, 'result', None) if optimized and rejected is None else None
+        result_builder = getattr(run_stage, 'result', None) if optimized else None
         if result_builder is not None:
-            result = result_builder(scores, selected_costs, costs, [original_policy], remaining.numel() == 0)
+            result = result_builder(scores,selected_costs,costs,[original_policy],remaining.numel()==0,
+                                    prediction_active=None if rejected is None else ~rejected)
         else:
             ntp_loss = selected_costs.mean()
             result = self._result([], tokens, [original_policy], byte_objective=(scores, costs),

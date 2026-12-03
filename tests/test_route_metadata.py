@@ -101,11 +101,11 @@ def small_model():
     model.stages=nn.ModuleList([nn.Sequential(nn.Linear(8,8,bias=False),nn.Tanh()),
                                nn.Sequential(nn.Linear(8,8,bias=False),nn.Tanh())])
     model.post=nn.Sequential(nn.Linear(8,8,bias=False),nn.Tanh())
-    torch.nn.init.normal_(model.gates[0][-1].weight,std=.1)
-    model.single_route_ntp=True
+    torch.nn.init.normal_(model.gates[0].weight,std=.1)
     return model
 
 
+@pytest.mark.slow
 def test_warmed_model_deepcopy_resets_cuda_transfer_resources_without_cuda_init():
     # A lazy Event needs no GPU, but still cannot be pickled/deepcopied. A
     # trained model must copy its weights without copying its runtime event.
@@ -195,7 +195,7 @@ def test_selected_replay_receives_precomputed_counts_and_identity_rows():
     assert calls==[(6,True)]
     assert result['unique_routes']==2
     result['loss'].backward()
-    assert model.gates[0][-1].weight.grad is not None
+    assert model.gates[0].weight.grad is not None
 
 
 def test_anchor_centering_removes_old_identical_reward_rounding_error():
@@ -244,7 +244,7 @@ def test_skip_routing_preserves_independent_penalties_and_connected_zero():
         coarse=torch.tensor(2.,requires_grad=True)
         actions=torch.ones_like(costs,dtype=torch.bool)
         result=model._result([],torch.zeros(2,7,dtype=torch.long),[(logits.expand_as(costs),actions,actions)],
-                             byte_objective=(torch.zeros(2,8,7,256),costs),coarse_loss=coarse,skip_routing=shortcut)
+                             byte_objective=(torch.zeros(2,8,7,256),costs),skip_routing=shortcut)
         result['loss'].backward()
         assert result['route_loss']==0 and logits.grad is not None and logits.grad.abs().max()>0
         outputs.append((result['loss'].detach(),logits.grad,costs.grad,coarse.grad))
@@ -290,7 +290,7 @@ def test_upstream_protocol_preserves_sampling_gradients_and_adamw_on_cpu():
         def __call__(self,index,x):return optimized.stages[index](x)
         def encode(self,tokens):return upstream(tokens)
         def prepare_pool(self,fine):return upstream.prepare(fine)
-        def result(self,*args):return result_graphs(*args)
+        def result(self,*args,**kwargs):return result_graphs(*args,**kwargs)
         def routing(self,*args):raise AssertionError('result region must not nest routing replay')
         def selected(self,tokens,fine,rows,masks,ablate,prepared,*,emission_count,identity_rows):
             return selected_graphs(tokens,fine,rows,masks,ablate,prepared,
@@ -331,16 +331,14 @@ def test_upstream_protocol_preserves_sampling_gradients_and_adamw_on_cpu():
 
 
 @pytest.mark.parametrize('skip_routing',[False,True])
-@pytest.mark.parametrize('penalty',['standardized','expected_count','token_count','count_advantage'])
+@pytest.mark.parametrize('penalty',['emit','confidence'])
 def test_result_region_preserves_joint_gradients_and_independent_penalties(skip_routing,penalty):
     from experiments.region_graph import ResultGraphs, ResultRegion
     torch.manual_seed(391)
     model=small_model();model.optimize_routes=True
-    if penalty!='standardized':
-        model.count_standardized_advantage=False
-        model.lambda_emit=.3 if penalty=='expected_count' else 0.
-        model.token_count_normalizer=.5 if penalty=='token_count' else None
-        model.count_advantage_scale=.2 if penalty=='count_advantage' else 0.
+    # Independent direct penalties only (efficiency/count surrogates were pruned).
+    model.lambda_emit=.3 if penalty=='emit' else 0.
+    model.lambda_gate_confidence=.3 if penalty=='confidence' else 0.
     selected=torch.rand(2,1,17)+1
     rewards=torch.rand(2,8,17)+1
     actions=torch.rand(2,8,17)<.4
@@ -379,111 +377,3 @@ def test_result_region_preserves_joint_gradients_and_independent_penalties(skip_
         torch.testing.assert_close(outputs[0][0][key],outputs[1][0][key],atol=1e-7,rtol=1e-6)
     torch.testing.assert_close(outputs[0][0]['probabilities'][0],outputs[1][0]['probabilities'][0])
     for a,b in zip(outputs[0][1:],outputs[1][1:]):torch.testing.assert_close(a,b,atol=1e-7,rtol=1e-6)
-
-
-
-
-def test_shared_variance_preserves_dense_routing_gradients_and_adamw():
-    from model.routed import routing_loss, standardized_efficiency_weights
-    torch.manual_seed(82)
-    initial=torch.randn(2,1,137)
-    parameters=[nn.Parameter(initial.clone()),nn.Parameter(initial.clone())]
-    opts=[torch.optim.AdamW([p],lr=.001) for p in parameters]
-    actions=torch.rand(2,8,137)<.25
-    costs=torch.rand(2,8,137)+1
-    eligible=torch.ones(2,1,137,dtype=torch.bool).expand(2,8,137)
-    for indices in [torch.arange(8),torch.tensor([0,0,1,1,1,2,2,0]),torch.zeros(8,dtype=torch.long),torch.arange(8)]:
-        masks=actions[:,indices];values=costs[:,indices]
-        losses=[]
-        for p,opt,optimized in zip(parameters,opts,[False,True]):
-            opt.zero_grad(set_to_none=True)
-            logits=p.expand_as(masks)
-            weights=standardized_efficiency_weights(_prediction_advantage(values,.999),logits,masks,eligible,
-                routing_decay=.999,normalization='sign-mass',optimize_shared_variance=optimized)
-            loss=routing_loss(values,logits,masks,eligible,routing_decay=.999,count_standardized_advantage=True,
-                efficiency_normalization='sign-mass',optimize_shared_variance=optimized)
-            loss.backward();losses.append((loss,weights))
-        torch.testing.assert_close(losses[0][0],losses[1][0],atol=2e-7,rtol=2e-6)
-        torch.testing.assert_close(losses[0][1],losses[1][1],atol=3e-7,rtol=2e-6)
-        torch.testing.assert_close(parameters[0].grad,parameters[1].grad,atol=2e-7,rtol=2e-6)
-        for opt in opts:opt.step()
-        torch.testing.assert_close(parameters[0],parameters[1],atol=2e-6,rtol=3e-5)
-        for key in ['step','exp_avg','exp_avg_sq']:
-            torch.testing.assert_close(opts[0].state[parameters[0]][key],opts[1].state[parameters[1]][key],atol=2e-7,rtol=3e-5)
-
-
-@pytest.mark.compile
-@pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA region replay')
-def test_metadata_selected_region_bf16_gradients_and_optimizer():
-    from experiments.backbone_graph import AttentionBackboneGraphs
-    torch.manual_seed(823)
-    reference=AttentionHierarchy((2,2),dim=64,heads=2).cuda()
-    torch.nn.init.normal_(reference.gates[0][-1].weight,std=.05)
-    optimized=copy.deepcopy(reference)
-    for model in [reference,optimized]:
-        model.single_route_ntp=True;model.deduplicate_routes=True
-        model.compile_byte_objective()
-    optimized.optimize_routes=True
-    graphs=AttentionBackboneGraphs(optimized,2,reward_replay=True,routing_replay=True,
-                                   selected_replay=True,coarse_bucket_size=4096,
-                                   reward_cache=2,bucket_reward_rows=True)
-    opts=[torch.optim.AdamW(m.parameters(),lr=.001) for m in [reference,optimized]]
-    tokens=torch.randint(256,(2,256),device='cuda')
-    unique=torch.rand(2,8,256,device='cuda')<.3
-    partial=unique[:,[0,0,1,1,1,2,2,0]]
-    cases=[partial,unique[:,:1].expand_as(unique),unique,torch.zeros_like(unique),torch.ones_like(unique),partial]
-    try:
-        for masks in [case for case in cases for _ in range(4)]:
-            optimized.load_state_dict(reference.state_dict())
-            opts[1].load_state_dict(copy.deepcopy(opts[0].state_dict()))
-            values=[]
-            for model,opt,backbone in zip([reference,optimized],opts,[None,graphs]):
-                opt.zero_grad(set_to_none=True)
-                rng_before=torch.cuda.get_rng_state().clone()
-                with torch.autocast('cuda',dtype=torch.bfloat16):
-                    result=model(tokens,8,actions=(masks,),stage_backbone=backbone)
-                assert torch.equal(rng_before,torch.cuda.get_rng_state())
-                if backbone is not None:
-                    assert result['loss'].requires_grad
-                    for key in ['byte_loss','route_loss','ntp_loss','byte_costs','logits']:
-                        assert not result[key].requires_grad,key
-                    assert not result['probabilities'][0].requires_grad
-                result['loss'].backward();values.append(result)
-            torch.testing.assert_close(values[0]['byte_costs'],values[1]['byte_costs'],atol=.02,rtol=.01)
-            # Detached side buffers must still hold forward values after the
-            # captured backward, rather than donated/reused gradient storage.
-            for key in ['logits','byte_loss','ntp_loss','route_loss','loss']:
-                torch.testing.assert_close(values[0][key],values[1][key],atol=.02,rtol=.01,msg=key)
-            torch.testing.assert_close(values[0]['probabilities'][0],values[1]['probabilities'][0],
-                                       atol=.002,rtol=.01)
-            assert values[0]['unique_routes']==values[1]['unique_routes']
-            ga=[];gb=[]
-            for (name,a),b in zip(reference.named_parameters(),optimized.parameters()):
-                assert (a.grad is None)==(b.grad is None),name
-                if a.grad is not None:
-                    torch.testing.assert_close(a.grad,b.grad,atol=2e-4,rtol=2e-2,msg=name)
-                    ga.append(a.grad.flatten());gb.append(b.grad.flatten())
-            a=torch.cat(ga);b=torch.cat(gb)
-            assert float((a-b).norm()/a.norm().clamp_min(1e-30))<.02
-            for opt in opts:opt.step()
-            wa=torch.cat([p.detach().flatten() for p in reference.parameters()])
-            wb=torch.cat([p.detach().flatten() for p in optimized.parameters()])
-            assert float((wa-wb).abs().max())<.0021
-            for key in ['exp_avg','exp_avg_sq']:
-                a=torch.cat([opts[0].state[p][key].flatten() for p in reference.parameters() if key in opts[0].state[p]])
-                b=torch.cat([opts[1].state[p][key].flatten() for p in optimized.parameters() if key in opts[1].state[p]])
-                assert float((a-b).norm()/a.norm().clamp_min(1e-30))<.04
-        assert graphs.selected is not None
-        assert graphs.upstream is not None and graphs.upstream.graphs
-        assert graphs.upstream.preparation_graphs
-        assert graphs.result is not None and graphs.result.graphs
-        assert graphs.result.hits>0
-        assert graphs.routing is not None and not graphs.routing.graphs  # No nested capture.
-        assert not hasattr(graphs,'_graphs')  # Encoder replay never nests stage graphs.
-        assert graphs.reward.graphs
-        optimized.eval()
-        with torch.no_grad(),torch.autocast('cuda',dtype=torch.bfloat16):
-            result=optimized(tokens,8,actions=(partial,),stage_backbone=graphs)
-        assert result['logits'].shape[:2]==(2,8)
-    finally:
-        graphs.clear()

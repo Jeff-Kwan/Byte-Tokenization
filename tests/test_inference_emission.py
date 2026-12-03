@@ -2,7 +2,6 @@ import argparse
 import pytest
 import torch
 from model.attention_hierarchy import AttentionHierarchy
-from model.multiscale_attention import MultiscaleAttentionHierarchy
 from experiments.experiment import score
 
 
@@ -29,11 +28,10 @@ def test_inference_threshold_and_explicit_sampling():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='FlexAttention needs CUDA')
-@pytest.mark.parametrize('multiscale',[False,True])
-def test_eval_default_matches_explicit_threshold(multiscale):
+@pytest.mark.slow
+def test_eval_default_matches_explicit_threshold():
     torch.manual_seed(42)
-    model = (MultiscaleAttentionHierarchy((1,1,1),dim=32,heads=1,window=16,emission_gate="linear") if multiscale
-             else AttentionHierarchy((1,1),dim=32,heads=1,window=16,emission_gate="linear")).cuda().eval()
+    model = AttentionHierarchy((1,1),dim=32,heads=1,window=16).cuda().eval()
     # At p=.5, deterministic emission must include ties; random masks differ.
     for gate in model.gates: gate.bias.data.zero_()
     tokens=torch.randint(256,(1,32),device='cuda')

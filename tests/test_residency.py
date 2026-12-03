@@ -1,3 +1,4 @@
+import pytest
 import torch
 from execution.cache import ReplayCache
 from execution.lifetime import OwnedReplay
@@ -97,6 +98,7 @@ def test_completed_async_frees_do_not_cause_unnecessary_eviction():
     mem.collect=lambda:setattr(mem,'free',200)
     assert m.ensure(100) and c.entries and not m.reclaims
 
+@pytest.mark.slow
 def test_private_pool_slack_is_not_reusable_ordinary_reserve(monkeypatch):
     monkeypatch.setattr(torch.cuda,'memory_reserved',lambda:300)
     monkeypatch.setattr(torch.cuda,'memory_allocated',lambda:100)
@@ -165,6 +167,7 @@ def test_unknown_modes_and_regions_request_one_native_calibration():
         m.begin_step();assert not m.calibrating;m.end_step()
 
 
+@pytest.mark.slow
 def test_peak_ledger_preserves_measurement_windows(monkeypatch):
     from execution import memory_metrics as ledger
     state={'allocated':40,'reserved':80};monkeypatch.setattr(torch.cuda,'current_device',lambda:0)
@@ -258,46 +261,8 @@ def test_refused_capture_keeps_service_then_reclaims_at_completed_boundary():
     assert not c.entries and m.reclaims==1
 
 
-def test_nested_gather_reservation_uses_metadata_only():
-    from experiments.multiscale_graph import NestedDecoderGraphs
-    class Model:
-        @staticmethod
-        def coarse_slots(n,length,bucket):return min(length,(n+bucket-1)//bucket*bucket)
-    class Metadata:
-        def __init__(self,shape,item):self.shape=shape;self.item=item
-        def size(self,axis):return self.shape[axis]
-        def element_size(self):return self.item
-    class Spy:
-        def reserve(self,*args,**kwargs):self.args=args;self.kwargs=kwargs
-    graph=NestedDecoderGraphs(Model(),bucket=64);spy=Spy();graph.caches[False].residency=spy
-    with torch.no_grad():graph.reserve_sources(Metadata((2,128),8),Metadata((2,1,128,8),4),Metadata((2,3,32,8),4),3,16)
-    assert spy.args[1].capacity==(4,128,64,32)
-    assert spy.args[2]==3*(128*8+128*8*4+32*8*4+128+32)
-    assert spy.kwargs['stage']=='gather'
 
 
-def test_nested_row_padding_reserves_before_materialization(monkeypatch):
-    from experiments.multiscale_graph import NestedDecoderGraphs
-    class Model(torch.nn.Module):
-        @staticmethod
-        def coarse_slots(n,length,bucket):return min(length,(n+bucket-1)//bucket*bucket)
-        def decode_nested(self,t,f,h,a,c,n,ablate):
-            value=f.sum(-1)+h.sum((-2,-1),keepdim=False)[...,None]
-            return value,value
-    graph=NestedDecoderGraphs(Model(),bucket=64);mem=Memory(1000000);m=ResidencyManager(mem)
-    cache=graph.caches[False];m.register(cache,'nested',lambda k:cache.allocations[k].capacity,lambda k:None)
-    seen=[];reserve=m.reserve
-    def checked(*args,**kwargs):seen.append(kwargs.get('stage'));return reserve(*args,**kwargs)
-    monkeypatch.setattr(m,'reserve',checked);original=torch.Tensor.new_zeros
-    def zeros(tensor,*args,**kwargs):
-        assert 'padding' in seen
-        return original(tensor,*args,**kwargs)
-    monkeypatch.setattr(torch.Tensor,'new_zeros',zeros)
-    t=torch.zeros(3,128,dtype=torch.long);f=torch.randn(3,1,128,8);h=torch.randn(3,1,32,8)
-    a=torch.ones(3,1,128,dtype=torch.bool);c=torch.ones(3,1,32,dtype=torch.bool)
-    with torch.no_grad():
-        m.begin_step();_,cost=graph(t,f,h,a,c,16);m.end_step()
-    torch.testing.assert_close(cost,f.sum(-1)+h.sum((-2,-1))[...,None])
 
 
 def test_clear_does_not_root_retired_cyclic_owner():
@@ -413,6 +378,7 @@ def test_explicit_attention_resources_and_shared_model_storage_are_accounted():
     assert m.inventory['shared_model_tensor_bytes']==200
     class Graph:
         def pool(self):return (1,2)
-    c.entries[1]=(Graph(),(shared,),None,(Mask(),own))
+    from execution.regions import ForwardEntry
+    c.entries[1]=ForwardEntry(Graph(),(shared,),None,(Mask(),own))
     m._registration(c).resources=forward_resources;m._refresh()
     assert m.inventory['static_outside_private_bytes']==400

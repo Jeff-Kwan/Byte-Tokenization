@@ -114,3 +114,90 @@ def test_flex_selected_rows_and_no_grad_metadata():
     with torch.no_grad(),torch.autocast('cuda',dtype=torch.bfloat16,cache_enabled=False):
         a=old(x,ends,rows=rows);b=new(y,ends,rows=rows)
     torch.testing.assert_close(a,b,atol=.008,rtol=.02)
+
+
+@pytest.mark.parametrize('native_routes', [1, 2])
+def test_shared_patch_query_selects_endpoints_before_kv_rows(native_routes):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    torch.manual_seed(55)
+    pool=FlexMeanQueryAttentionPool(8,12,2)
+    other=copy.deepcopy(pool)
+    x=torch.randn(2,native_routes,11,8,requires_grad=True)
+    y=x.detach().clone().requires_grad_()
+    rows=torch.tensor([1,0,1])
+    ends=torch.tensor([[[0,0,3,7,11],[0,2,2,6,9]]]*3)
+    prepared=pool.prepare(x);operations=[]
+    class Indexing(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.index.Tensor and args[0] is prepared[2]:
+                operations.append('endpoints')
+            if func is torch.ops.aten.index_select.default and any(args[0] is t for t in prepared[:2]):
+                operations.append('kv_rows')
+            assert not (func is torch.ops.aten.index_select.default and args[0] is prepared[2])
+            return func(*args, **(kwargs or {}))
+    with Indexing():
+        actual=pool.forward_prepared(prepared,ends,rows=rows)
+    assert operations==['endpoints','kv_rows','kv_rows']
+    expected=reference(other,y,ends,rows)
+    torch.testing.assert_close(actual,expected,atol=2e-6,rtol=2e-5)
+    cotangent=torch.randn_like(actual)
+    actual.backward(cotangent);expected.backward(cotangent)
+    for a,b in [(x.grad,y.grad),*((p.grad,q.grad) for p,q in zip(pool.parameters(),other.parameters()))]:
+        torch.testing.assert_close(a,b,atol=3e-6,rtol=3e-5)
+
+
+def test_pool_uses_actual_norm_and_projection_modules_and_empty_queries():
+    pool=FlexMeanQueryAttentionPool(8,12,2)
+    pool.kv_norm=torch.nn.LayerNorm(8,elementwise_affine=False)
+    pool.query_norm=torch.nn.LayerNorm(8,elementwise_affine=False)
+    pool.key=torch.nn.Linear(8,8,bias=True)
+    pool.query=torch.nn.Sequential(torch.nn.Linear(8,8,bias=True),torch.nn.SiLU())
+    x=torch.randn(2,1,7,8,requires_grad=True)
+    rows=torch.tensor([1,0,1]);ends=torch.tensor([[[0,0,3,7]]]*3)
+    torch.testing.assert_close(pool(x,ends,rows=rows),reference(pool,x,ends,rows),atol=2e-6,rtol=2e-5)
+    # No completed query slots avoids K/V row materialization and preserves None.
+    pool.zero_grad(set_to_none=True)
+    empty=pool(x,torch.zeros(3,1,1,dtype=torch.long),rows=rows)
+    assert empty.shape==(3,1,0,12)
+    empty.sum().backward()
+    assert pool.key.weight.grad is None and pool.value.weight.grad is None
+
+
+@pytest.mark.extended
+@pytest.mark.compile
+def test_pool_actual_methods_trace_changed_modules_and_dynamic_rows():
+    """CPU eager compiler control; no Inductor build or CUDA work."""
+    from execution.compile import CompiledMethod
+    torch.manual_seed(81)
+    native=MeanQueryAttentionPool(8,12,2)
+    native.kv_norm=torch.nn.LayerNorm(8,elementwise_affine=False)
+    native.query_norm=torch.nn.LayerNorm(8,elementwise_affine=False)
+    native.key=torch.nn.Linear(8,8,bias=True)
+    native.query=torch.nn.Sequential(torch.nn.Linear(8,8,bias=True),torch.nn.SiLU())
+    fast=copy.deepcopy(native)
+    prepare=CompiledMethod('_prepare',backend='eager')
+    query=CompiledMethod('_patch_query',backend='eager')
+    opts=[torch.optim.AdamW(m.parameters(),lr=1e-4) for m in (native,fast)]
+    for length,row_count,patches in [(7,3,2),(11,2,3),(7,3,2)]:
+        x=torch.randn(2,1,length,8,requires_grad=True)
+        y=x.detach().clone().requires_grad_()
+        rows=torch.tensor([1,0,1])[:row_count]
+        points=([0,0,length] if patches==2 else [0,0,length//2,length])
+        ends=torch.tensor(points)[None,None].expand(row_count,2,-1)
+        for opt in opts:opt.zero_grad(set_to_none=True)
+        expected=native(x,ends,rows=rows)
+        keys,values,prefix=prepare(fast,y)
+        q=query(fast,prefix,ends,rows)
+        actual=fast.output(fast._attention(q,keys.index_select(0,rows),values.index_select(0,rows),ends)).float()
+        torch.testing.assert_close(actual,expected)
+        expected.square().sum().backward();actual.square().sum().backward()
+        torch.testing.assert_close(x.grad,y.grad)
+        for p,q in zip(native.parameters(),fast.parameters()):
+            assert (p.grad is None)==(q.grad is None)
+            if p.grad is not None:torch.testing.assert_close(p.grad,q.grad)
+        for opt in opts:opt.step()
+        for p,q in zip(native.parameters(),fast.parameters()):
+            torch.testing.assert_close(p,q)
+            for field in ('step','exp_avg','exp_avg_sq'):
+                torch.testing.assert_close(opts[0].state[p][field],opts[1].state[q][field])
+    assert len(prepare.variants)==len(query.variants)==1

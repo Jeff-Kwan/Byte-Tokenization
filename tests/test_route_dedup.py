@@ -12,7 +12,7 @@ def test_dedup_matches_losses_gradients_and_adamw():
     torch.manual_seed(52)
     original = AttentionHierarchy((1, 1), dim=32, heads=1, post_depth=1).cuda()
     # Feature-dependent logits exercise gate gradients through the fine encoder.
-    torch.nn.init.normal_(original.gates[0][-1].weight, std=.05)
+    torch.nn.init.normal_(original.gates[0].weight, std=.05)
     packed = copy.deepcopy(original)
     packed.deduplicate_routes = True
     original.compile_byte_objective()
@@ -34,8 +34,15 @@ def test_dedup_matches_losses_gradients_and_adamw():
             result['loss'].backward()
             results.append(result)
             gradients.append({n: None if p.grad is None else p.grad.clone() for n, p in model.named_parameters()})
+        # Kept selected-route contract: training with deduplicate=True goes through the
+        # selected-route dedup layout; there is no full-group fallback in training.
         assert results[1]['unique_routes'] == unique
-        assert results[1].get('dedup_fallback', False) == (unique == 16)
+        assert results[1].get('dedup_fallback', False) is False
+        # The fallback + full-group path is retained for eval/no-grad: no duplicate
+        # benefit must fall back to the ordinary full-group result.
+        with torch.no_grad():
+            evaluation = packed(tokens, 8, actions=(masks,), deduplicate=True)
+        assert evaluation.get('dedup_fallback', False) == (unique == 16)
         for key in ('logits', 'byte_costs', 'byte_loss', 'route_loss', 'loss'):
             torch.testing.assert_close(results[0][key], results[1][key], atol=2e-5, rtol=2e-4)
         for name in gradients[0]:

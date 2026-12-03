@@ -1,41 +1,33 @@
 """Collision-free deduplication of sampled boundary masks within each window."""
 import torch
-import triton
-import triton.language as tl
 
 
-@triton.jit(do_not_specialize=['REWARD_ROWS'])
-def _restore_route_costs_kernel(Selected, Reward, First, Compact, Output,
-                                REWARD_ROWS, G: tl.constexpr, L: tl.constexpr,
-                                CAPACITY: tl.constexpr, BC: tl.constexpr, BT: tl.constexpr,
-                                SELECTED_B: tl.constexpr, SELECTED_T: tl.constexpr,
-                                REWARD_B: tl.constexpr, REWARD_T: tl.constexpr,
-                                FIRST_B: tl.constexpr, FIRST_G: tl.constexpr,
-                                COMPACT_STRIDE: tl.constexpr):
-    route = tl.program_id(0)
-    batch = route // G
-    representative = tl.load(First + batch * FIRST_B + (route % G) * FIRST_G)
-    times = tl.program_id(1) * BT + tl.arange(0, BT)
-    # All pointers carry integer bits, preserving even signed zero/NaN payloads.
-    if representative == 0:
-        values = tl.load(Selected + batch * SELECTED_B + times * SELECTED_T, times < L, 0)
-    else:
-        indices = tl.arange(0, BC)
-        originals = tl.load(Compact + indices * COMPACT_STRIDE, indices < CAPACITY, -1)
-        reward_row = tl.min(tl.where((indices < CAPACITY) & (originals == batch * G + representative),
-                                     indices, CAPACITY), 0)
-        values = tl.load(Reward + reward_row * REWARD_B + times * REWARD_T,
-                         (times < L) & (reward_row < REWARD_ROWS), 0)
-    tl.store(Output + route * L + times, values, times < L)
+def _restore_route_costs_native(selected, reward, first, compact):
+    """Gather exact costs using a compact route-to-reward index map."""
+    batch, _, length = selected.shape
+    routes = first.size(1)
+    if reward is None or reward.size(0) == 0:
+        return selected.expand(batch, routes, length).contiguous()
+    originals = compact[:reward.size(0)]
+    positions = torch.arange(reward.size(0), device=first.device)
+    lookup = torch.zeros(batch * routes, dtype=positions.dtype, device=first.device)
+    lookup = lookup.scatter(0, originals, positions)
+    source = first + torch.arange(batch, device=first.device)[:, None] * routes
+    restored = reward[:, 0].index_select(0, lookup[source.flatten()]).reshape(batch, routes, length)
+    return torch.where((first == 0)[..., None], selected.expand(batch, routes, length), restored)
+
+
+_compiled_restore_route_costs = torch.compile(_restore_route_costs_native, fullgraph=True, dynamic=True)
 
 
 @torch.no_grad()
 def restore_route_costs(selected_costs, reward_costs, first, compact):
-    """Copy exact representative rewards back to the original sampled group.
+    """Restore original route multiplicity without altering reward bits or RNG.
 
-    ``compact`` retains route_layout's full fixed capacity, including zero
-    dummies. Only reward_costs' first dimension varies. No reward-count scalar
-    is read from the device, and that dimension does not specialize the kernel.
+    ``compact`` retains route_layout's fixed capacity including dummy entries;
+    only its first reward_costs.size(0) entries describe actual reward rows.
+    No tensor scalar is transferred to the host. Shape/empty-route branches are
+    metadata only, and CPU execution uses the same native tensor formula.
     """
     batch, _, length = selected_costs.shape
     routes = first.size(1)
@@ -46,28 +38,16 @@ def restore_route_costs(selected_costs, reward_costs, first, compact):
                                     or reward_costs.dtype != selected_costs.dtype
                                     or reward_costs.device != selected_costs.device):
         raise ValueError('reward costs must match selected costs in length, dtype and device')
-    reward_rows = 0 if reward_costs is None else reward_costs.size(0)
-    bit_types = {torch.float16: tl.uint16, torch.bfloat16: tl.uint16,
-                 torch.float32: tl.uint32, torch.float64: tl.uint64}
-    if (selected_costs.is_cuda and first.is_cuda and compact.is_cuda
-            and selected_costs.dtype in bit_types):
-        reward = selected_costs if reward_costs is None else reward_costs
-        output = selected_costs.new_empty(batch, routes, length)
-        bits = bit_types[selected_costs.dtype]
-        _restore_route_costs_kernel[(batch * routes, triton.cdiv(length, 256))](
-            triton.reinterpret(selected_costs, bits), triton.reinterpret(reward, bits), first, compact,
-            triton.reinterpret(output, bits), reward_rows, routes, length, compact.numel(),
-            triton.next_power_of_2(max(1, compact.numel())), 256,
-            selected_costs.stride(0), selected_costs.stride(2), reward.stride(0), reward.stride(2),
-            first.stride(0), first.stride(1), compact.stride(0), num_warps=4)
-        return output
-    rows = torch.arange(batch, device=selected_costs.device)
-    table = selected_costs.new_empty(batch * routes, length)
-    table[rows * routes] = selected_costs[:, 0]
-    if reward_rows:
-        table[compact[:reward_rows]] = reward_costs[:, 0]
-    inverse = (first + rows[:, None] * routes).flatten()
-    return table.index_select(0, inverse).unflatten(0, (batch, routes))
+    function = _compiled_restore_route_costs if selected_costs.is_cuda else _restore_route_costs_native
+    # Integer views prevent pointwise compiler promotions from canonicalizing
+    # NaN payloads in noncanonical floating dtypes. These are views, not casts.
+    # The canonical FP32 CE-cost path is bit-tested on CUDA and stays unchanged.
+    bits = {torch.float16: torch.int16, torch.bfloat16: torch.int16,
+            torch.float64: torch.int64}.get(selected_costs.dtype)
+    if bits is not None:
+        reward_bits = None if reward_costs is None else reward_costs.view(bits)
+        return function(selected_costs.view(bits), reward_bits, first, compact).view(selected_costs.dtype)
+    return function(selected_costs, reward_costs, first, compact)
 
 
 @torch.compile(fullgraph=True, dynamic=True)

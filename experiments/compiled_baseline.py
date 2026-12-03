@@ -23,7 +23,7 @@ class CompiledBaseline(nn.Module):
 
     def forward(self,tokens,group_size=1):
         loss,byte_loss=self.loss_model(tokens)
-        return dict(loss=loss,byte_loss=byte_loss.detach(),coarse_loss=None,
+        return dict(loss=loss,byte_loss=byte_loss.detach(),
                     route_loss=loss.detach().new_zeros(()),
                     actions=(),probabilities=(),eligible=())
 

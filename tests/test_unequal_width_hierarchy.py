@@ -4,26 +4,25 @@ import types
 import pytest
 import torch
 from model.attention_hierarchy import AttentionHierarchy
-from model.scale_integration import FiLMFusion,SkipFusion
+from model.scale_integration import FiLMFusion
 from experiments.experiment import models
 
 
 def test_width_layout_factory_and_empty_coarse_fusion():
     c=argparse.Namespace(layers_per_scale=[[1,2]],width=32,head_dim=16,coarse_width=64,
         post_fine_layers=1,attention_window=512,lambda_byte=1.,lambda_route=1.,
-        pooling="projected-residual-attention")
+        pooling="mean-query-flex")
     name,m=next(iter(models(c,torch.device('cpu')).items()))
     assert name=='1-2-widths-32-64'
     assert len(m.stages[0])==1 and len(m.stages[1])==2 and len(m.post)==1
     assert m.stages[0][0].attention.qkv.in_features==32
     assert m.stages[1][0].attention.qkv.in_features==64
     assert m.post[0].attention.qkv.in_features==32
-    assert m.pooling[0].value.in_features==32 and m.pooling[0].value.out_features==64
+    assert m.pooling[0].value.in_features==32 and m.pooling[0].output.out_features==64
     assert m.pool_norms[0].normalized_shape==(64,)
     assert m.readout.in_features==32
-    assert isinstance(m.merge,SkipFusion)
-    assert m.merge.project.in_features==96 and m.merge.project.out_features==32
-    for fusion in [FiLMFusion(32,64),SkipFusion(32,64)]:
+    assert isinstance(m.merge,FiLMFusion)
+    for fusion in [FiLMFusion(32,64)]:
         fine=torch.randn(1,1,8,32,requires_grad=True)
         coarse=torch.empty(1,1,0,64)
         output=fusion(fine,coarse,torch.zeros(1,1,8,dtype=torch.bool))
@@ -32,13 +31,13 @@ def test_width_layout_factory_and_empty_coarse_fusion():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA FlexAttention')
+@pytest.mark.slow
 def test_fast_paths_different_widths_and_causality():
     torch.manual_seed(34)
     reference=AttentionHierarchy((1,2),dim=32,coarse_dim=64,heads=2,window=512,
-        post_depth=1,emission_gate='linear',lambda_count_advantage=0,
-        count_standardized_advantage=False,efficiency_normalization='mean').cuda()
+        post_depth=1).cuda()
     torch.nn.init.normal_(reference.gates[0].weight,std=.03)
-    fast=copy.deepcopy(reference);fast.single_route_ntp=True;fast.deduplicate_routes=True;fast.optimize_routes=True
+    fast=copy.deepcopy(reference);fast.deduplicate_routes=True;fast.optimize_routes=True
     tokens=torch.randint(256,(1,128),device='cuda')
     common={};original=fast._routing_objective
     fast._routing_objective=types.MethodType(lambda self,costs,policies:original(common['costs'],policies),fast)

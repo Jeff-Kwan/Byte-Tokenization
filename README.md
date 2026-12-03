@@ -2,8 +2,7 @@
 
 Research on learned byte compression for hierarchical language models. A fine
 encoder reads bytes, learned gates close patches, pooling creates coarser tokens,
-and fusion conditions byte prediction on completed coarse states. One-, two- and
-three-scale models support sliding-window attention and coarse global Flash
+and fusion conditions byte prediction on completed coarse states. Baseline and two-scale models support sliding-window attention and coarse global Flash
 attention with index RoPE.
 
 ## Start here
@@ -18,8 +17,8 @@ attention with index RoPE.
 `model/` holds model code; `execution/` holds shared replay ownership, staging,
 cache bookkeeping and scheduling. `experiments/` holds training, profiling and
 diagnostic adapters; `tests/` holds current tests. Datasets and run artifacts stay under
-ignored `data/` and `runs/`. Retired implementations and historical launchers live
-in [archive/](archive/README.md), outside normal imports and test collection.
+ignored `data/` and `runs/`. Retired implementations and historical launchers were
+pruned from the live tree; they remain recoverable from git history.
 
 ## Environment and data
 
@@ -35,6 +34,13 @@ PG19 byte streams and book offsets live in `data/pg19/bytes/`; use training data
 for fitting and validation data for model selection. Training windows stay within
 books. For hg38 preparation, see [HG38_DATA_PLAN.md](docs/HG38_DATA_PLAN.md).
 
+The supported runtime is PyTorch2.15.0+cu132, inherited from `/venv/main`.
+See [TORCH_215_RUNTIME.md](docs/TORCH_215_RUNTIME.md) for installation, isolated
+compiler caches and the default disabled cuBLAS workspace cache. The blocking
+workspace-lifetime defect is addressed by this runtime; completed fusion runs
+and remaining execution-efficiency observations are consolidated in
+[ADOPTION_REPORT_215.md](docs/ADOPTION_REPORT_215.md).
+
 ## Training and evaluation
 
 ```bash
@@ -47,27 +53,30 @@ hierarchy training uses one byte-NTP gradient route and sampled reward routes,
 with exact per-window deduplication. Trajectory counts always match the request.
 Current execution enables compiled pooling preparation, whole SWA byte blocks
 and producer-owned replay inputs. Sampling/routing remain outside deterministic
-captures. Three-scale training reuses a pool/encoder/gate region per policy level;
-all intermediate policies retain gradients before the final NTP/reward split.
+captures. Three-scale implementation and its dedicated tooling have been removed;
+redevelopment is deferred.
 The sole supported replay scheduler is adaptive `bucket`.
 
 A static baseline uses `--no-cuda-graph-backbone --compile-whole-baseline
 --cuda-graph-train-step`.
-A fast hierarchy uses `--single-route-ntp --optimize-routes --cuda-graph-backbone
---cuda-graph-selected --cuda-graph-reward --deduplicate-routes`. Use
-`--pooling mean-query-flex` for the current Flex pooling implementation.
+A fast hierarchy uses selected-route byte NTP (the only training gradient mode for
+gated hierarchies) with `--cuda-graph-backbone --cuda-graph-selected
+--cuda-graph-reward`. Route deduplication, route optimization and pinned input are
+execution switches.
+`--pooling` selects `mean-query-flex` (default) or the plain-mean control.
+`--group-size` defaults to 3 for training surfaces.
 
 Logging is normally every200 steps plus first/final; rolling checkpoints every
 1,000 steps. Extra diagnostic snapshots are opt-in. Before large hierarchy runs,
-check complete optimizer steps at about60% emission with warmed replay buffers.
+check complete optimizer steps at the configured emission ceiling (60% when disabled) with warmed replay buffers.
 Capacity failures are advisory warnings, not launch guards; actual training OOMs
 remain errors. Preserve the requested batch/context/G when reporting failures.
 
 Existing one-epoch launcher/config presets reproduce their named experiments;
 they are not instructions to overwrite newer architecture choices. Historical
-WikiText,32k/G8 and older penalty-sweep launchers are archived.
-The separate stage-only replay backend and its obsolete tests are archived under
-`archive/stage_replay/`; current hierarchy replay requires the fast-route pipeline.
+WikiText, 32k/G8 and older penalty-sweep launchers were pruned from the live tree
+and remain recoverable from git history. Current hierarchy replay requires the
+fast-route pipeline; the retired stage-only backend was pruned.
 
 ## Current profiling and diagnostics
 
@@ -77,27 +86,32 @@ The separate stage-only replay backend and its obsolete tests are archived under
 # Use baseline instead of hierarchy for [4]. --stress-after adds advisory stress.
 ```
 
-- `experiments.profile_pool_training`: historical checkpoint-dependent pooling
-  control; deleted run paths must be supplied/replaced before reuse.
 - `experiments.benchmark_pool_preparation`: isolated preparation compiler control.
-- `experiments.benchmark_global_attention`: attention backend/width comparisons.
 - `experiments.profile_attention_inference`: prefill/generation profiling.
 - `experiments.probe_emission_policy` and `experiments.analyze_emissions`: gate
   confidence, boundary statistics and intervention diagnostics.
 - `experiments.profiling`: shared measurement-only timing/NVML helpers.
 
-`--legacy-execution` remains only in the current comparison profiler as a compact
-reference control. It does not expose retired runtime scheduling policies.
-
 ## Tests
 
+Run focused CPU controls after a small change. Tiny native CUDA capture/ownership
+controls are available when the affected code needs them; ordinary checks do not
+build compiler kernels. Slow compiler, model integration, capacity/stress and
+sanitizer checks are **development-only tools**, selected explicitly for work that
+needs their evidence. They are not routine training, commit or release gates.
+See [execution/README.md](execution/README.md) for selection and numerical controls.
+
 ```bash
-.venv/bin/python -m pytest
-.venv/bin/python -m pytest -m compile
+.venv/bin/python -m scripts.check                 # CPU/default, target≤60s
+.venv/bin/python -m scripts.check gpu execution   # tiny native CUDA contracts
+# Development only when diagnosing/changing the larger pipeline:
+.venv/bin/python -m scripts.check extended hierarchy
 ```
 
-Compile-marked tests build CUDA graphs/Flex kernels and are excluded by default.
-`pytest.ini` limits collection to `tests/`; archived tests are historical source.
+Reports include executed/passed/skipped coverage. An all-skipped GPU suite is
+`unavailable` and returns nonzero; it never certifies CUDA correctness. Run one
+representative performance comparison when a change needs timing evidence;
+benchmark sweeps and repeated prewarming are not standard checks.
 
 ## Training compute ceiling and basic data filtering
 

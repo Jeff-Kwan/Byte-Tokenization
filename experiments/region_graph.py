@@ -8,6 +8,7 @@ from execution.cache import ReplayCache
 from execution.staging import OutputRegistry,binding_key,retire_dependents
 from experiments.residency_adapter import training_resources
 from execution.spec import Allocation,TensorSpec
+from execution.regions import TrainingEntry
 
 
 def attention_owners(module):
@@ -130,11 +131,11 @@ class UpstreamGraphs:
             resources = attention_resources([self.model.stages[self.level]],
                 value.size(1) if self.level==0 else slots,value.device)
             region=EncoderGateRegion(self.model,self.level,slots)
-            self.graphs[key] = (capture_region(region,inputs,borrowed), resources)
+            self.graphs[key] = TrainingEntry(capture_region(region,inputs,borrowed), tuple(resources), region)
             self.cache.capture_finished(began)
         if eligible and key in self.graphs:
-            self.hits += 1;self.cache.accessed(key); fine, logits = self.graphs[key][0](*inputs)
-            self.sources.publish(fine,self.graphs[key][0],'hidden')
+            self.hits += 1;self.cache.accessed(key); fine, logits = self.graphs[key].owner(*inputs)
+            self.sources.publish(fine,self.graphs[key].owner,'hidden')
         else:
             fine, logits = EncoderGateRegion(self.model,self.level,slots)(*inputs)
         # The caller enqueues its metadata transfer before preparing pooling.
@@ -168,13 +169,13 @@ class UpstreamGraphs:
             self.retirement.evictions+=retire_dependents(self.graphs,
                 self.input_sources.resident_owners(),self.demand,owner=lambda entry:self.cache.resources(entry).owner)
         self.preparation_cache.finish(owner=lambda entry:entry)
-        resident={entry[0] for entry in self.graphs.values()}
+        resident={entry.owner for entry in self.graphs.values()}
         self.preparation_retirement.evictions+=retire_dependents(
             self.preparation_graphs,resident,self.preparation_demand,owner=lambda entry:entry)
         self.sources.retain(self.resident_owners())
 
     def resident_owners(self):
-        return {entry[0] for entry in self.graphs.values()}|set(self.preparation_graphs.values())
+        return {entry.owner for entry in self.graphs.values()}|set(self.preparation_graphs.values())
 
     def stats(self):
         return dict(calls=self.calls, hits=self.hits, shapes=len(self.graphs),
@@ -192,21 +193,26 @@ class UpstreamGraphs:
 
 class ResultRegion(torch.nn.Module):
     """Only the joint loss is an autograd output; diagnostics use side buffers."""
-    def __init__(self, model, sharing, skip_routing):
+    def __init__(self, model, sharing, skip_routing,has_prediction_active=False):
         super().__init__()
         # Only configuration and parameter-free model methods are used here.
         # Avoid passing every backbone parameter as an unused capture input.
         object.__setattr__(self, 'model', model)
         self.sharing, self.skip_routing = sharing, skip_routing
+        self.has_prediction_active=has_prediction_active
 
     def forward(self, selected_costs, costs, *values):
+        prediction_active=None
+        if self.has_prediction_active:
+            prediction_active,*values=values
         policies = [tuple(values[i:i+3]) for i in range(0, len(values), 3)]
         policies = [(logits.expand_as(actions) if flags[0] else logits, actions,
                      eligible.expand_as(actions) if flags[1] else eligible)
                     for (logits, actions, eligible), flags in zip(policies, self.sharing)]
         ntp_loss = selected_costs.mean()
         result = self.model._result([], None, policies, byte_objective=(None, costs.detach()),
-                                    byte_loss=ntp_loss, skip_routing=self.skip_routing)
+                                    byte_loss=ntp_loss, skip_routing=self.skip_routing,
+                                    prediction_active=prediction_active)
         self.diagnostics = tuple(value.detach() for value in
             (result['byte_loss'], result['route_loss'], ntp_loss, *result['probabilities']))
         return result['loss']
@@ -230,7 +236,7 @@ class ResultGraphs:
         self.cache=ReplayCache(max_shapes,entries=self.graphs,resources=training_resources)
         self.demand=self.cache.demand;self.retirement=self.cache.retirement
 
-    def __call__(self, scores, selected_costs, costs, policies, skip_routing):
+    def __call__(self, scores, selected_costs, costs, policies, skip_routing,*,prediction_active=None):
         self.calls += 1
         compact, sharing = [], []
         for logits, actions, eligible in policies:
@@ -238,10 +244,11 @@ class ResultGraphs:
             sharing.append(flags)
             compact.extend((logits[:, :1] if flags[0] else logits, actions,
                             eligible[:, :1] if flags[1] else eligible))
-        inputs = (selected_costs, costs.detach(), *compact)
+        has_active=prediction_active is not None
+        inputs = (selected_costs, costs.detach(),*((prediction_active,) if has_active else ()), *compact)
         key = (tuple((x.device, x.dtype, x.shape, x.stride(), x.requires_grad) for x in inputs),
-               tuple(sharing), skip_routing)
-        self.cache.describe(key,tuple(costs.shape),semantic=(tuple(sharing),skip_routing,tuple(x.requires_grad for x in inputs)))
+               tuple(sharing), skip_routing,has_active)
+        self.cache.describe(key,tuple(costs.shape),semantic=(tuple(sharing),skip_routing,has_active,tuple(x.requires_grad for x in inputs)))
         seen=self.cache.observe(key);self.recent.append(key)
         eligible = (self.model.training and torch.is_grad_enabled() and selected_costs.is_cuda
                     and torch.is_autocast_enabled('cuda')
@@ -249,18 +256,19 @@ class ResultGraphs:
         self.cache.resolve(key,seen,enabled=eligible)
         if eligible and key not in self.graphs and seen and len(self.graphs) < self.max_shapes and self.cache.allow_capture(key):
             began=self.cache.captured()
-            region = ResultRegion(self.model, tuple(sharing), skip_routing)
-            self.graphs[key] = (capture_region(region, inputs), region)
+            region = ResultRegion(self.model, tuple(sharing), skip_routing,has_active)
+            self.graphs[key] = TrainingEntry(capture_region(region, inputs), module=region)
             self.cache.capture_finished(began)
         if eligible and key in self.graphs:
             self.hits += 1;self.cache.accessed(key)
-            replay, region = self.graphs[key]
+            entry = self.graphs[key]
+            replay, region = entry.owner, entry.module
             loss = replay(*inputs)
         else:
-            region = ResultRegion(self.model, tuple(sharing), skip_routing)
+            region = ResultRegion(self.model, tuple(sharing), skip_routing,has_active)
             loss = region(*inputs)
         byte_loss, route_loss, ntp_loss, *probabilities = region.diagnostics
-        return dict(loss=loss, byte_loss=byte_loss, coarse_loss=None, route_loss=route_loss,
+        return dict(loss=loss, byte_loss=byte_loss,  route_loss=route_loss,
                     ntp_loss=ntp_loss, byte_costs=costs.detach(), logits=scores.detach(),
                     actions=tuple(action for _, action, _ in policies),
                     probabilities=tuple(probabilities), eligible=tuple(mask for _, _, mask in policies))
@@ -360,7 +368,7 @@ class SelectedGraphs:
             if self.model.post is not None:
                 resources += attention_resources([self.model.post], tokens.size(1), fine.device)
             region = SelectedRegion(self.model, slots, ablate, identity_rows)
-            self.graphs[key] = (capture_region(region, inputs,borrowed), resources, region)
+            self.graphs[key] = TrainingEntry(capture_region(region, inputs,borrowed), tuple(resources), region)
             elapsed_capture_ms = self.cache.capture_finished(capture_started)
             self.capture_ms += elapsed_capture_ms
             self.captures += 1
@@ -368,7 +376,8 @@ class SelectedGraphs:
             # Match reward-cache hits: first execution after capture is not a hit.
             self.hits += int(was_cached)
             if self.demand:self.cache.accessed(key)
-            replay, _, region = self.graphs[key]
+            entry = self.graphs[key]
+            replay, region = entry.owner, entry.module
             costs = replay(*inputs)
             record_capacity(self.model,'selected_level0',rows.numel(),self.model.coarse_slots(key[1],tokens.size(1),128))
             return region.scores, costs

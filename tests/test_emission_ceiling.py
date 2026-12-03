@@ -4,7 +4,7 @@ import pytest
 import torch
 from experiments.experiment import filter_all_nul_windows
 from model.attention_hierarchy import AttentionHierarchy
-from tests.test_multiscale_preparation import cpu_attention, configuration
+from tests.attention_reference import cpu_attention
 from experiments.experiment import models
 
 
@@ -19,10 +19,8 @@ def test_nul_filter_preserves_mixed_and_short_windows():
 @pytest.mark.parametrize('all_rejected',[False,True])
 def test_fast_ceiling_skips_only_rejected_window_and_matches_gradient(optimized,all_rejected):
     torch.set_num_threads(1);torch.manual_seed(32)
-    m=cpu_attention(AttentionHierarchy((1,1),dim=8,heads=2,window=4,post_depth=1,
-        emission_gate='linear',lambda_emit=.1,emit_penalty_power=2,
-        count_standardized_advantage=False,lambda_count_advantage=0,efficiency_normalization='mean',emission_ceiling=.5))
-    m.single_route_ntp=True;m.optimize_routes=optimized;m.deduplicate_routes=True
+    m=cpu_attention(AttentionHierarchy((1,1),dim=8,heads=2,window=4,post_depth=1,lambda_emit=.1,emission_ceiling=.5))
+    m.optimize_routes=optimized;m.deduplicate_routes=True
     ref=copy.deepcopy(m);ref.emission_ceiling=None
     x=torch.randint(256,(2,8));a=torch.zeros(2,3,8,dtype=torch.bool);a[0,:,::2]=True;a[1]=True
     if all_rejected:a[0]=True
@@ -54,23 +52,59 @@ def test_fast_ceiling_skips_only_rejected_window_and_matches_gradient(optimized,
     assert out.get('prediction_active') is None
 
 
-@pytest.mark.parametrize('reject_upper',[False,True])
-def test_three_scale_ceiling_filters_before_downstream_decode(reject_upper):
-    torch.set_num_threads(1);c=configuration();c.emission_ceiling=.5;c.lambda_emit=.1;c.emit_penalty_power=2
-    c.single_route_ntp=True;c.deduplicate_routes=True
-    m=cpu_attention(next(iter(models(c,'cpu').values())))
-    x=torch.randint(256,(2,8));a=torch.zeros(2,3,8,dtype=torch.bool);a[:,:,::2]=True
-    b=torch.zeros_like(a);b[:,:,::4]=True
-    if reject_upper:b[1]=a[1]
-    else:a[1]=True
-    decoded=[];original=m.decode_nested
-    def record(tokens,fine,middle,first,second,*args):
-        decoded.append(tokens.size(0));assert not (tokens==x[1]).all(-1).any()
-        return original(tokens,fine,middle,first,second,*args)
-    m.decode_nested=record;out=m(x,3,actions=(a,b));out['loss'].backward()
-    assert out['prediction_active'].tolist()==[True,False]
-    assert decoded==[1]
-    assert m.gates[0].weight.grad is not None
+
+
+def test_policy_region_layout_runs_once_and_manages_rejected_results(monkeypatch):
+    import model.route_dedup as routing
+    from experiments.backbone_graph import AttentionBackboneGraphs
+    from model.pooling import MeanPool
+    torch.manual_seed(180)
+    fast=cpu_attention(AttentionHierarchy((1,1),dim=8,heads=2,window=4,post_depth=1,
+                         pooling_factory=MeanPool,lambda_emit=.1,emission_ceiling=.5,
+                         lambda_gate_confidence=.1,gate_confidence_bound=.25))
+    torch.nn.init.normal_(fast.gates[0].weight,std=.2)
+    fast.optimize_routes=True
+    reference=copy.deepcopy(fast)
+    graph=AttentionBackboneGraphs(fast,0,selected_replay=True)
+    def native_stage(index,value):return reference.stages[index](value)
+    def native_selected(tokens,fine,rows,masks,ablate,prepared,*,emission_count,identity_rows):
+        # Match the served capacity: reducing norm-weight gradients over two
+        # tokens versus 128 padded tokens is a separate numerical control.
+        slots=reference.coarse_slots(emission_count,tokens.size(1),graph.coarse_bucket_size)
+        return reference._packed_route_objective(tokens,fine,rows,masks,native_stage,ablate,
+                        prepared=prepared,slots=slots,identity_rows=identity_rows)
+    native_stage.selected=native_selected
+    opts=[torch.optim.AdamW(m.parameters(),lr=.0001,weight_decay=.1) for m in (reference,fast)]
+    tokens=torch.randint(256,(2,8))
+    accepted=torch.zeros(2,3,8,dtype=torch.bool)
+    for route in range(3):accepted[:,route,route::4]=True
+    mixed=accepted.clone();mixed[1]=True
+    calls=[];layout=getattr(routing.route_layout,'_torchdynamo_orig_callable',routing.route_layout)
+    def counted(*args,**kwargs):
+        calls.append(None);return layout(*args,**kwargs)
+    monkeypatch.setattr(routing,'route_layout',counted)
+    for masks in (accepted,mixed,torch.ones_like(accepted),accepted):
+        for opt in opts:opt.zero_grad(set_to_none=True)
+        calls.clear()
+        actual=fast(tokens,3,actions=(masks,),stage_backbone=graph)
+        assert len(calls)==1  # Includes the normal all-accepted ceiling case.
+        expected=reference(tokens,3,actions=(masks,),stage_backbone=native_stage)
+        assert torch.equal(actual['actions'][0],masks)
+        torch.testing.assert_close(actual['loss'],expected['loss'])
+        actual['loss'].backward();expected['loss'].backward()
+        for (name,p),q in zip(reference.named_parameters(),fast.parameters()):
+            assert (p.grad is None)==(q.grad is None),name
+            if p.grad is not None:torch.testing.assert_close(p.grad,q.grad)
+        for opt in opts:opt.step()
+        for p,q in zip(reference.parameters(),fast.parameters()):
+            torch.testing.assert_close(p,q,rtol=0,atol=0)
+            assert (p in opts[0].state)==(q in opts[1].state)
+            if p in opts[0].state:
+                for key in ('step','exp_avg','exp_avg_sq'):
+                    torch.testing.assert_close(opts[0].state[p][key],opts[1].state[q][key],rtol=0,atol=0)
+        del actual,expected
+        graph.step_boundary()
+    assert graph.result.calls==4
 
 
 @pytest.mark.compile

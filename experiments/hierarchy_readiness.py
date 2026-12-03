@@ -12,11 +12,12 @@ from experiments.input_pipeline import PinnedWindowLoader
 from experiments.profiling import NvmlSampler,window_average
 from experiments.memory_preflight import stress_phases,failure_status
 
-CONFIG=Path(__file__).resolve().parents[1]/'configs/pg19-hierarchy-attnonly.json'
+CONFIG=Path(__file__).resolve().parents[1]/'configs/pg19-hierarchy-128d.json'
 
 
 def config():
-    c=argparse.Namespace(**json.loads(CONFIG.read_text()))
+    from experiments.config import load_config
+    c=load_config(CONFIG)
     c.data=str((CONFIG.parents[1]/c.data).resolve())
     return c
 
@@ -24,10 +25,10 @@ def config():
 def runtime(model,c):
     return AttentionBackboneGraphs(model,c.coarse_graph_cache,
         selected_replay=c.cuda_graph_selected,reward_replay=c.cuda_graph_reward,
-        routing_replay=c.cuda_graph_routing,coarse_bucket_size=c.coarse_bucket_size,
+        coarse_bucket_size=c.coarse_bucket_size,
         reward_cache=c.reward_graph_cache,reward_cache_gib=c.reward_graph_cache_gib,
         reward_admission_hits=c.reward_graph_admission_hits,bucket_reward_rows=c.bucket_reward_rows,
-        reward_cache_policy=c.reward_cache_policy)
+        reward_cache_policy='bucket')
 
 
 def phases(check,stress_rate=.6,hold=80):
@@ -48,15 +49,15 @@ def main():
     p.add_argument('check',choices=['config','preflight','shape-shift','profile'])
     p.add_argument('--output')
     p.add_argument('--config')
-    p.add_argument('--cache-policy', choices=['bucket'])
     p.add_argument('--bucket-size', type=int)
     p.add_argument('--dense-capture-hold',type=int,default=80,help='preflight calls per stress phase; >=72 warms admission/cooldown')
     p.add_argument('--stress-rate',type=float,default=.6,help='advisory preflight emission rate; full density is optional')
     p.add_argument('--profile-steps', type=int, default=1000)
     p.add_argument('--trace-steps',type=int,default=20)
     p.add_argument('--utilization-target',type=float,default=99.)
-    a=p.parse_args();c=argparse.Namespace(**json.loads(Path(a.config).read_text())) if a.config else config()
-    if a.cache_policy:c.reward_cache_policy=a.cache_policy
+    a=p.parse_args()
+    from experiments.config import load_config
+    c=load_config(a.config) if a.config else config()
     if a.bucket_size:c.coarse_bucket_size=a.bucket_size
     if a.check=='config':print(json.dumps(vars(c),indent=2));return
     if not a.output:p.error('GPU checks require a new --output directory')
@@ -69,9 +70,13 @@ def main():
     try:
         torch.set_num_threads(c.cpu_threads);torch.manual_seed(c.seed)
         device=torch.device('cuda');name,model=next(iter(models(c,device).items()));model.train()
-        if getattr(c,'init_tokenizer_from',None):
-            from experiments.experiment import initialize_tokenizer
-            (out/'initialization.json').write_text(json.dumps(initialize_tokenizer({name:model},c.init_tokenizer_from),indent=2)+'\n')
+        ceiling=getattr(model,'emission_ceiling',None)
+        if a.check in ('preflight','shape-shift') and ceiling is not None:
+            a.stress_rate=min(a.stress_rate,ceiling)
+        result['training_emission_ceiling']=ceiling
+        result['effective_stress_rate']=a.stress_rate
+
+
         graph=runtime(model,c);optimizer=make_optimizer(model,c.lr,c.gate_lr_multiplier,
             c.tokenizer_lr_multiplier,weight_decay=c.weight_decay)
         stream=open_bytes(c.data,'train');valid=list(book_windows(c.data,'train',len(stream),c.length,drop_tails=True))
@@ -82,6 +87,11 @@ def main():
         # Independent uniforms per route. Full/zero masks naturally deduplicate;
         # near-full masks retain independent route differences at dense shapes.
         uniforms=torch.rand(c.batch_size,c.group_size,c.length,device=device,generator=generator)
+        # Bound each forced route at the configured ceiling, avoiding random
+        # over-ceiling masks that would skip the very work being checked.
+        cap_mask=None
+        if ceiling is not None:
+            cap_mask=uniforms.argsort(-1).argsort(-1)<int(c.length*ceiling)
         noise=np.random.default_rng(c.seed+23);step_number=0;tracing=False
         from contextlib import nullcontext
         def tag(label):return torch.profiler.record_function(label) if tracing else nullcontext()
@@ -96,7 +106,8 @@ def main():
             actions=None
             if probability is not None:
                 probability=float(np.clip(probability+(noise.uniform(-.02,.02) if a.check=='shape-shift' else 0),0,1))
-                actions=(uniforms<probability,)
+                masks=uniforms<probability
+                actions=(masks if cap_mask is None else masks & cap_mask,)
             with tag('forward'),torch.autocast('cuda',dtype=torch.bfloat16):
                 r=model(tokens,c.group_size,actions=actions,stage_backbone=graph)
             with tag('backward'):r['loss'].backward()

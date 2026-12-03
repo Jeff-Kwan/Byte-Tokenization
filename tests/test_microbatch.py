@@ -19,6 +19,7 @@ class ReplayedStage(torch.nn.Module):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires a GPU")
+@pytest.mark.slow
 def test_microbatch_replay_preserves_gradients_and_optimizer_updates():
     torch.manual_seed(19)
     model = ReplayedStage().cuda()

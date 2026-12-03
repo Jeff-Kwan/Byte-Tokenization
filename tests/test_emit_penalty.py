@@ -1,14 +1,14 @@
+import pytest
 import torch
 from model.attention_hierarchy import AttentionHierarchy
 from model.routed import RoutedByteModel
 
 
-def objective(logits, eligible, *, power=2, extra=(), levels=None):
+def objective(logits, eligible, *, extra=(), levels=None):
     model = RoutedByteModel()
     model.lambda_byte = 1.
     model.lambda_route = 0.
     model.lambda_emit = .1
-    model.emit_penalty_power = power
     model.lambda_emit_levels = levels
     actions = torch.zeros_like(eligible)
     costs = torch.zeros_like(eligible, dtype=logits.dtype)
@@ -82,12 +82,6 @@ def test_squared_penalty_preserves_group_multiplicity_and_separates_scales():
     assert torch.count_nonzero(gradients[1][~e2]) == 0
 
 
-def test_linear_penalty_retains_global_eligible_weighting():
-    z = torch.tensor([.1,.9], dtype=torch.float64).logit()[:,None,None].expand(2,2,3).clone().requires_grad_()
-    e = torch.ones_like(z, dtype=torch.bool);e[0] = False;e[0,0,0] = True
-    torch.testing.assert_close(objective(z,e,power=1), .1*(z.sigmoid()*e).sum()/e.sum())
-
-
 def test_window_squared_penalty_matches_weighted_microbatch_gradients():
     torch.manual_seed(65)
     features = torch.randn(5,2,4,3,dtype=torch.float64)
@@ -107,9 +101,7 @@ def test_window_squared_penalty_matches_weighted_microbatch_gradients():
 
 
 def test_squared_mean_penalty_gradient():
-    m = AttentionHierarchy((1, 1), dim=8, lambda_emit=.1,
-                           emit_penalty_power=2, lambda_route=0, efficiency_normalization="mean",
-                           lambda_count_advantage=0, count_standardized_advantage=False)
+    m = AttentionHierarchy((1, 1), dim=8, lambda_emit=.1, lambda_route=0)
     z = torch.tensor([[[-2., 0., 1., 3.]]], requires_grad=True)
     a = torch.zeros(1, 5, 4, dtype=torch.bool)
     mask = torch.ones_like(a)
@@ -123,10 +115,9 @@ def test_squared_mean_penalty_gradient():
 
 
 def test_confidence_penalty_and_gradient():
-    m = AttentionHierarchy((1, 1), dim=8, lambda_emit=.1, emit_penalty_power=2,
+    m = AttentionHierarchy((1, 1), dim=8, lambda_emit=.1,
                            lambda_gate_confidence=1., gate_confidence_bound=4.,
-                           lambda_route=0, efficiency_normalization='mean',
-                           lambda_count_advantage=0, count_standardized_advantage=False)
+                           lambda_route=0)
     z = torch.tensor([[[-6., -4., 0., 4., 7., 20.]]], requires_grad=True)
     a = torch.zeros(1, 5, 6, dtype=torch.bool)
     mask = torch.ones_like(a); mask[..., -1] = False
@@ -137,14 +128,13 @@ def test_confidence_penalty_and_gradient():
     torch.testing.assert_close(torch.autograd.grad(result['loss'], z)[0], torch.autograd.grad(expected, z)[0])
 
 
+@pytest.mark.slow
 def test_confidence_result_replay():
     import pytest
     if not torch.cuda.is_available(): pytest.skip('CUDA replay')
     from experiments.region_graph import ResultGraphs
-    m = AttentionHierarchy((1, 1), dim=8, lambda_emit=.1, emit_penalty_power=2,
-                           lambda_gate_confidence=1., gate_confidence_bound=4.,
-                           efficiency_normalization='mean', lambda_count_advantage=0,
-                           count_standardized_advantage=False).cuda()
+    m = AttentionHierarchy((1, 1), dim=8, lambda_emit=.1,
+                           lambda_gate_confidence=1., gate_confidence_bound=4.).cuda()
     graph = ResultGraphs(m)
     # Heterogeneous windows distinguish mean-of-squares from square-of-mean.
     z = torch.stack((torch.linspace(-8, 8, 128, device='cuda'),

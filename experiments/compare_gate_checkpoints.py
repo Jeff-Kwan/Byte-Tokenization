@@ -49,10 +49,9 @@ def main():
                                 threshold_emission=(z>=0).float().mean(),confident_fraction=(a>4.59511985).double().mean(),
                                 entropy_nats=entropy.mean(),pairwise_disagreement=(2*prob*(1-prob)).mean())
                     stats.append({key:float(value) for key,value in values.items()})
-            raw_norm=float(head.weight.detach().norm());limit=getattr(head,'limit',None)
-            row=dict(run=run,gate=config.emission_gate,step=step,checkpoint_sha256=sha(checkpoint),
+            raw_norm=float(head.weight.detach().norm())
+            row=dict(run=run,gate='linear',step=step,checkpoint_sha256=sha(checkpoint),
                      config_sha256=sha(root/'config.json'),bias=float(head.bias.detach()),weight_norm=raw_norm,
-                     effective_weight_norm=raw_norm/(1+raw_norm**2/limit**2)**.5 if limit else raw_norm,
                      **{key:sum(s[key] for s in stats)/len(stats) for key in stats[0]})
             report['results'].append(row);print(json.dumps(row),flush=True)
         del instances,model,gate,head

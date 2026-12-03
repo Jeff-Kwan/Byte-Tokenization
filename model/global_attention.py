@@ -1,8 +1,24 @@
 """Experimental causal global MHA using native SDPA (no dense attention mask)."""
 import torch
 from torch.nn import functional as F
-from model.local_attention import LocalAttention, _rotate_pair
-from model.fused_regions import _CompiledRegion
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from model.local_attention import LocalAttention
+from execution.compile import CompiledMethod
+
+
+def _rotate_pair(q, k, cosine, sine):
+    """Apply interleaved-pair RoPE rotation to queries and keys (coarse MHA)."""
+    def rotate(x):
+        even, odd = x[..., 0::2].float(), x[..., 1::2].float()
+        return torch.stack((even * cosine - odd * sine,
+                            even * sine + odd * cosine), dim=-1).flatten(-2).to(x.dtype)
+    return rotate(q), rotate(k)
+
+
+def _rope_tables(length,head_dim,device):
+    frequency=10000.**(-torch.arange(0,head_dim,2,device=device).float()/head_dim)
+    angles=torch.arange(length,device=device).float()[:,None]*frequency
+    return angles.cos()[None,:,None,:],angles.sin()[None,:,None,:]
 
 
 class GlobalAttention(LocalAttention):
@@ -14,10 +30,13 @@ class GlobalAttention(LocalAttention):
     """
     def __init__(self, dim=64, heads=2, position_encoding="rope", *, backend="auto"):
         if position_encoding not in ("none", "rope"):
-            raise ValueError("SDPA global attention supports none or rope; use Flex for ALiBi")
-        if backend not in ("auto", "flash", "cudnn"):
-            raise ValueError("backend must be auto, flash, or cudnn")
-        super().__init__(dim, heads, window=1, position_encoding=position_encoding)
+            raise ValueError("SDPA global attention supports none or rope")
+        if backend not in ("auto", "flash"):
+            raise ValueError("backend must be auto or flash")
+        super().__init__(dim, heads, window=1, position_encoding="none")
+        self.position_encoding = position_encoding
+        self.register_buffer("rope_cos", None, persistent=False)
+        self.register_buffer("rope_sin", None, persistent=False)
         self.backend = backend
         self.use_compile = True
 
@@ -25,59 +44,42 @@ class GlobalAttention(LocalAttention):
         shape = (length, torch.device(device))
         if shape != self.mask_shape:
             if self.position_encoding == "rope":
-                frequency = 10000. ** (-torch.arange(0, self.head_dim, 2, device=device).float() / self.head_dim)
-                angles = torch.arange(length, device=device).float()[:, None] * frequency
-                self.rope_cos = angles.cos()[None, :, None, :]
-                self.rope_sin = angles.sin()[None, :, None, :]
+                self.rope_cos,self.rope_sin=_rope_tables(length,self.head_dim,device)
             self.mask_shape = shape
 
     def forward(self, x):
-        if torch.compiler.is_compiling():
-            # Whole-block compilation retains symbolic lengths, without Python
-            # cache dispatch or concrete prepared-buffer shapes in its guards.
-            return _mixer(x, self.qkv.weight, self.out.weight, self.heads,
-                          self.position_encoding, self.backend, None, None)
-        self.prepare(x.size(1), x.device)
-        cosine = self.rope_cos if self.position_encoding == "rope" else None
-        sine = self.rope_sin if self.position_encoding == "rope" else None
-        function = _compiled_mixer if x.is_cuda and self.use_compile else _mixer
-        backend = self.backend if x.is_cuda else "auto"
-        return function(x, self.qkv.weight, self.out.weight, self.heads,
-                        self.position_encoding, backend, cosine, sine)
+        if not torch.compiler.is_compiling():
+            self.prepare(x.size(1), x.device)
+            if x.is_cuda and self.use_compile:
+                if getattr(self,'_compiled_forward',None) is None:
+                    self._compiled_forward=CompiledMethod('_forward')
+                return self._compiled_forward(self,x)
+        return self._forward(x)
 
+    def _forward(self, x):
+        q,k,v=self.qkv(x).unflatten(-1,(3,self.heads,self.head_dim)).unbind(2)
+        if self.position_encoding=='rope':
+            cosine,sine=self.rope_cos,self.rope_sin
+            if cosine is None:
+                cosine,sine=_rope_tables(x.size(1),self.head_dim,x.device)
+            q,k=_rotate_pair(q,k,cosine,sine)
+        q,k,v=q.transpose(1,2),k.transpose(1,2),v.transpose(1,2)
+        if self.backend=='flash' and x.is_cuda:
+            with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                y=F.scaled_dot_product_attention(q,k,v,is_causal=True,dropout_p=0.)
+        else:
+            y=F.scaled_dot_product_attention(q,k,v,is_causal=True,dropout_p=0.)
+        return self.out(y.transpose(1,2).flatten(2))
 
-def _mixer(x, qkv_weight, out_weight, heads, position, backend, cosine, sine):
-    head_dim = x.shape[-1] // heads
-    q, k, v = F.linear(x, qkv_weight).unflatten(-1, (3, heads, head_dim)).unbind(2)
-    if position == "rope":
-        if cosine is None:
-            frequency = 10000. ** (-torch.arange(0, head_dim, 2, device=x.device).float() / head_dim)
-            angles = torch.arange(x.size(1), device=x.device).float()[:, None] * frequency
-            cosine, sine = angles.cos()[None, :, None, :], angles.sin()[None, :, None, :]
-        q, k = _rotate_pair(q, k, cosine, sine)
-    q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-    if backend == "cudnn":
-        y = torch.ops.aten._scaled_dot_product_cudnn_attention(
-            q, k, v, None, torch.is_grad_enabled(), 0., True, False)[0]
-    elif backend == "flash":
-        y = torch.ops.aten._scaled_dot_product_flash_attention(
-            q, k, v, 0., True, return_debug_mask=False)[0]
-    else:
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=0.)
-    return F.linear(y.transpose(1, 2).flatten(2), out_weight)
-
-
-_compiled_mixer = _CompiledRegion(_mixer)
 
 
 def configure_coarse_mixers(model,choices):
-    """Configure independent coarse encoder mixers and the middle decoder."""
+    """Configure the coarse encoder mixer."""
     if len(choices)!=len(model.stages)-1 or any(x not in ('swa','global-rope') for x in choices):
         raise ValueError('one swa/global-rope choice per coarse stage required')
     for i,kind in enumerate(choices,1):
         if kind=='swa':continue
         owners=[model.stages[i]]
-        if i==1 and hasattr(model,'middle_post'):owners.append(model.middle_post)
         for owner in owners:
             for block in owner:
                 if not hasattr(block,'attention'):continue

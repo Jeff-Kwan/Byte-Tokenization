@@ -19,7 +19,7 @@ from experiments.experiment import autocast, book_windows, models, open_bytes, w
 POLICIES = ("learned", "random", "threshold", "all_on", "all_off", "ablate")
 
 
-def evaluate(model, data, starts, lengths, mode, seed, group_size=8):
+def evaluate(model, data, starts, lengths, mode, seed, group_size=3):
     """Byte loss under one emission policy, accumulated over validation windows."""
     device = next(model.parameters()).device
     rng = torch.Generator(device=device).manual_seed(seed)

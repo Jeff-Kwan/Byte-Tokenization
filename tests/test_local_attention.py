@@ -6,7 +6,7 @@ from torch.nn.functional import scaled_dot_product_attention
 
 pytestmark = pytest.mark.compile
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FlexAttention requires CUDA here")
-@pytest.mark.parametrize("window,pe", [(128,"none"),(128,"rope"),(128,"alibi")])
+@pytest.mark.parametrize("window,pe", [(128,"none"),(128,"alibi")])
 def test_local_attention_matches_dense_output_and_gradients(window,pe):
  torch.manual_seed(3)
  m=(ALiBiLocalAttention(64,2,window) if pe == "alibi" else LocalAttention(64,2,window,pe)).cuda()
@@ -14,11 +14,6 @@ def test_local_attention_matches_dense_output_and_gradients(window,pe):
  actual=m(x)
  q,k,v=m.qkv(x).unflatten(-1,(3,2,32)).unbind(2)
  pos=torch.arange(73,device='cuda');mask=(pos[:,None]>=pos[None,:])&((pos[:,None]-pos[None,:])<window)
- if pe == "rope":
-  angles = torch.arange(73,device="cuda")[:,None] / (10000 ** (torch.arange(0,32,2,device="cuda").float()/32))
-  phase = torch.polar(torch.ones_like(angles), angles)[None,:,None,:]
-  q = torch.view_as_real(torch.view_as_complex(q.contiguous().reshape(2,73,2,16,2)) * phase).flatten(-2)
-  k = torch.view_as_real(torch.view_as_complex(k.contiguous().reshape(2,73,2,16,2)) * phase).flatten(-2)
  if pe == "alibi":
   bias = torch.tensor([1/16,1/256],device="cuda")[None,:,None,None] * (pos[None,:]-pos[:,None])
   mask = bias.masked_fill(~mask, -float("inf"))

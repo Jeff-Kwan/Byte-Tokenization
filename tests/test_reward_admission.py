@@ -1,3 +1,5 @@
+from execution.regions import ForwardEntry
+from types import SimpleNamespace
 """CPU stubs verify adapter vetoes preserve compatible replay and planning."""
 import pytest
 import torch
@@ -35,12 +37,12 @@ def test_reward_staging_never_overwrites_changed_borrowed_producer():
 
 def test_reward_eviction_discards_borrowed_input_contract():
     cache=RewardGraphs(None,1)
-    cache.graphs['entry']=object();cache.input_contracts['entry']=object()
+    cache.graphs['entry']=object()
     cache.entry_shared_key['entry']='shared';cache.shared_refs['shared']=1
     cache.shared_inputs['shared']={};cache.pool_bytes['entry']=1
     cache.pool_shapes['entry']=(1,1)
     cache._evict('entry',synchronize=False)
-    assert not cache.graphs and not cache.input_contracts and not cache.shared_inputs
+    assert not cache.graphs and not cache.shared_inputs
 
 
 def test_missing_reward_contract_uses_captured_borrow_markers(monkeypatch):
@@ -55,7 +57,7 @@ def test_missing_reward_contract_uses_captured_borrow_markers(monkeypatch):
     metadata=[(x.device,x.dtype,x.shape) for x in inputs]
     metadata[1]=(*metadata[1],('captured-producer',))
     resident=(tuple(metadata),2,False)
-    cache.graphs[resident]=(SimpleNamespace(replay=lambda:None),inputs,torch.zeros(1,1,8),())
+    cache.graphs[resident]=ForwardEntry(SimpleNamespace(replay=lambda:None),inputs,torch.zeros(1,1,8))
     monkeypatch.setattr(cache.cache,'resolve',lambda *args,**kwargs:resident)
     monkeypatch.setattr(torch,'is_autocast_enabled',lambda *args:True)
     monkeypatch.setattr(torch,'get_autocast_dtype',lambda *args:torch.bfloat16)
@@ -74,31 +76,26 @@ class CpuCudaView(torch.Tensor):
 @pytest.mark.parametrize('bad', [0, -1, 33, 1.5, True])
 def test_reward_admission_range_validated_before_model_setup(bad):
     from experiments.backbone_graph import AttentionBackboneGraphs
-    from experiments.multiscale_graph import NestedDecoderGraphs
     for constructor in (
             lambda: RewardGraphs(None,4,admission_hits=bad),
-            lambda: NestedDecoderGraphs(None,reward_admission_hits=bad),
             lambda: AttentionBackboneGraphs(None,reward_admission_hits=bad)):
         with pytest.raises(ValueError,match='integer between 1 and 32'):
             constructor()
 
 
-@pytest.mark.parametrize('scales', [2,3])
-def test_reward_admission_override_reaches_both_runtime_paths(scales):
+def test_reward_admission_override_reaches_runtime():
     from model.attention_hierarchy import AttentionHierarchy
-    from model.multiscale_attention import MultiscaleAttentionHierarchy
     from experiments.backbone_graph import AttentionBackboneGraphs
-    model=(AttentionHierarchy((1,1),dim=8,heads=1) if scales==2 else
-           MultiscaleAttentionHierarchy((1,1,1),dim=8,heads=1))
-    model.single_route_ntp=True;model.optimize_routes=True
+    model=AttentionHierarchy((1,1),dim=8,heads=1)
+    model.optimize_routes=True
     graph=AttentionBackboneGraphs(model,selected_replay=True,reward_replay=True,
                                  reward_admission_hits=7)
-    cache=graph.reward.cache if scales==2 else graph.nested.caches[False]
+    cache=graph.reward.cache
     assert cache.demand.admission_hits==7
     assert [cache.observe('same') for _ in range(7)]==[False]*6+[True]
 
 
-@pytest.mark.parametrize('veto', ['retry', 'cooldown'])
+@pytest.mark.parametrize('veto', ['retry', 'cooldown','budget','budget_lost'])
 @pytest.mark.parametrize('compatible', [True, False])
 def test_reward_capture_veto_preserves_serving_or_plans_native(monkeypatch, veto, compatible):
     class Model(torch.nn.Module):
@@ -130,6 +127,7 @@ def test_reward_capture_veto_preserves_serving_or_plans_native(monkeypatch, veto
             self.native_plans += serving is None
 
         def allow_capture(self, *args):
+            if veto.startswith('budget'):return True
             raise AssertionError('adapter-vetoed capture must never be proposed')
 
         def accessed(self, *args):
@@ -164,16 +162,22 @@ def test_reward_capture_veto_preserves_serving_or_plans_native(monkeypatch, veto
     if compatible:
         static = (tokens.clone(), fine.clone(), torch.zeros(4, dtype=torch.long),
                   torch.zeros(4, 8, dtype=torch.bool))
-        cache.graphs[resident] = (replay, static, torch.full((4, 1, 8), 9.), ())
+        cache.graphs[resident] = ForwardEntry(replay, static, torch.full((4, 1, 8), 9.), contract=__import__('execution.staging',fromlist=['BorrowedInputs']).BorrowedInputs.capture((tokens,fine,rows,masks),{}))
     if veto == 'retry':
         cache.retry_after[request] = 100
+    elif veto == 'cooldown':
+        cache.demand.cooldown=64
+        cache.demand.captured()
     else:
-        cache.last_capture_call = 0
+        def decline(*args):
+            if veto=='budget_lost':cache.graphs.clear()
+            return False
+        monkeypatch.setattr(cache,'_reserve_for',decline)
 
     result = cache(tokens, fine, rows, masks, False, emission_count=2, max_rows=4)
     assert list(cache.demand.recent) == [request]  # Requested demand is preserved.
     assert cache.captures == 0
-    if compatible:
+    if compatible and veto!='budget_lost':
         torch.testing.assert_close(result, torch.full((2, 1, 8), 9.))
         assert replay.replays == 1 and model.native_calls == 0
         assert cache.compatible_hits == 1 and resident in cache.graphs
@@ -181,4 +185,84 @@ def test_reward_capture_veto_preserves_serving_or_plans_native(monkeypatch, veto
     else:
         torch.testing.assert_close(result, masks[:, None].float())
         assert model.native_calls == 1 and replay.replays == 0
-        assert planner.serving == [None] and planner.native_plans == 1
+        assert planner.serving == ([resident,None] if compatible else [None])
+        assert planner.native_plans == 1
+
+
+@pytest.fixture
+def reward_capture_stub(monkeypatch):
+    """Exercise the adapter on CPU; only capture and allocator APIs are fake.
+
+    Scheduler, staging, budget accounting and served values are the real code.
+    A separate tiny CUDA control verifies actual graph lifetime and execution.
+    """
+    class Model(torch.nn.Module):
+        post=None
+        def __init__(self):
+            super().__init__()
+            self.scale=torch.nn.Parameter(torch.ones(()))
+            self.stages=torch.nn.ModuleList([torch.nn.Identity(),torch.nn.Identity()])
+        @staticmethod
+        def coarse_slots(n,length,grid):return n
+        def _packed_route_objective(self,tokens,fine,rows,masks,*args,**kwargs):
+            return None,(masks.float()*self.scale)[:,None]
+
+    def capture(function,static,**kwargs):
+        output=function(*static).clone()
+        class Graph:
+            def replay(self):output.copy_(function(*static))
+            @staticmethod
+            def pool():return (1,1)
+        return Graph(),output
+
+    import execution.capture
+    monkeypatch.setattr(execution.capture,'capture_forward',capture)
+    monkeypatch.setattr(torch,'is_autocast_enabled',lambda *args:True)
+    monkeypatch.setattr(torch,'get_autocast_dtype',lambda *args:torch.bfloat16)
+    monkeypatch.setattr(torch.cuda,'synchronize',lambda:None)
+    monkeypatch.setattr(torch.cuda,'empty_cache',lambda:None)
+    monkeypatch.setattr(torch.cuda,'memory_snapshot',lambda:[dict(segment_pool_id=(1,1),total_size=4096)])
+    tokens=torch.zeros(1,128,dtype=torch.long)
+    fine=torch.zeros(1,1,128,4).as_subclass(CpuCudaView)
+    rows=torch.zeros(1,dtype=torch.long)
+    def step(cache,count):
+        mask=torch.arange(128)[None]<count
+        value=cache(tokens,fine,rows,mask,False,emission_count=count).clone()
+        torch.testing.assert_close(value[:,0],mask.float())
+        return value
+    return Model,step
+
+
+
+
+def test_measured_oversized_reward_cache_rejection_can_return_later(reward_capture_stub):
+    Model,step=reward_capture_stub
+    cache=RewardGraphs(Model(),2,cache_gib=1e-6)
+    for _ in range(10):step(cache,32)
+    assert cache.captures==1 and cache.admission_rejections==1
+    assert not cache.graphs and not cache.pool_bytes and not cache.shared_inputs
+    assert cache.too_large
+    # Rejection concerns retained cache overhead, not hardware execution.
+    # Changing the budget permits recapture after the normal cooldown.
+    cache.byte_budget=2**20
+    for _ in range(64):step(cache,32)
+    assert cache.captures==2 and len(cache.graphs)==1
+    assert cache.cache_footprint()['total_bytes']<=cache.byte_budget
+
+
+def test_reward_budget_evicts_stale_demand_before_recent_fallback(monkeypatch):
+    cache=RewardGraphs(torch.nn.Linear(1,1),2,cache_gib=1.)
+    cache.graphs.update(common=ForwardEntry(SimpleNamespace(pool=lambda:(1,0)),(),None),stale=ForwardEntry(SimpleNamespace(pool=lambda:(2,0)),(),None))
+    cache.pool_bytes.update(common=100,stale=100)
+    cache.pool_shapes.update(common=(1,32),stale=(1,128))
+    cache.demand.observe('common');cache.demand.accessed('common')
+    # Merely serving stale's compatible capacity does not restore exact demand.
+    cache.demand.accessed('stale')
+    cache.demand.observe('candidate')
+    victims=[]
+    def release(key):
+        victims.append(key)
+        for values in (cache.graphs,cache.pool_bytes,cache.pool_shapes):del values[key]
+    monkeypatch.setattr(cache,'_evict',release)
+    assert cache._reserve_for(1,64,'candidate')
+    assert victims==['stale'] and list(cache.graphs)==['common']

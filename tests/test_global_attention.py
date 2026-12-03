@@ -11,7 +11,7 @@ def test_global_causal_formula_and_gradients(position):
     y=m(x)
     changed=x.detach().clone(); changed[:,9:]+=10
     torch.testing.assert_close(y[:,:9],m(changed)[:,:9])
-    from model.local_attention import _rotate_pair
+    from model.global_attention import _rotate_pair
     q,k,v=m.qkv(x).unflatten(-1,(3,2,16)).unbind(2)
     if position=='rope':q,k=_rotate_pair(q,k,m.rope_cos,m.rope_sin)
     q,k,v=[a.transpose(1,2) for a in (q,k,v)]

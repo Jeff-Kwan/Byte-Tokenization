@@ -1,9 +1,11 @@
+import pytest
 import copy
 import torch
 from torch import nn
 from experiments.compiled_baseline import compile_baseline
 
 
+@pytest.mark.extended
 def test_compiled_loss_reporting_alias_retains_gradients(monkeypatch):
     original_compile=torch.compile
     monkeypatch.setattr(torch,'compile',lambda module,**kw:original_compile(module,backend='aot_eager',**kw))
@@ -29,6 +31,7 @@ def test_compiled_loss_reporting_alias_retains_gradients(monkeypatch):
 
 
 @__import__('pytest').mark.skipif(not torch.cuda.is_available(),reason='CUDA training-step capture')
+@pytest.mark.slow
 def test_complete_step_replay_preserves_initial_state_and_updates():
     from experiments.static_baseline_step import StaticBaselineStep
     from experiments.experiment import set_learning_rate

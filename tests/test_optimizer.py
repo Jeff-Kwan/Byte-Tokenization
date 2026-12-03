@@ -62,10 +62,10 @@ def test_centered_gate_readout_decay_preserves_other_decay_and_lr():
     import pytest
     from model.attention_hierarchy import AttentionHierarchy
     for tokenizer in [None,.25]:
-        model=AttentionHierarchy((1,1),dim=8,emission_gate='mlp-centered')
+        model=AttentionHierarchy((1,1),dim=8)
         opt=make_optimizer(model,.001,.1 if tokenizer is None else 1.,tokenizer,
                            gate_output_weight_decay=.1)
-        output=model.gates[0][-1];seen=[]
+        output=model.gates[0];seen=[]
         for group in opt.param_groups:
             for p in group['params']:
                 seen.append(id(p))
@@ -77,14 +77,6 @@ def test_centered_gate_readout_decay_preserves_other_decay_and_lr():
         expected={id(p):1-group['lr']*group['weight_decay'] for group in opt.param_groups for p in group['params']}
         opt.step()
         for p in model.parameters():torch.testing.assert_close(p,torch.full_like(p,expected[id(p)]))
-        # Centered activation is mean-zero and L2 normalized, without affine terms.
-        activation=model.gates[0][2](torch.randn(3,8))
-        torch.testing.assert_close(activation.mean(-1),torch.zeros(3),atol=1e-7,rtol=0)
-        torch.testing.assert_close(activation.norm(dim=-1),torch.ones(3))
-    for invalid in [-.1,float('nan'),float('inf')]:
-        with pytest.raises(ValueError):make_optimizer(model,.001,gate_output_weight_decay=invalid)
-
-
 
 def test_global_clipping_precedes_adamw_across_parameter_groups():
     from experiments.experiment import optimizer_step

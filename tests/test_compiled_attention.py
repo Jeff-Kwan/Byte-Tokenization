@@ -6,6 +6,7 @@ from torch.nn.attention.flex_attention import create_block_mask
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA FlexAttention')
+@pytest.mark.slow
 def test_execution_contexts_then_singleton_validation_outputs_and_gradients():
     torch.set_num_threads(1);torch.manual_seed(41)
     attention=CompiledAttention()
@@ -32,6 +33,7 @@ def test_execution_contexts_then_singleton_validation_outputs_and_gradients():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA FlexAttention')
+@pytest.mark.slow
 def test_training_batches_then_validation_and_outer_compile():
     from model.local_attention import LocalAttention
     module=LocalAttention(32,2,64).cuda()

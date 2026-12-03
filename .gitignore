@@ -5,3 +5,5 @@ __pycache__/
 /runs/
 .pytest_cache/
 /.venv/
+# project-managed PyTorch runtimes (see docs/TORCH_215_RUNTIME.md)
+/.runtime/

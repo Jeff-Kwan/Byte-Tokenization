@@ -11,6 +11,7 @@ from execution.staging import OutputRegistry,binding_key
 pytestmark=[pytest.mark.compile,pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay')]
 
 
+@pytest.mark.gpu_smoke
 def test_fp32_own_gradients_and_optimizer_are_bitwise_equal_after_reclamation():
     torch.manual_seed(47);torch.set_num_threads(1)
     tf32=torch.backends.cuda.matmul.allow_tf32;torch.backends.cuda.matmul.allow_tf32=False

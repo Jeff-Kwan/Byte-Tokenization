@@ -61,8 +61,6 @@ def compact_replay_stats(stats):
     fields={'calls','hits','replays','captures','evictions','shapes','capture_ms','compatible_hits','logical_rows','physical_rows','logical_token_slots','physical_token_slots'}
     regions={name:None if stats.get(name) is None else {k:v for k,v in stats[name].items() if k in fields}
              for name in ('selected','reward','upstream','layout','result')}
-    if stats.get('nested'):
-        regions['nested']={name:{k:v for k,v in region.items() if k in fields} for name,region in stats['nested'].items()}
     return regions
 
 

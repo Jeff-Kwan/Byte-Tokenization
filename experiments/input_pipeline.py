@@ -90,3 +90,12 @@ class PinnedWindowLoader:
         if self.copy_stream is not None:
             self.copy_stream.synchronize()
         self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, error, traceback):
+        if self._pending is not None:
+            # All uses have been enqueued on the caller's current stream.
+            self.mark_consumed()
+        self.close()

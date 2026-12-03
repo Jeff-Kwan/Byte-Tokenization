@@ -26,6 +26,7 @@ def test_only_preflight_oom_is_advisory():
     assert failure_status(RuntimeError('incorrect computation'), 'preflight') == 'error'
 
 
+@pytest.mark.slow
 def test_failed_diagnostic_input_is_drained_before_close(monkeypatch):
     from experiments.memory_preflight import finish_failed_input
     from types import SimpleNamespace

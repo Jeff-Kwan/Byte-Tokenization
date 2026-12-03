@@ -15,7 +15,8 @@ def write(path,value):
 def train_one(path):
     import torch
     from experiments.experiment import train,save_json
-    c=argparse.Namespace(**json.loads(path.read_text()))
+    from experiments.config import load_config
+    c=load_config(path)
     if not torch.cuda.is_available():raise RuntimeError('CUDA required')
     report=train(c,Path(c.output),torch.device('cuda'))
     save_json(Path(c.output)/'evaluation.json',report)
@@ -28,11 +29,14 @@ def queue(manifest):
         row=dict(entry,status='starting',started=datetime.now(timezone.utc).isoformat())
         records.append(row);write(status,records)
         output=Path(entry['output']);output.mkdir(parents=True,exist_ok=True)
-        if entry['hierarchy']:
+        if entry['hierarchy'] and entry.get('preflight',True):
             row['status']='preflight';write(status,records)
+            config=json.loads(Path(entry['config']).read_text())
+            stress=config.get('emission_ceiling')
+            stress=.6 if stress is None else stress
             with (output/'preflight-console.log').open('x') as log:
                 check=subprocess.run([sys.executable,'-u','-m','experiments.hierarchy_readiness','preflight',
-                    '--config',entry['config'],'--output',str(output/'preflight'),'--stress-rate','0.6'],stdout=log,stderr=subprocess.STDOUT)
+                    '--config',entry['config'],'--output',str(output/'preflight'),'--stress-rate',str(stress)],stdout=log,stderr=subprocess.STDOUT)
             report=output/'preflight/report.json'
             row['preflight']=json.loads(report.read_text()).get('status') if report.exists() else 'process_failed'
             if check.returncode:

@@ -31,8 +31,8 @@ def load(run, device):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--baseline", default="runs/pg19-2ep/baseline-4")
-    p.add_argument("--hierarchy", default="runs/pg19-t8/hier-2-2-uniform-t8")
+    p.add_argument("--baseline", required=True)
+    p.add_argument("--hierarchy", required=True)
     p.add_argument("--length", type=int, default=32768)
     p.add_argument("--batch", type=int, default=8)
     p.add_argument("--prefix", type=int, default=1024)

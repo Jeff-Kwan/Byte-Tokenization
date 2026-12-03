@@ -6,6 +6,7 @@ from experiments.experiment import windows
 
 
 @pytest.mark.parametrize('device', ['cpu', 'cuda'])
+@pytest.mark.slow
 def test_byte_windows_preserve_integer_tokens(device):
     if device == 'cuda' and not torch.cuda.is_available():
         pytest.skip('CUDA transfer')

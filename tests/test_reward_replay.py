@@ -16,51 +16,20 @@ def deterministic_cuda():
     torch.backends.cuda.matmul.allow_tf32=tf32
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay')
-def test_policy_shifts_throttle_capture_without_lifetime_limit():
-    class Predictor(torch.nn.Module):
-        post=None
-        def __init__(self):
-            super().__init__();self.scale=torch.nn.Parameter(torch.ones((),device='cuda'))
-            self.stages=torch.nn.ModuleList([torch.nn.Identity(),torch.nn.Identity()])
-        @staticmethod
-        def coarse_slots(n,length,grid):return n
-        def _packed_route_objective(self,tokens,fine,rows,masks,run,ablate,slots=None,prepared=None):
-            return None,(masks.float()*self.scale)[:,None]
-    m=Predictor();cache=RewardGraphs(m,1,admission_hits=1)
-    tokens=torch.zeros(1,128,dtype=torch.long,device='cuda')
-    fine=torch.zeros(1,1,128,64,device='cuda');rows=torch.zeros(1,dtype=torch.long,device='cuda')
-    for n in (16,32,64,16,32,64,16):
-        cache.recent.clear()  # Simulate an old mode aging out of recent history.
-        cache.calls+=64  # Each regime persists beyond the rate cooldown.
-        mask=torch.arange(128,device='cuda')[None]<n
-        with torch.autocast('cuda',dtype=torch.bfloat16,cache_enabled=False):
-            actual=cache(tokens,fine,rows,mask,False,emission_count=n).clone()
-        torch.testing.assert_close(actual[:,0],mask.float())
-    assert cache.captures>2  # Adaptation must continue past the former lifetime cap.
-    captures=cache.captures
-    cache.last_capture_call=cache.calls
-    cache._release_for_fallback()
-    # Immediate recapture is throttled, but the same shape can return later.
-    with torch.autocast('cuda',dtype=torch.bfloat16):cache(tokens,fine,rows,mask,False,emission_count=16)
-    assert cache.captures==captures
-    cache.calls+=64
-    with torch.autocast('cuda',dtype=torch.bfloat16):cache(tokens,fine,rows,mask,False,emission_count=16)
-    assert cache.captures==captures+1
-
 
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay')
 @pytest.mark.parametrize("bucket", [True])
+@pytest.mark.slow
 def test_selected_capacity_gradients_and_optimizer(deterministic_cuda,bucket):
     from experiments.region_graph import SelectedGraphs
     torch.manual_seed(74)
     reference=AttentionHierarchy((1,2),dim=64,heads=2,window=32,post_depth=1).cuda()
     model=copy.deepcopy(reference)
     cache=SelectedGraphs(model,2 if bucket else 1,32)
+    cache.demand.cooldown=0  # Functional capacity control, not a 64-step hold.
     opts=[torch.optim.AdamW(m.parameters(),lr=.001) for m in (reference,model)]
     tokens=torch.randint(256,(2,128),device='cuda');rows=torch.arange(2,device='cuda')
     for count in (60,16,40):
-        if bucket:cache.demand.clock += 64
         features=torch.randn(2,1,128,64,device='cuda')
         masks=(torch.arange(128,device='cuda')[None]<count).expand(2,-1)
         for _ in range(4):
@@ -93,6 +62,7 @@ def test_selected_capacity_gradients_and_optimizer(deterministic_cuda,bucket):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay')
+@pytest.mark.slow
 def test_bucket_reward_shrinks_and_recaptures_after_eviction():
     class Predictor(torch.nn.Module):
         post=None
@@ -165,6 +135,7 @@ def test_selected_bucket_replaces_only_after_completed_step(deterministic_cuda):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay')
+@pytest.mark.slow
 def test_bucket_replay_padding_weight_updates_and_adamw():
     torch.manual_seed(71)
     model=AttentionHierarchy((1,1),dim=64,heads=2,window=32,post_depth=1).cuda()
@@ -193,7 +164,7 @@ def test_bucket_replay_padding_weight_updates_and_adamw():
         for m,opt,c in zip((model,reference),opts,(costs,refcosts)):
             opt.zero_grad(set_to_none=True)
             logits=m.gates[0](features).squeeze(-1)
-            routing_loss(c,logits,masks[None],count_standardized_advantage=True,efficiency_temperature=4,efficiency_normalization='sign-mass').backward()
+            routing_loss(c,logits,masks[None]).backward()
         for p,q in zip(model.parameters(),reference.parameters()):
             assert (p.grad is None)==(q.grad is None)
             if p.grad is not None:torch.testing.assert_close(p.grad,q.grad,atol=0,rtol=0)

@@ -84,6 +84,8 @@ def test_borrowed_empty_contract_uses_storage_identity_not_only_pointer():
         contract.check((torch.empty(0),))
 
 
+@pytest.mark.slow
+@pytest.mark.cpu
 def test_capture_helper_installs_borrow_guard_before_graphed_staging(monkeypatch):
     from execution.capture import capture_autograd
     monkeypatch.setattr('execution.backend_lifetime.install_backend_lifetime_guards',lambda:None)
@@ -116,6 +118,8 @@ def test_registry_and_history_do_not_retain_retired_producers():
     assert ref() is None
 
 
+@pytest.mark.slow
+@pytest.mark.cpu
 def test_dependent_retirement_and_reset_respect_live_uses(monkeypatch):
     calls=[];monkeypatch.setattr(torch.cuda,'synchronize',lambda:calls.append('sync'))
     producer=OwnedReplay(lambda x:x)
@@ -129,6 +133,8 @@ def test_dependent_retirement_and_reset_respect_live_uses(monkeypatch):
     cache.reset();assert not cache.entries and cache.demand.clock==0
 
 
+@pytest.mark.slow
+@pytest.mark.cpu
 def test_noisy_multidimensional_demand_preserves_cooldown_and_revisits(monkeypatch):
     monkeypatch.setattr(torch.cuda,'synchronize',lambda:None)
     cache=ReplayCache(2)
@@ -179,6 +185,7 @@ def test_reset_does_not_destroy_resources_needed_by_backward():
 
 @pytest.mark.compile
 @pytest.mark.skipif(not torch.cuda.is_available(),reason='CUDA replay')
+@pytest.mark.gpu_smoke
 def test_captured_borrowers_protect_retained_backward_and_reuse():
     from execution.capture import capture_autograd
     torch.manual_seed(29)

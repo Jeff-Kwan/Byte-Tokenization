@@ -40,11 +40,10 @@ def test_flush_on_error_and_compact_stats(tmp_path):
 def test_metadata_hook_preserves_math_rng_and_records_volume(tmp_path,split):
     import copy,torch
     from model.attention_hierarchy import AttentionHierarchy
-    from tests.test_multiscale_preparation import cpu_attention
+    from tests.attention_reference import cpu_attention
     torch.set_num_threads(1);torch.manual_seed(12)
-    m=cpu_attention(AttentionHierarchy((1,1),dim=8,heads=2,window=4,lambda_emit=.1,emit_penalty_power=2,
-        count_standardized_advantage=False,lambda_count_advantage=0,efficiency_normalization='mean',emission_ceiling=.5))
-    m.single_route_ntp=split;m.optimize_routes=m.deduplicate_routes=True;ref=copy.deepcopy(m)
+    m=cpu_attention(AttentionHierarchy((1,1),dim=8,heads=2,window=4,lambda_emit=.1,emission_ceiling=.5))
+    m.optimize_routes=m.deduplicate_routes=True;ref=copy.deepcopy(m)
     t=TrainingTelemetry(tmp_path/'e.jsonl',model_name='m');m.training_observer=t
     t.begin(1,[dict(batch_row=i,source_byte_offset=20*i) for i in range(2)])
     x=torch.randint(256,(2,8));a=torch.zeros(2,3,8,dtype=torch.bool);a[0,:,::2]=True;a[1]=True
@@ -59,20 +58,61 @@ def test_metadata_hook_preserves_math_rng_and_records_volume(tmp_path,split):
     assert t.summary()['actual_coarse_token_volume']=={'selected_level0':4,'reward_level0':0}
 
 
-@pytest.mark.parametrize("split,dedup",[(True,True),(True,False),(False,True),(False,False)])
-def test_multiscale_event_first_level_and_second_level(tmp_path,split,dedup):
-    import torch
-    from experiments.experiment import models
-    from tests.test_multiscale_preparation import configuration,cpu_attention
-    torch.set_num_threads(1)
-    for upper in (False,True):
-        c=configuration();c.emission_ceiling=.5;c.lambda_emit=.1;c.emit_penalty_power=2;c.single_route_ntp=split;c.deduplicate_routes=dedup
-        m=cpu_attention(next(iter(models(c,'cpu').values())));t=TrainingTelemetry(tmp_path/f'{upper}.jsonl',model_name='m',levels=2);m.training_observer=t
-        t.begin(1,[dict(batch_row=i,source_byte_offset=i*10) for i in range(2)])
-        a=torch.zeros(2,3,8,dtype=torch.bool);a[:,:,::2]=True;b=torch.zeros_like(a);b[:,:,::4]=True
-        if upper:b[1]=a[1]
-        else:a[1]=True
-        m(torch.randint(256,(2,8)),3,actions=(a,b))['loss'].backward()
-        assert t.summary()['windows_examined']==2 and t.summary()['windows_skipped']==1
-        assert t.pending[0]['first_triggering_level']==int(upper)
-        assert t.summary()['actual_coarse_token_volume']['selected_level0']==4
+
+
+@pytest.mark.slow
+def test_runtime_identity_fields_and_workspace_env_decoding(monkeypatch, tmp_path):
+    from execution import runtime_identity as identity
+    monkeypatch.setattr(identity, '_cache', None)
+    cases = ((None, 'unset', False), ('0', '0', False), ('1', '1', True),
+             ('true', 'true', True), ('false', 'false', False), ('yes', 'invalid:yes', False))
+    for raw, state, enabled in cases:
+        if raw is None:monkeypatch.delenv('TORCH_CUBLAS_WORKSPACE_CACHE', raising=False)
+        else:monkeypatch.setenv('TORCH_CUBLAS_WORKSPACE_CACHE', raw)
+        setting = identity.workspace_cache_setting()
+        assert setting['state'] == state and setting['caching_enabled'] is enabled
+        assert setting['new_explicit_workspace_path'] is (not enabled)
+    monkeypatch.delenv('TORCH_CUBLAS_WORKSPACE_CACHE', raising=False)
+    record = identity.runtime_identity(include_gpu=False, include_inductor=False, refresh=True)
+    for field in ('created_utc', 'host', 'python', 'python_executable', 'torch',
+                  'torch_git_version', 'torch_cuda', 'cudnn_version', 'triton_version',
+                  'env', 'cublas_workspace', 'backends', 'gpu', 'git'):
+        assert field in record, field
+    assert record['gpu'] == dict(available=False)
+    assert record['cublas_workspace']['state'] == 'unset'
+    assert record['git']['head']
+    assert isinstance(record['env']['TORCH_CUBLAS_WORKSPACE_CACHE'], type(None))
+    json.dumps(record)  # JSON-safe
+    directory = tmp_path / 'run'
+    identity.write_runtime_identity(directory, include_gpu=False, include_inductor=False)
+    saved = json.loads((directory / 'runtime.json').read_text())
+    assert saved['torch'] == record['torch']
+    assert saved['cublas_workspace']['state'] == 'unset'
+
+
+@pytest.mark.slow
+def test_capture_lifetime_journal_records_stream_ids_and_restores(tmp_path):
+    import execution.capture as capture
+    from torch.cuda import CUDAGraph
+    original = CUDAGraph.capture_begin
+    assert capture._JOURNAL is None and CUDAGraph.capture_begin is original
+    path = tmp_path / 'capture-lifetime.jsonl'
+    with capture.capture_lifetime_journal(path) as journal:
+        assert capture._JOURNAL is journal
+        assert CUDAGraph.capture_begin is not original  # opt-in hook installed
+        journal.record('synthetic_capture', stream=123456789, helper='forward')
+        journal.helper('helper_capture_begin', 'forward', warmup_stream=987654321)
+        with pytest.raises(RuntimeError):
+            with capture.capture_lifetime_journal(tmp_path / 'second.jsonl'):
+                pass
+    assert capture._JOURNAL is None
+    assert CUDAGraph.capture_begin is original  # fully restored
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    events = {row['event'] for row in rows}
+    assert {'journal_start', 'journal_end', 'synthetic_capture',
+            'helper_capture_begin'} <= events
+    synthetic = [row for row in rows if row['event'] == 'synthetic_capture'][0]
+    assert synthetic['stream'] == 123456789
+    helper = [row for row in rows if row['event'] == 'helper_capture_begin'][0]
+    assert helper['warmup_stream'] == 987654321 and helper['caller']
+    assert rows[0]['workspace']['new_explicit_workspace_path'] in (True, False)

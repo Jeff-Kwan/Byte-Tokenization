@@ -1,0 +1,60 @@
+"""Prepare/freeze four matched128D PG19 fusion runs; launch only with --launch."""
+import argparse
+from datetime import datetime,timezone
+import hashlib
+import json
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+
+ROOT=Path(__file__).resolve().parents[1]
+VARIANTS=('film','co-modulation','flex','film-confidence')
+
+
+def prepare(output):
+    output=output.resolve();output.mkdir(parents=True,exist_ok=False)
+    source=output/'source';source.mkdir();hashes={}
+    for directory in ('execution','model','experiments','scripts'):
+        for path in (ROOT/directory).rglob('*.py'):
+            relative=path.relative_to(ROOT);dest=source/relative
+            dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(path,dest)
+            hashes[str(relative)]=hashlib.sha256(dest.read_bytes()).hexdigest()
+    configs=output/'configs';configs.mkdir();entries=[]
+    for index,name in enumerate(VARIANTS,1):
+        c=json.loads((ROOT/f'configs/pg19-128d-fusion-{name}.json').read_text())
+        c['output']=str(output/f'{index:02d}-{name}')
+        config=configs/f'{index:02d}-{name}.json';config.write_text(json.dumps(c,indent=2)+'\n')
+        entries.append(dict(name=name,config=str(config),output=c['output'],hierarchy=True,preflight=False))
+    manifest=output/'manifest.json'
+    manifest.write_text(json.dumps(dict(source=str(source),runs=entries),indent=2)+'\n')
+    (output/'source-manifest.json').write_text(json.dumps(dict(
+        git_head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
+        files=hashes,controls='Fresh random initialization; B16/T16384/G3; one epoch; corrected bias/norm decay; NUL filter; ceiling0.5; asynchronous lightweight logging.'),indent=2)+'\n')
+    return manifest
+
+
+def launch(manifest):
+    manifest=manifest.resolve();spec=json.loads(manifest.read_text());source=Path(spec['source'])
+    session='pg19-fusion128-'+manifest.parent.name[-15:]
+    command=['env','PYTHONSAFEPATH=1','PYTHONPATH='+str(source),'CUDA_LAUNCH_BLOCKING=0',
+             str(ROOT/'.venv/bin/python'),'-u','-m','experiments.pg19_queue','queue','--manifest',str(manifest)]
+    shell=shlex.join(command)+' > '+shlex.quote(str(manifest.parent/'queue-console.log'))+' 2>&1'
+    subprocess.run(['tmux','new-session','-d','-s',session,'-c',str(ROOT),shell],check=True)
+    print('Launched tmux:',session)
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--output',type=Path)
+    p.add_argument('--manifest',type=Path,help='use an already prepared frozen queue')
+    p.add_argument('--launch',action='store_true',help='explicitly start serial training in tmux')
+    args=p.parse_args()
+    if args.manifest and args.output:p.error('choose --manifest or --output')
+    manifest=args.manifest or prepare(args.output or ROOT/'runs/pg19-16k'/('fusion128-queue-'+datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')))
+    print('Prepared manifest:',manifest.resolve())
+    if args.launch:launch(manifest)
+
+
+if __name__=='__main__':main()

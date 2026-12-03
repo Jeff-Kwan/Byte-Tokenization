@@ -65,6 +65,7 @@ def test_causality_empty_and_ablated_context():
     torch.testing.assert_close(module(fine, coarse[:, :, :0], torch.zeros_like(closed)), neutral)
 
 
+@pytest.mark.extended
 def test_fullgraph_trace_with_variable_and_empty_shapes():
     # CPU Dynamo tracing only; no GPU compilation while training is active.
     module = CoModulationFusion(4, 6)
@@ -78,17 +79,12 @@ def test_fullgraph_trace_with_variable_and_empty_shapes():
         torch.testing.assert_close(compiled(fine, coarse, closed), module(fine, coarse, closed))
 
 
-@pytest.mark.parametrize('scales', [2, 3])
-def test_model_factory_selects_both_fusion_levels(scales):
+def test_model_factory_selects_fusion():
     from experiments.experiment import models
-    config = argparse.Namespace(layers_per_scale=[[1] * scales], width=8, head_dim=4,
-        scale_widths=[8, 12, 16][:scales], scale_integration='co-modulation',
-        lambda_byte=1., lambda_route=1., pooling='projected-residual-attention',
+    config = argparse.Namespace(layers_per_scale=[[1,1]], width=8, head_dim=4,
+        coarse_width=12, scale_integration='co-modulation',
+        lambda_byte=1., lambda_route=1.,
         compile=False, fused_regions=False)
     model = next(iter(models(config, torch.device('cpu')).values()))
     assert isinstance(model.merge, CoModulationFusion)
     assert model.merge.coarse_project.in_features == 12
-    if scales == 3:
-        assert isinstance(model.middle_merge, CoModulationFusion)
-        assert model.middle_merge.coarse_project.in_features == 16
-        assert model.middle_merge.fine_project.out_features == 24

@@ -9,6 +9,18 @@ this package manages **when** to capture, serve or retire those regions. Samplin
 route equivalence, padding masks, gradient restoration, losses and credit assignment
 stay in model/training code. There is no hierarchy-specific executor to inherit.
 
+Training differentiates one selected byte route; grouped evaluation remains native.
+
+## Runtime policy
+
+Use PyTorch2.15.0+cu132 with the default disabled cuBLAS workspace cache.
+`TORCH_CUBLAS_WORKSPACE_CACHE=1` restores the legacy defect-prone stream cache;
+if inherited, override it with0 before Python starts. Installation, version-isolated
+compiler caches and environment verification are maintained in
+[the runtime guide](../docs/TORCH_215_RUNTIME.md). The migration's blocking workspace
+bug is resolved; its historical evidence is consolidated in
+[the adoption report](../docs/ADOPTION_REPORT_215.md).
+
 ## Components
 
 | Module | Responsibility |
@@ -16,14 +28,15 @@ stay in model/training code. There is no hierarchy-specific executor to inherit.
 | [spec.py](spec.py) | Explicit `Allocation`, `Resources` and metadata-only `TensorSpec` contracts |
 | [replay_policy.py](replay_policy.py) | Tensor-free repeated-demand admission and demand-aware LRU |
 | [cache.py](cache.py) | Request/serving/capture bookkeeping and completed-step replacement |
+| [compile.py](compile.py) | Context-isolated compilation of actual module methods |
 | [capture.py](capture.py) | Differentiable `capture_autograd` and no-grad `capture_forward` |
 | [lifetime.py](lifetime.py) | `OwnedReplay`, overwrite protection and autograd resource lifetime |
 | [staging.py](staging.py) | Published producer buffers, validated borrowing and binding identities |
 | [residency.py](residency.py) | Cross-cache reclamation and empirical remaining-step headroom |
 | [estimates.py](estimates.py) | Forecasting from measured allocation features |
 | [memory_metrics.py](memory_metrics.py) | Peak-stat ledger shared by calibration and reporting |
-| [backend_lifetime.py](backend_lifetime.py) | Explicit, version-checked Inductor benchmark/module ownership compatibility guards |
-| [accounting.py](accounting.py) | Legacy-shaped reward-entry footprint helper; optional, not the generic resource interface |
+| [backend_lifetime.py](backend_lifetime.py) | Explicit, version-checked Inductor benchmark/module ownership compatibility guards (audited: PyTorch 2.14, 2.15) |
+| [accounting.py](accounting.py) | Forward-entry storage and shared private-pool footprint accounting |
 
 ## Design choices to preserve
 
@@ -41,12 +54,10 @@ stay in model/training code. There is no hierarchy-specific executor to inherit.
 | Keep random draws and routing semantics in the adapter | Warmup must not consume extra policy samples or alter multiplicity/credit assignment. The execution layer does not decide which trajectories need gradients. |
 | Keep measurement overhead off steady hits | Snapshot/collection occur at calibration, admission or reclamation events. Refusal backoff avoids repeated unsuccessful work; calibration and peak reporting share a ledger. |
 
-For three scales, register more encoder/preparation/decoder regions and their
-dependencies through these same contracts. In the current fast hierarchy method,
-intermediate policy-producing regions stay differentiable across unique prefixes;
-the one-NTP/no-grad-reward split occurs only after the final gate. That split is
-a model-method choice, not a rule enforced by this package. Do not revive a
-separate stage-only replay backend for another architecture.
+Future architectures can register additional regions and dependencies through
+these contracts. The old three-scale model/adapter is removed; its redevelopment
+is deferred. Model code decides which computation remains differentiable. Do
+not revive a separate stage-only replay backend for another architecture.
 
 ## Where the surrounding scripts fit
 
@@ -55,32 +66,26 @@ Paths below are relative to the repository root.
 
 | File | Job |
 |---|---|
+| [scripts/check.py](../scripts/check.py) | Selects CPU, targeted GPU or extended controls; records duration/budget outcomes; no training launch. |
 | [experiments/experiment.py](../experiments/experiment.py) | Training/evaluation integration, optimizer/configuration and step-boundary calls; can launch real training. |
 | [experiments/backbone_graph.py](../experiments/backbone_graph.py) | Hierarchy runtime composition, selected/reward execution and coordination of level/cache boundaries. |
 | [experiments/region_graph.py](../experiments/region_graph.py) | Model-specific encoder/gate, separate pool preparation, selected decoder and result/loss region adapters. |
 | [experiments/policy_graph.py](../experiments/policy_graph.py) | Deterministic policy/layout preparation; actual random draws remain outside replay. |
-| [experiments/multiscale_graph.py](../experiments/multiscale_graph.py) | Nested selected/reward decoder adapter, multilevel capacities and pre-materialization reservations; uses the same residency/cache machinery. |
 | [experiments/residency_adapter.py](../experiments/residency_adapter.py) | Registers those caches; translates model capacity/resource layouts into generic contracts. |
 | [experiments/compiled_baseline.py](../experiments/compiled_baseline.py) | Compiles a gate-free model's whole loss; this is compilation, not a complete optimizer-step replay. |
 | [experiments/static_baseline_step.py](../experiments/static_baseline_step.py) | Fixed-shape baseline replay including backward and fused capturable AdamW; restores warmup/capture state and keeps LR device storage stable. Separate from dynamic hierarchy region orchestration. |
 | [experiments/hierarchy_readiness.py](../experiments/hierarchy_readiness.py) | `runtime(model, config)` factory plus `config`, `preflight`, `shape-shift`, `profile` commands. Pass `--config` for the intended architecture; its default is an older narrow preset. |
-| [experiments/multiscale_readiness.py](../experiments/multiscale_readiness.py) | Three-scale `preflight`/`profile` using an explicit config; includes empty-upper-tier coverage. |
-| [experiments/check_residency_shift.py](../experiments/check_residency_shift.py) | Two-scale noisy20%→2%→30% forced-route stress; `--dense` instead runs warmed60%. Uses real configured optimizer updates and training bytes, not a full epoch. |
+| [scripts/development/check_residency_shift.py](../scripts/development/check_residency_shift.py) | Two-scale noisy20%→2%→30% forced-route stress; `--dense` instead runs warmed60%. Uses real configured optimizer updates and training bytes, not a full epoch. |
 | [experiments/profile_global_middle.py](../experiments/profile_global_middle.py) | Random-init baseline/hierarchy timing, utilization and trace comparison with global middle attention (`--width`); LR0 optimizer work, not fitting. Builds its own preset rather than consuming arbitrary configs. |
-| [experiments/profile_pool_training.py](../experiments/profile_pool_training.py) | G3/G5 channel/Flex comparison on fixed checkpoint-derived presets, LR0. Depends on historical run paths; not the generic architecture profiler. |
-| [experiments/report_multiscale_readiness.py](../experiments/report_multiscale_readiness.py) | Reads diagnostic reports into a summary; no GPU work. Its report labels assume the prepared narrow three-scale preset. |
 | [experiments/pg19_queue.py](../experiments/pg19_queue.py) | **Launches full training** from explicit manifests/configs in isolated serial workers; advisory hierarchy preflight, then advances after failures. Not a replay verification command. |
 | [experiments/train_with_diagnostics.py](../experiments/train_with_diagnostics.py) | **Launches training**, optionally after exact-config advisory preflight, with bounded CPU region journals, batch offsets, kernel lifetime tracing and rolling optimizer/RNG state at the normal checkpoint cadence. Opt-in diagnostic run, not the default trainer. |
 | [experiments/training_telemetry.py](../experiments/training_telemetry.py) | CPU counters, compact regular reports and buffered ceiling-only events; consumes existing host metadata, performs no CUDA work. |
 | [experiments/trace_kernel_lifetime.py](../experiments/trace_kernel_lifetime.py) | Diagnostic context recording backend kernel load/close identities without retaining owners or adding GPU work. It does not by itself identify an asynchronously failing kernel. |
 
-The convenience wrappers
+The convenience wrapper
 [check-pg19-hierarchy-readiness.sh](../experiments/check-pg19-hierarchy-readiness.sh)
-and [check-pg19-multiscale.sh](../experiments/check-pg19-multiscale.sh) queue
-diagnostics, not full training. They contain historical preset/run assumptions;
-the multiscale wrapper also waits for a named protected run's successful
-training/validation. Prefer the explicit Python commands/configs above for new
-architectures. Diagnostics execute optimizer kernels and some perform real
+queues diagnostics, not full training. It contains historical preset assumptions;
+prefer explicit Python commands/configs for new architectures. Diagnostics execute optimizer kernels and some perform real
 updates on disposable models; do not overlap independent GPU jobs and treat
 their timings as isolated measurements. Keep reports/datasets out of Git.
 
@@ -297,7 +302,7 @@ captured RNG/semantics have been deliberately implemented and verified.
 
 CUDA model construction and both capture helpers install
 `install_backend_lifetime_guards()` idempotently. Independent adapters compiling
-before capture should call it before compilation too. The audited Torch2.14
+before capture should call it before compilation too. The audited Torch 2.14/2.15
 guards give benchmarks private module owners, preserve native module caches during
 benchmark cleanup, and protect winning/aliased static kernel owners during
 autotune cleanup. Fast launchers, compilation, autotuning and replay remain
@@ -337,13 +342,12 @@ proof. Useful controls:
   complete-step planning, refusal backoff and physical-release reproductions.
 - [test_residency_cuda.py](../tests/test_residency_cuda.py): architecture-independent
   exact FP32 own-gradient/AdamW control with shape changes and reclamation.
-- [test_execution_equivalence.py](../tests/test_execution_equivalence.py): existing
+- [optimizer_pressure.py](../scripts/development/optimizer_pressure.py): existing
   model adapters, actual BF16 gradients/updates and empty-stage transitions.
 
-CUDA/compile-marked checks require `pytest -o addopts= ...`; the default test
-selection excludes them. Existing model adapters illustrate integration; they
-are consumers of this package, not prerequisites for using it. Historical
-measurements are preserved in [the documentation archive](../archive/docs/2026-12-02-cleanup/README.md).
+Default controls run CPU contracts only; CUDA/compiler integration is explicitly
+selected as described below. Existing model adapters illustrate integration; they
+are consumers of this package, not prerequisites for using it.
 
 ## Compilation and baseline integration
 
@@ -366,7 +370,7 @@ computation; no-grad reward routes still execute pooling, coarse processing,
 fusion, byte decoding and prediction. A high replay hit rate cannot eliminate
 that necessary extra GPU work.
 
-`model/fused_regions.py` isolates native RMSNorm/MLP compilation by stable semantic
+`execution/compile.py` isolates actual module-method compilation by stable semantic
 signature, with a **distinct Python code object** per context. Several wrappers
 around one code object still share Dynamo's variant limit. Keep sequence lengths
 dynamic within a context, distinguishing zero/one specialization categories;
@@ -380,11 +384,14 @@ resources for every captured shape, not just the module's latest buffers.
 ## Scheduling and physical-memory details
 
 The active scheduler is `bucket`; retired retained/coverage policies are rejected.
-Byte encoder/preparation/layout use two-hit admission; intermediate policy,
-selected/nested and joint-result regions normally use four requests in32 calls,
-with64-call cooldown. Overrides must be validated and propagated to nested
-adapters. Observe requested demand before compatible selection and apply any
+Byte encoder/preparation/layout use two-hit admission; selected and joint-result
+regions normally use four requests in32 calls, with64-call cooldown. Reward
+admission overrides are validated before model setup. Observe requested demand before compatible selection and apply any
 adapter-only capture veto **before resolution**, preserving compatible service.
+A late byte-budget refusal also reselects compatible service; if that entry was
+lost, it replans native headroom before staging. Previously that path could drop
+a usable replay and bypass fallback planning. This was an execution/coverage
+defect; no invalid historical model evaluation has been demonstrated.
 A local count replacement is pending until the completed optimizer boundary;
 shared pressure can retire demonstrably idle owners earlier. Neither mechanism
 permits destruction of current-step or retained-backward resources.
@@ -421,204 +428,296 @@ configured budget, consume its result into independently owned costs and discard
 it safely. Cooldown allows future attempts; do not turn one refusal into a
 permanent shape blacklist or an arbitrary hardware-fraction ceiling.
 
-## Measurement evidence and limits
+## Fast controls and acceptance
 
-RTX5090, Torch2.14.1+cu132, BF16, CPU threads1. These are historical isolated
-measurements, not guarantees for a changing policy or the latest diagnostic run:
+Compile actual module methods rather than maintaining separate optimized
+equations. Applicable correctness checks precede any timing. Current verification
+and its limits are recorded below.
 
-| Control | Result | Interpretation |
-|---|---|---|
-| Width256 two-scale extraction; B16×16k/G3,320 warmup +500 LR0 optimizer steps |92.56→92.64ms;16.178GiB reserved unchanged | Extraction preserved measured speed/memory; no demonstrated speedup. |
-| Width128 current versus earlier random-init profile, same B/context/G |50.439→44.554ms; current98.756% GPU utilization,10.301GiB reserved | Separate passes, not interleaved repetitions or attribution to one change. |
-| Width256 noisy20%→2%→30%,832 real optimizer steps | Passed;29.904GiB maximum reserved;8/8 selected/reward captures,27 shared-pressure retirements | Includes compilation/calibration/adaptation, not a steady throughput benchmark. Final replay coverage was reduced by reclamation. |
-| Width256 warm20% then80 steps near60% | Passed;24.996GiB reserved in dense hold | Advisory capacity check for that history only. |
+Routine changes use focused CPU controls (target≤60s including startup).
+Tiny native CUDA graph programs cover capture, backward ownership and AdamW
+without Inductor/Flex compiler builds; the measured execution group takes about
+14s. Compiler and model integration checks, full-size shape stress, expanded
+widths and sanitizer are **development-only tools**, explicitly
+selected when investigating or developing those paths. They are not standard
+training, commit, release or small-edit acceptance gates. Existing coverage
+remains available rather than silently removed.
 
-FP32 two-region scheduling control has bitwise-equal own gradients and AdamW
-updates/moments through shape changes and pressure retirement. Actual two-/three-
-scale BF16 checks preserve `grad=None` and step counters, but are numerical,
-not bitwise equality. Worst gate/pool gradient relative L2 differences in the
-shared-residency controls were0.731%/0.549%; first-step near-zero gradient/sign
-changes produced pool update differences up to6.86% and absolute parameter
-changes up to2e-4 at LR1e-4. Matched-gradient AdamW tests isolate optimizer
-execution and must not be presented as own-gradient equivalence. Long independent
-BF16 rollouts can diverge and sample different routes despite identical RNG.
+```bash
+# Ordinary CPU/default: no CUDA initialization or new compiler builds.
+.venv/bin/python -m scripts.check
+# Tiny native CUDA ownership/capture contracts, if affected by the change.
+.venv/bin/python -m scripts.check gpu execution
+# Development only: inspect a broader subsystem (may compile and take minutes).
+.venv/bin/python -m scripts.check extended hierarchy
+# Preview the exact selection before opting into a costly check.
+.venv/bin/python -m scripts.check extended fusion --list
+```
 
-Measure warmed end-to-end wall time, median/P95, utilization, peak reserved memory,
-actual requested/served capacities, captures/evictions and total adaptation time.
-Profiler traces perturb execution; kernel-name bins mix fused work and are not
-independent removable costs. CUDA event waits include queued GPU work. Explicit
-copies exclude gather/index traffic; pool-attention kernels exclude shared K/V
-preparation. Keep cold compilation separate and never infer total speed from
-replay medians alone. No new GPU measurements were made during documentation cleanup.
+Groups are `execution`, `backend`, `baseline`, `routing`, `pooling`, `fusion`,
+`hierarchy`, `global`, `data` and `all`. A subsystem may have no quick GPU tests;
+the runner reports `unavailable`, with nonzero exit, rather than a pass. JUnit
+artifacts record executed, passed, failed and skipped counts, including CUDA
+coverage. All-skipped CUDA coverage stays unavailable even if accompanying CPU
+controls pass. Missing successful-run coverage reports are errors too.
 
-## CUDA failure diagnostics
+Logs/results live in ignored `runs/checks/`. CPU timing has a60s budget and a
+targeted GPU invocation a180s upper budget; that budget is not a request to add
+compiler work to quick checks. `all` is an explicit aggregate. Budget misses
+return nonzero after selected assertions finish; checks are not interrupted or
+skipped to meet the timer. `--prewarm` and `--cold` remain opt-in development
+measurement aids; neither is part of the routine workflow. Shared caches are
+never automatically labeled warm.
 
-The128D lambda0.1 error700 cause remains unresolved. Confirmed ownership,
-borrowing, microbatch-lifetime, forecast and adapter-veto bugs were fixed, but no
-failure-before/fix-after reproduction tied them to that training fault. The
-step9,777 retry followed an all-NUL16k window with nearly full emission; this
-is a trigger candidate, not proof of data corruption or a kernel defect.
-Replaying9,001–9,777 from model/optimizer/RNG and recorded inputs passed; graph
-residency/timing were rebuilt. The saved dense reward forward passed memcheck
-with0 errors, without the historical live selected-autograd/cache overlap.
-See the [archived audit](../archive/docs/2026-12-02-cleanup/CUDA_MEMORY_AUDIT.md)
-for controls, affected results and uncertainty. Keep actual progress in run
-status/logs rather than a documentation snapshot.
+The runner serializes GPU checks using `/tmp/byte-gpu.lock`, reporting lock wait
+separately from test duration. Do not externally wrap it in another flock of that
+same lock. Runtime identity and cache state are recorded in its report.
+`.venv/bin/python -m pytest -m compile` remains a development-only full compiler
+matrix. Documentation-only edits need reference checks rather than GPU controls.
 
-`train_with_diagnostics --synchronize-regions --trace-window-lengths` launches an
-opt-in training run with an upstream fence before selected, then fences after
-selected, reward, backward and optimizer. A backward-post fence also includes
-intervening result work; sanitizer is needed for kernel attribution. These flags
-change timing. Per-batch counts cover every window/trajectory and requested/served
-padding, not merely batch mean emission. Count copies reuse the existing metadata
-event. Rolling optimizer/RNG state follows normal first/1,000/final checkpoints;
-CPU-only failure reporting makes no CUDA queries after an error.
+Final CPU control pass:242 passed,3 skipped,113 deselected in16.14s pytest /
+22.28s total process wall, including startup/collection. GPU ownership/reclamation
+controls:2 passed in7.65s pytest /14.09s process wall after explicitly recorded
+prewarming. Artifacts: `runs/checks/20261203T023230.878225Z-cpu-all/` and
+`runs/checks/20261203T015031.327499Z-gpu-execution/`. GPU lock waiting is separate.
+The global-block smoke passed in115.20s pytest /124.71s process wall without an
+explicit prewarm (shared-cache warmth was not certified), below180s. It compares
+input/parameter gradients and own-gradient AdamW states across128→256→128 byte
+lengths; report `runs/checks/20261203T015449.484599Z-gpu-global/`.
 
-`replay_training_checkpoint.py` restores model/AdamW/RNG and recorded batches;
-`check_replay_region.py` runs a saved region with stage fences under Compute
-Sanitizer. These are diagnostics, not full-state CUDA cache restoration. Preserve
-failed-run evidence. A failed full-model graph-liveness experiment that requested
-64GiB through a dense fallback is invalid evidence about production memory use.
-The corrected per-window emission penalty is a separate methodology change,
-not a demonstrated repair for the CUDA fault.
+Policy sampled/known/threshold capture passed (3 captures, RNG and gradients
+preserved). The extended pipeline/reward controls also passed:3 tests in559.71s,
+including cold compilation, demonstrating multiple nonempty capacities, encoder/
+preparation retirement, reward replay and numerical checks. Their detailed scope
+and commands are in `runs/execution215-redevelopment/admission-controls.json`.
+The pipeline test's matched-gradient optimizer isolation is supplemented by
+own-gradient controls; do not describe it alone as own-gradient equivalence.
 
+For a small edit, select the affected short controls. When developing a new
+compiler or integration path, use the relevant opt-in controls for the behavior
+being changed; do not make a broad suite a standing gate. A passing component
+check does not establish coverage of untested pipeline paths.
 
-Optimizer integration note: `make_optimizer` now splits LR groups to exclude
-bias/norm decay while preserving gate-output overrides. Static baseline replay
-already consumes every optimizer group; keep each group's LR storage stable.
-Independent per-scale emission penalties are model/loss code, not scheduler
-behavior. Existing frozen processes retain their original objective and groups;
-old optimizer state cannot be loaded directly into the new group layout.
+Test with fixed input/action tensors so numerical differences do not change the
+workload. Require actual capture, compatible serving, rejection, replacement and
+revisit coverage. Production repeated-demand/cooldown settings stay intact; compact
+fixtures may explicitly shorten cooldown to exercise transitions. Do not advance
+obsolete adapter counters and assume the shared scheduler observed demand.
 
+Compare losses, input/parameter gradients and each module's error, especially
+gates/pooling. Own-gradient AdamW updates, moments, counters and exact grad=None
+patterns are acceptance controls. Matched-gradient AdamW isolates optimizer
+execution and is supplementary, not own-gradient equivalence. FP32 controls can
+be exact where operations/order match; BF16 numerical tolerances must be explicit.
+Independent long BF16 runs can sample different routes despite identical RNG.
 
-## Fusion compilation and replay controls (2026-12-02)
+When a runtime change needs performance evidence, use **one representative
+comparison** of the changed operation or workload against its current reference.
+Choose only enough warmup and measured steps to answer that question, and record
+cold compilation/capture separately. Report end-to-end timing and relevant memory,
+capacity and replay counters; disclose uncertainty and memory tradeoffs. There is
+no blanket paired-run/500-step requirement, architecture sweep or automatic repeat.
+Revisit an inconclusive result only when the decision requires it. GPU utilization
+is diagnostic rather than a99% gate. No routine check launches a training epoch.
 
-FiLM and co-modulation compile their complete arithmetic through `_CompiledRegion`.
-Slot-Flex now compiles preparation (norms/projections, padded K/V, patch prefix and
-sparse metadata) and output projection/residual in the same context-isolated
-infrastructure. Fine queries project before route broadcast, coarse slots before
-byte alignment. Flex attention retains its own context-isolated compiler;
-BlockMask assembly remains outside arithmetic compilation. Enclosing selected
-and reward graphs replay all these operations through the same scheduler and
-ownership rules. The model compile setting controls fusion arithmetic. No new
-replay backend, lifetime cap, batch/G reduction or optimizer substitution is used.
+## Replay efficiency on 2.15
 
-Slot-Flex inherits the fine decoder head count at each fusion level; no independent
-model-level fusion-head default exists. Current four-head128D/256D backbones use
-four fusion heads. Direct single-head fusion remains single-head. Checkpoint
-parameter shapes are unchanged by head count, but attention partitioning changes;
-comparisons to older two-head fusions must identify this architectural difference.
+The completed 128D FiLM/co-modulation/Flex epochs retained selected replay hit rates
+of 98.16/94.48/94.22% and reward replay rates of 98.29/93.93/93.11%. Capture counts
+and useful/padded volume varied substantially; see the
+[raw-derived historical table](../docs/ADOPTION_REPORT_215.md). High hit rate alone
+does not show that padding, capture churn or host dispatch is efficient.
 
-`tests/test_fusion_execution.py` covers128D and256D FiLM/co-modulation/four-head
-Flex with native references, BF16 forward, input/parameter gradients, own-gradient
-AdamW updates/moments, matching grad=None, changed masks under replay, capacity
-and byte-length growth/shrink/revisit, empty coarse states and no-grad BF16 reward
-replay. Each optimizer comparison starts from matched weights/moments. All six
-target configurations passed across focused runs. Worst per-tensor gradient /
-moment relative L2 errors: FiLM2.213%/1.850%, co-modulation2.255%/2.113%,
-four-head Flex1.491%/1.358%. Parameter absolute differences are checked within
-2.1e-4 at LR1e-4; these are BF16 numerical controls, not bitwise equivalence.
-The15 CPU checks also cover causal formulas, unequal widths, sparse metadata
-coverage and inherited heads at both levels; three CUDA cases were skipped in
-that CPU-only pass. No full-model training/capacity or scheduling benchmark is
-implied by these fusion-only controls.
+### Native graph trees: bounded feasibility decision
 
-Short isolated GPU-event comparison: RTX5090, BF16, width128, fine length16k,
-coarse capacity5120, synthetic25% boundaries, selected B16 forward/backward and
-reward B32 no-grad forward;10 warmed replays followed by30 measured. No optimizer
-work or training. All rows use CUDA replay; the Flex control leaves only its
-surrounding arithmetic uncompiled (attention remains compiled).
+Retain explicit managed capture for the dynamic hierarchy. Native 2.15 trees have
+useful shared-pool and liveness handling, but their installed interfaces do not
+supply the per-region retirement contract needed by our residency manager.
+A tiny correct native-tree replay does not establish that integration.
 
-| Fusion | Selected F+B ms | Reward forward ms |
-|---|---:|---:|
-| FiLM compiled |2.748|0.614|
-| Co-modulation compiled |3.469|1.134|
-| Four-head Flex, uncompiled arithmetic |7.643|5.400|
-| Four-head Flex, compiled arithmetic |6.989|4.087|
+In the installed `torch/_inductor/cudagraph_trees.py`, one manager serves each
+device (lines 220–239), retaining roots/functions (2437–2440) in one shared pool
+(2467–2476). The dynamic-shape callable cache inserts at 533; recordings append
+roots/children at 2917–2920. No per-shape/function eviction interface is present.
+`remove_node_cached_tensors` (1994–2005) drops output references, not graph
+registrations. `shutdown` (2864–2883) destroys all nodes, and
+`reset_cudagraph_trees` (372–393) resets manager containers rather than one
+eligible idle dependency closure. Live-storage inventory (3472–3479) covers only
+the current path, explicitly excluding earlier paths.
 
-Flex improves8.6%/24.3% respectively, while selected live reserved memory grows
-2.043→2.354GiB; reward live reserve falls2.080→1.900GiB. These are allocator
-reserves after warmup, not full-model peaks. Setup/compile is excluded, clocks
-unlocked, one short pass per mode, and allocator/compiler history is shared by
-serial cases. They establish a local measured tradeoff, not training throughput,
-GPU utilization or matched model quality. Raw controls, hashes and benchmark
-source: ignored `runs/fusion-readiness-20261202/`. No training was launched.
+Public `torch.compiler.cudagraph_mark_step_begin()` advances generation; it is
+not a reclamation API. It overrides the normal pending-backward generation
+restriction (tree manager 3070–3077), so do not mark a new step between selected
+forward and its backward. A finite dynamic-shape capture limit runs later shapes
+eagerly (488–506), rather than evicting and adapting; it is not our solution.
+These are source/API findings, not new GPU measurements or proof of a native
+backend defect. Native trees remain plausible for the fixed whole baseline step
+or a self-contained bounded workload. Larger compiled deterministic regions can
+still use our current ownership, admission and complete-step headroom contracts.
 
+The private Inductor guards remain independently justified on the installed 2.15:
+benchmark cleanup still removes global code-cache modules, and loser-launcher
+cleanup can close an aliased winner owner. Nine focused CPU controls passed on the installed 2.15 in 1.26s during this cleanup;
+they unwrap real installed methods and reproduce both contracts. The existing GPU
+control tests an actual compiled
+kernel's capture/cleanup lifecycle. The cuBLAS upgrade does not remove these
+separate ownership assumptions. Re-review each patch against installed source
+and its focused reproduction before deleting it.
 
-Fusion scaling extension: the same warmed GPU-event protocol also completed
-fine/coarse128/128,256/256,128/256,512/512 and512/256 (all four heads). Selected
-B16 F+B at512/512 costs12.88/18.00/36.30ms for FiLM/co-modulation/Flex; reward B32
-forward costs2.80/5.97/19.29ms. Warmed reserved memory is4.62/4.94/8.98GiB selected
-and2.93/3.46/6.90GiB reward, including inputs and graph buffers. At512/256 selected
-times become11.54/16.64/35.69ms: projected fine-width work dominates much of Flex.
-The full runtime/VRAM matrices and caveats are in ignored
-`runs/fusion-readiness-20261202/SCALING.md` and `scaling.json`. These are module
-scaling measurements, not512D own-gradient optimizer equivalence or full-model
-capacity claims. No training was launched.
+## One authoritative implementation
 
+`execution.compile.CompiledMethod` compiles an actual model method. Eager,
+compiled and replayed execution use the same norm, projection, activation,
+attention, pooling, fusion and loss modules. Dynamic mask/RoPE preparation,
+staging, ownership and scheduling remain outside mathematical methods. Parameter
+identities, checkpoint keys and optimizer groups are preserved.
 
-The training compute ceiling is model policy, not cache admission. Current PG19
-presets choose50%; it is adjustable/disableable. Per-window rejected route groups
-are filtered **before** decoder adapters/capture, leaving other batch windows
-active. The percentage is computed alongside routing layout; rejection flags
-share its existing metadata transfer. Rejected masks are zeroed only for execution
-layout, with original samples retained for reporting/direct penalties. All-accepted
-steps retain loss replay. Mixed rejection assembles the masked loss natively;
-selected/reward replay still serves accepted rows. Unknown shapes, padding and
-retained pools remain subject to normal shared headroom planning. Shared pool
-preparation may already have run before rejection is known. Current tests cover
-mixed and all-rejected groups, original batch loss weighting and gradient flow.
+Blocks call their real attention/norm/MLP modules. Pooling preserves shared K/V
+preparation and endpoint-first indexing. Fusion preserves coarse projections once
+per patch and fine projections before route expansion. The byte objective applies
+the configured norm/readout and FP32 CE once, with the original target shifting.
+There is no second weight-based transformer/head formula or separate routing cache.
 
-Ceiling verification:32 focused CPU checks passed (including two-/three-scale
-mixed rejection and all-rejected cases);7 trainer/diagnostic/protocol checks also
-passed. The7 dedicated CPU ceiling/filter cases additionally compare actual
-own-gradient AdamW updates/moments. One CUDA control passed with the128D
-architecture at B2/T256/G3 across accepted, mixed, all-rejected and revisit
-phases, exercising selected replay and comparing native/replay losses and
-parameter gradients. Its286s elapsed included cold compilation, not a throughput
-measurement. Three-scale ceiling behavior has CPU controls; no new full-size
-capacity/profile or training run was launched for this change.
+For example, replace `block.mlp[1]` with `nn.GELU()` or replace a norm/projection:
+compilation traces that actual module and may recompile. No parallel formula or
+architecture eligibility list needs changing. To compile another module method:
 
+```python
+from execution.compile import CompiledMethod
+compiler = CompiledMethod('compute')
+eager = region.compute(x)
+compiled = compiler(region, x)  # same method and original parameters
+```
+
+Final quick CPU controls:276 passed,3 skipped in22.85s including startup.
+Focused CPU eager-backend compiler checks verify actual module changes and input/
+parameter gradients. The earlier5.96s public-Flash replay check exercised native
+capture only, not compiled execution. Its replacement enables production
+whole-block Inductor compilation, asserts the compiler was invoked, and covers
+reuse plus8→12→8 token shapes. This is a focused development check, not a routine
+native-only smoke control. Its production-Inductor output/input-gradient/parameter-
+gradient and reuse/shape assertions passed in36.76s. The45s command cap expired
+after pytest printed its passing summary, during process teardown (exit124);
+this is an assertion pass, not a clean completed-process pass. No retry or full
+suite was run. The GPU runner counts executed/skipped coverage;
+all-skipped GPU controls return `unavailable`, never pass.
+
+Full-size Inductor/captured hierarchy combinations after this final refactor
+remain **untested**, as requested. The long development optimizer test was stopped
+after two three-scale comparisons; it is not a full-suite pass. Earlier performance
+measurements were accepted and benchmarking stopped; their historical record is
+in [ADOPTION_REPORT_215.md](../docs/ADOPTION_REPORT_215.md). Those measurements do
+not certify the final authoritative-method refactor. No training was launched.
+
+## Diagnostic tools
+
+Normal training is asynchronous. Opt-in `train_with_diagnostics` can launch fitting;
+its `--synchronize-regions`, `--sync-replay-backward`, `--trace-replay`,
+`--trace-window-lengths`, `--trace-capture-lifetime` and recovery features change
+execution/recording costs and are not ordinary defaults. The capture journal
+records graph/stream/pool identities through weak references. Phase host returns
+do not prove GPU completion unless an explicit fence completed.
+
+`replay_training_checkpoint` restores weights, optimizer, RNG and recorded input
+identity; it rebuilds CUDA graph residency, addresses and compiler state. Its
+`--snapshot-from` and the selected/preparation region checkers narrow new faults,
+but a passing reconstructed replay does not reproduce the original process history.
+`preparation_staging_diagnostics` splits cotangent copies from backward replay;
+workspace/fusion probes and sanitizer remain opt-in historical regression tools.
+Preserve failure evidence and report partial/interrupted tests accurately. The
+settled 2.14 investigation is not a mandate for repeated full diagnostic runs.
 
 ## Lean training metrics
 
-Normal training uses asynchronous execution, logs every200 steps plus first/final,
-and keeps the existing1,000-step rolling checkpoint cadence. It does not enable
-phase fences, per-batch full token journals, tensor-pointer/kernel lifetime traces,
-or optimizer/RNG diagnostic checkpoints. Use `experiments.train_with_diagnostics`
-explicitly for those investigations; its synchronization and detailed window
-journals remain separate opt-in flags. `--detailed-replay-logging` restores full
-residency/scheduler log detail when needed.
+Normal logging is every 200 steps plus first/final; rolling checkpoints remain
+every 1000. Keep byte NLL, emission rate, predicted mean probability and host-wall
+ms/step from the logging interval. Compact replay hit/capture/eviction counters,
+actual-versus-served coarse-token volume and cumulative ceiling skips reuse the
+existing bounded routing metadata transfer. No extra item(), per-step snapshot,
+phase fence, full probability transfer or kernel/pointer journal belongs on hits.
 
-Regular logs retain byte NLL, emission rate, predicted mean probability, host-wall
-ms/step over the logging interval, and compact replay hit/capture/eviction counters.
-The fast hierarchy's existing routing metadata transfer also carries bounded B×G
-integer counts; CPU aggregation records true per-row coarse-token volume versus
-actual served/padded capacity. Compatible larger graphs are charged their served
-capacity. Historical `logical_token_slots` counters use batch maxima; use the new
-actual-volume fields for actual per-sequence tokens. No new probability-array
-transfer, .item(), phase synchronization or telemetry memory snapshot is added.
-Functional residency calibration/accounting remains enabled.
+`ceiling_events.jsonl` receives buffered skip events only: step, source offset/book,
+original row, first triggering level, sampled G-route counts and eligible counts.
+A window occurrence counts once across routes/levels; distinct source windows are
+reported separately. Flush at regular logs/final/CPU-only exception handling.
+`training-summary.json` retains final counters before validation clears runtime.
+The ceiling is model policy, not cache admission: accepted rows keep their normal
+loss weighting, rejected groups keep their probability penalty, and normal
+residency planning still applies to remaining work. Shared preparation may have
+run before rejection is known.
 
-Cumulative ceiling fields include windows examined/skipped, skip percentage,
-batches with a skip and trigger counts by emission level. Each window occurrence
-is counted once overall across its trajectories/levels. Distinct source-window
-count is reported separately. Metadata coverage and per-level observed-window
-counts make unsupported/non-fast diagnostic paths visible rather than presenting
-an unobserved zero as a measured result.
+Read replay counters by region: selected/reward `hits` exclude the first execution
+of a newly captured entry; reward `replays` includes it. Upstream/layout/result
+hits include that execution. Capture counters are cumulative, not the current
+resident graph count. Use before/after deltas and served-token volumes when
+comparing coverage; do not infer it from the number of resident shapes alone.
 
-`ceiling_events.jsonl` receives **only skips**: step, original batch row, source
-byte offset, book index, first triggering level and sampled G-route counts with
-eligible counts. Events remain buffered until a regular logging boundary/final
-flush, with CPU-only flush on exceptions. Normal batches produce no event rows.
-`training-summary.json` retains final cumulative counters and compact replay
-statistics before validation/runtime clearing. Existing full diagnostics remain
-available without changing the50% per-window ceiling semantics.
+## Simplified native controls and fusion authority
 
-Lightweight-telemetry checks passed:31 focused CPU checks, plus8 expanded
-telemetry cases covering native/fast two-/three-scale paths and dedup on/off.
-One CUDA replay check passed in82.83s including compilation, with exact expected
-cumulative skip counts and buffered events across accepted/mixed/all-rejected
-windows. CPU controls verify unchanged RNG, losses and gradients, exception flush,
-source/book identity, first-trigger attribution and compact reports. No throughput
-benchmark or full training was launched for the telemetry change.
+Reward restoration now builds a compact route-to-reward index map and uses native
+compiled gathers/where. There is no separate Triton reward-restore kernel. One
+B16/G3/T16384 control with32 reward rows preserved exact float bits, including
+NaN payloads and signed zero. Captured replay averaged29.01 microseconds versus
+30.20 for the old custom kernel; native setup took7.94s. This one short case
+supports removing the custom kernel without a measured regression; it is not an
+end-to-end training speed claim. Evidence: ignored
+`runs/torch215-simplification-20261203/restore-micro.json`.
+
+FiLM/co-modulation fuse through their actual module methods; slot fusion's native
+and Flex paths share its actual preparation and output modules. Compilers trace
+those methods instead of reconstructing equations from weight tensors. This
+preserves each norm's own epsilon, activation/projection configuration, parameter
+names and identities. Coarse projections still run once per patch, fine queries
+project before route expansion, and sparse metadata remains outside attention
+compilation. Focused CPU formulas, gradients, configuration mutations and small
+`backend='eager'` tracing controls passed; no new CUDA/Inductor equivalence is
+claimed for this subsequent refactor.
+
+The opt-in backward diagnostic uses public autograd Node pre/post hooks rather
+than traversing generated callable closures or replacing generated backward
+methods. Snapshots still receive incoming gradients and region/owner labels;
+pre/post fences preserve GPU interval localization. A host exception inside the
+node can leave an unmatched begin record because post-hooks do not run after
+such exceptions; the outer training diagnostic retains its traceback.
+
+That diagnostic also requests2.15 `enable_annotations=True` when
+`torch.cuda.graph_annotations.is_available()` succeeds, recording support
+explicitly. Capture scopes use the module's region name. Plain CPU annotation
+metadata is saved at capture completion, before retirement removes entries from
+the native live view, and exported beside the node journal as
+`.annotations.json`. Availability failure is recorded and fencing still works;
+normal training enables neither hooks nor annotations. Capture lifetime journals
+remain independent and unchanged.
+
+
+Large workspace, ownership, sparse-mask/sanitizer, optimizer-pressure and variable-
+shape reproducers now live in [scripts/development](../scripts/development/README.md).
+They are excluded from routine collection and subsystem selections. Duplicate GPU
+compiler variants and historical experiment-report checks were removed; current
+mathematical and execution-contract controls remain.
+
+
+## Clean module boundaries
+
+Model modules own every equation. `execution/compile.py` traces their actual
+methods. `Allocation` describes capacity/semantic requests; `Resources` declares
+ownership and dependencies. `TrainingEntry` and `ForwardEntry` in
+`execution/regions.py` name captured owners, staging buffers, outputs and retained
+resources. Forward-only adapters use the same capture/staging implementation;
+borrowed-input validation precedes all writes, including custom padding writers.
+Cache footprint accounting deduplicates static storage and private pool IDs.
+Sampling, prefix deduplication and credit assignment remain in the model.
+
+Training entrypoints use `experiments/config.py` for CLI/JSON defaults and reject
+unknown fields. `experiment.py` orchestrates training; `data.py`, `model_factory.py`,
+`optimizer.py`, `metrics.py`, `scoring.py` and `evaluation.py` own their respective
+jobs. Its old helper imports remain available to analysis clients. Resource scopes
+close input staging and replay runtimes after failures as well as successful runs.
+Profilers construct architectures through the same factory and configuration.
+
+Focused tests use explicit CPU/GPU/extended markers. Historical crash reproducers
+are opt-in in `scripts/development`; they never run during ordinary training.
+The disposable cleanup verification suite is created outside the repository,
+executed once, then deleted; only its non-executable coverage report is retained.
+
+Cleanup and completed one-time verification: [report](../docs/CLEANUP_VERIFICATION.md). Fusion choices are components, not separate model adoption gates.

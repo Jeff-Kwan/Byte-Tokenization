@@ -31,7 +31,8 @@ def build_config(kind, width=128):
     c.scale_integration = 'film'
     c.pooling = 'mean-query-flex'
     c.coarse_width = None
-    c.coarse_mixer = 'swa'
+    c.coarse_mixer = 'swa' if kind == 'baseline' else 'global-rope'
+    c.layer_mixers = ['swa','global-rope','global-rope','swa'] if kind == 'baseline' else None
     c.layers_per_scale = [[4]] if kind == 'baseline' else [[1, 2]]
     c.layer_widths = [width] * 4 if kind == 'baseline' else None
     c.post_fine_layers = 0 if kind == 'baseline' else 1
@@ -41,15 +42,6 @@ def build_config(kind, width=128):
 
 def build_model(c, kind, device):
     _, model = next(iter(models(c, device).items()))
-    middle = list(model.stages[0])[1:3] if kind == 'baseline' else list(model.stages[1])
-    assert len(middle) == 2
-    for block in middle:
-        old = block.attention
-        with torch.random.fork_rng(devices=[]):
-            attention = GlobalAttention(c.width, 4, 'rope', backend='flash').to(device)
-        attention.qkv.load_state_dict(old.qkv.state_dict())
-        attention.out.load_state_dict(old.out.state_dict())
-        block.attention = attention
     return model.train()
 
 
@@ -59,7 +51,6 @@ def main():
     p.add_argument('--check', choices=['profile', 'preflight'], default='profile')
     p.add_argument('--output', required=True)
     p.add_argument('--width', type=int, default=128)
-    p.add_argument('--legacy-execution',action='store_true',help='matched control before preparation/block compilation and borrowed replay inputs')
     p.add_argument('--stress-after',action='store_true',help='after timing, advisory 60%/10%/60% replay stress with warmed buffers')
     p.add_argument('--stress-rate', type=float, default=.6,
                    help='advisory preflight emission rate; 1 also tests near-full distinct routes')
@@ -76,10 +67,6 @@ def main():
         torch.set_num_threads(1)
         torch.manual_seed(c.seed)
         model = build_model(c, a.model, torch.device('cuda'))
-        if a.legacy_execution:
-            for module in model.modules():
-                if hasattr(module,'whole_byte_compile'):module.whole_byte_compile=False
-                if hasattr(module,'compile_preparation'):module.compile_preparation=False
         initial = {n: v.detach().clone() for n, v in model.named_parameters()}
         report['parameters'] = sum(p.numel() for p in model.parameters())
         report['gpu'] = torch.cuda.get_device_name()
@@ -93,7 +80,6 @@ def main():
                                    fused=True if a.model == 'baseline' else None,
                                    capturable=a.model == 'baseline')
         graph = runtime(model, c) if a.model == 'hierarchy' else None
-        if graph and a.legacy_execution:graph.upstream.shared_replay_inputs=False
         engine = None
         if a.model == 'baseline':
             if a.check != 'profile':

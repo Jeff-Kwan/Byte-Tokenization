@@ -1,3 +1,6 @@
+from execution.regions import ForwardEntry
+from types import SimpleNamespace
+import pytest
 from execution.replay_policy import BucketDemand
 
 
@@ -29,12 +32,14 @@ def test_admission_requires_recent_repetition_and_lru_breaks_ties():
     assert d.victim(['a', 'b']) == 'a'
 
 
+@pytest.mark.slow
+@pytest.mark.cpu
 def test_reward_capacity_evicts_stale_exact_demand_before_recent_fallback(monkeypatch):
     import torch
     from types import SimpleNamespace
     from experiments.backbone_graph import RewardGraphs
     cache = RewardGraphs(torch.nn.Linear(1,1), 2, cache_gib=1, cache_policy='bucket')
-    cache.graphs.update(large=(None,()), small=(None,()))
+    cache.graphs.update(large=ForwardEntry(SimpleNamespace(pool=lambda:(1,0)),(),None), small=ForwardEntry(SimpleNamespace(pool=lambda:(2,0)),(),None))
     cache.pool_bytes.update(large=100, small=100)
     cache.pool_shapes.update(large=(1,8192), small=(1,1024))
     cache.demand.observe('small'); cache.demand.accessed('small')
@@ -50,19 +55,25 @@ def test_reward_capacity_evicts_stale_exact_demand_before_recent_fallback(monkey
     assert victims == ['large']
 
 
+@pytest.mark.slow
+@pytest.mark.cpu
 def test_selected_graph_eviction_only_at_explicit_boundary(monkeypatch):
     import torch
     from experiments.region_graph import SelectedGraphs
     cache=SelectedGraphs(None,1,1024)
-    old=object();cache.graphs['old']=(old,)
+    from execution.regions import TrainingEntry
+    from execution.lifetime import OwnedReplay
+    old=OwnedReplay(lambda x:x);cache.graphs['old']=TrainingEntry(old)
     for _ in range(4):cache.demand.observe('new')
     cache.boundary_eviction.propose('new')
     calls=[];monkeypatch.setattr(torch.cuda,'synchronize',lambda:calls.append('sync'))
-    assert cache.graphs=={'old':(old,)}
+    assert cache.graphs['old'].owner is old
     cache.step_boundary()
     assert not cache.graphs and calls==['sync'] and cache.bucket_evictions==1
 
 
+@pytest.mark.slow
+@pytest.mark.cpu
 def test_owned_replay_pins_resources_until_autograd_graph_is_released(monkeypatch):
     import gc,weakref,torch
     from execution.lifetime import OwnedReplay,BoundaryEviction
@@ -85,6 +96,8 @@ def test_owned_replay_pins_resources_until_autograd_graph_is_released(monkeypatc
     del owner;gc.collect();assert ref() is None
 
 
+@pytest.mark.slow
+@pytest.mark.cpu
 def test_disabled_training_cache_never_synchronizes_for_eviction(monkeypatch):
     import torch
     from execution.lifetime import BoundaryEviction

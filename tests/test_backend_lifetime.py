@@ -162,3 +162,14 @@ def test_install_is_idempotent_and_unknown_runtime_is_explicit(monkeypatch, back
     monkeypatch.setattr(torch, '__version__', '99.0.0')
     with pytest.raises(RuntimeError, match='need review'):
         install_backend_lifetime_guards()
+
+
+def test_audited_runtime_series_accepts_2_14_and_2_15_only(monkeypatch, backend_scope):
+    # The guard's supported set is exactly the audited backend series; an
+    # unaudited future minor version must still be refused by install.
+    assert torch.__version__.split('+', 1)[0].split('.')[:2] in (['2', '14'], ['2', '15'])
+    monkeypatch.setattr(torch, '__version__', '2.15.0+cu132')
+    install_backend_lifetime_guards()
+    monkeypatch.setattr(torch, '__version__', '2.16.0+cu132')
+    with pytest.raises(RuntimeError, match='need review'):
+        install_backend_lifetime_guards()

@@ -1,4 +1,4 @@
-"""Matched validation boundary distributions, including nested hierarchy gates."""
+"""Matched validation boundary distributions, for the active two-scale hierarchy."""
 import argparse,json,hashlib
 from pathlib import Path
 import numpy as np

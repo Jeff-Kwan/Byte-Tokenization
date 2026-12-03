@@ -76,11 +76,11 @@ class _RequestCodeCache:
 def install_backend_lifetime_guards():
     """Install idempotently before compilation/capture; fail on unknown APIs.
 
-    Supports the audited PyTorch 2.14 runtime. A backend upgrade needs review,
-    rather than silently replacing unknown private methods.
+    Supports the audited PyTorch 2.14 and 2.15 runtimes. A backend upgrade needs
+    review, rather than silently replacing unknown private methods.
     """
     import torch
-    if torch.__version__.split('+', 1)[0].split('.')[:2] != ['2', '14']:
+    if torch.__version__.split('+', 1)[0].split('.')[:2] not in (['2', '14'], ['2', '15']):
         raise RuntimeError(f'Backend lifetime guards need review for torch {torch.__version__}')
     from torch._inductor import codecache
     from torch._inductor.autotune_process import TritonBenchmarkRequest

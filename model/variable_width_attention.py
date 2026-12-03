@@ -41,9 +41,7 @@ class VariableWidthAttentionBaseline(RoutedByteModel):
         self.layer_widths=widths
 
         self.lambda_byte=kwargs.get('lambda_byte',1.)
-        self.scale_pool=None
         self.gates=nn.ModuleList()
-        self.single_route_ntp=False
 
     def forward(self, tokens, group_size=1, **kwargs):
         hidden=self.stages[0](self.embedding(tokens.long()))

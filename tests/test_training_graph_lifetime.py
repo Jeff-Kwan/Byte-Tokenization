@@ -47,49 +47,6 @@ def test_repeated_eviction_optimizer_stress():
 
 
 
-def test_nested_selected_decoder_boundary_replacement():
-    from experiments.multiscale_graph import NestedDecoderGraphs
-    torch.manual_seed(48)
-    class Decoder(nn.Module):
-        def __init__(self):
-            super().__init__();self.proj=nn.Linear(8,8);self.stages=nn.ModuleList([nn.Identity(),nn.Identity(),nn.Linear(8,8)])
-            self.middle_post=nn.Identity();self.post=None;self.scale_widths=(8,8,8)
-        @staticmethod
-        def coarse_slots(n,length,grid):return (n+grid-1)//grid*grid
-        def decode_nested(self,tokens,fine,middle,first,second,top_slots,ablate):
-            z=self.proj(fine)+middle.mean(2,keepdim=True)
-            if top_slots:z=z+self.stages[2](middle[:,:,:top_slots]).mean(2,keepdim=True)
-            return z,z.square().mean(-1)
-    model=Decoder().cuda();native=copy.deepcopy(model)
-    cache=NestedDecoderGraphs(model,selected_max=1,reward_max=0,bucket=32)
-    cache.demand[True].cooldown=0
-    opts=[torch.optim.AdamW(m.parameters(),lr=.001) for m in (model,native)]
-    tokens=torch.zeros(1,128,device='cuda',dtype=torch.long);first=torch.zeros(1,1,128,device='cuda',dtype=torch.bool)
-    for n,top in [(16,8)]*5+[(48,32)]*5+[(16,0)]*5+[(16,8)]*5:
-        h=torch.randn(1,1,128,8,device='cuda',requires_grad=True);mid=torch.randn(1,1,n,8,device='cuda',requires_grad=True)
-        x=h.detach().clone().requires_grad_();y=mid.detach().clone().requires_grad_()
-        second=torch.zeros(1,1,n,device='cuda',dtype=torch.bool)
-        for opt in opts:opt.zero_grad(set_to_none=True)
-        with torch.autocast('cuda',dtype=torch.bfloat16,cache_enabled=False):
-            actual=cache(tokens,h,mid,first,second,top)[1]
-            c1=model.coarse_slots(n,128,32);c2=model.coarse_slots(top,n,32)
-            for key in cache.graphs[True]:
-                if key[1]>=c1 and key[2]>=c2 and (key[2]==0)==(c2==0):c1,c2=key[1:]
-            expected=native.decode_nested(tokens,x,torch.nn.functional.pad(y,(0,0,0,c1-n)),first,second,c2,False)[1]
-        torch.testing.assert_close(actual,expected,atol=.002,rtol=.02)
-        actual.mean().backward();expected.mean().backward()
-        for p,q in zip(model.parameters(),native.parameters()):
-            assert (p.grad is None)==(q.grad is None)
-            if p.grad is not None:torch.testing.assert_close(p.grad,q.grad,atol=.0002,rtol=.03)
-        for opt in opts:opt.step()
-        for p,q in zip(model.parameters(),native.parameters()):
-            torch.testing.assert_close(p,q,atol=.00003,rtol=.003)
-            for field in ('exp_avg','exp_avg_sq'):
-                if field in opts[0].state[p]:torch.testing.assert_close(opts[0].state[p][field],opts[1].state[q][field],atol=.0002,rtol=.03)
-        del actual,expected,h,mid,x,y
-        cache.step_boundary();assert len(cache.graphs[True])<=1
-    assert cache.selected_retirement.evictions>=2
-    cache.clear()
 
 
 def test_gpu_live_autograd_context_defers_eviction():
