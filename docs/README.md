@@ -7,8 +7,8 @@ to the root.
 | Location | Purpose |
 | --- | --- |
 | `/docs/` | User-designated documents |
-| `/docs/plans/` | Implementation, investigation and experiment plans |
-| `/docs/reports/` | Investigation write-ups, experiment results and interpretation |
+| [`plans/`](plans/README.md) | Implementation, investigation and experiment plans |
+| [`reports/`](reports/README.md) | Investigation write-ups, experiment results and interpretation |
 
 Reports may summarize and link to generated evidence. Raw logs, checkpoints,
 probe caches and other run artifacts remain under ignored `runs/`.
@@ -18,3 +18,5 @@ Directory usage and code inventories belong in the corresponding directory READM
 Start with `model/README.md` for model organization, `cuda_runtime/README.md` for
 execution contracts, and the `analysis/`, `profiling/`, `diagnostics/` and
 `experiments/` READMEs for callable workflows.
+
+Temporary scripts and checks belong in [`tmp/`](../tmp/README.md), not in documentation directories. Keep maintained plans and reports in their respective subdirectories.

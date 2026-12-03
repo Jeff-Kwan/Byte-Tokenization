@@ -34,7 +34,7 @@ def test_global_pressure_reclaims_below_local_caps_and_not_on_hits():
     assert m.reclaims==2
     before=mem.syncs;assert m.ensure(20);assert mem.syncs==before
     c=register(m,mem,'hit',{'hit':(object(),)})
-    m.modes.add('fp32');m.next_calibration=False;m.begin_step();n=mem.queries
+    m.modes.add('fp32');m.begin_step();n=mem.queries
     c.resolve('hit',False);c.accessed('hit');m.end_step()
     assert mem.queries==n
 
@@ -57,7 +57,7 @@ def test_calibration_reserves_backward_not_just_reward_forward():
     mem.a=50;mem.p=105  # Forward peaks50, complete backward/optimizer peaks105.
     m.end_step()
     assert m._estimate(m.observations,'reward',(1,20))==65
-    m.modes.add('fp32');m.next_calibration=False;m.begin_step();mem.free=60
+    m.modes.add('fp32');m.begin_step();mem.free=60
     b.resolve(20,False)
     assert m.events[-1]['required_bytes']==65
     assert m.events[-1]['available_bytes']==60
@@ -69,7 +69,7 @@ def test_capture_deferral_preserves_complete_step_headroom():
     m.native_envelope=100;m.observations['region']=[((1,20),30)]
     m.capture_observations['region']=[((1,20),80)]
     m.capture_residency['region']=[((1,20),80)]
-    m.modes.add('fp32');m.next_calibration=False;m.begin_step();m.before(c,20)
+    m.modes.add('fp32');m.begin_step();m.before(c,20)
     assert not m.allow_capture(c,20) and m.capture_deferrals==1
     assert not c.entries
     assert m._estimate(m.observations,'region',(1,40))==60
@@ -99,12 +99,12 @@ def test_inventory_deduplicates_pool_and_static_storage():
 
 def test_unknown_native_capacity_measures_in_place_without_forced_replay_bypass():
     mem=Memory(1000);m=ResidencyManager(mem);c=register(m,mem,'new',{})
-    m.modes.add('fp32');m.next_calibration=False;m.begin_step();c.resolve(20,False)
+    m.modes.add('fp32');m.begin_step();c.resolve(20,False)
     assert m.measuring and not m.calibrating and c.replay_allowed
-    assert not m.next_calibration
+    assert not m.calibrating
     m.end_step();m.begin_step();assert not m.calibrating
     c.resolve(20,False);m.end_step()
-    assert m.calibration_steps==1 and not m.next_calibration
+    assert m.calibration_steps==1 and not m.calibrating
     with torch.autocast('cpu',dtype=torch.bfloat16):
         # A CPU autocast context must not contaminate the CUDA mode key.
         m.begin_step();assert not m.calibrating;m.end_step()
@@ -112,7 +112,7 @@ def test_unknown_native_capacity_measures_in_place_without_forced_replay_bypass(
 
 def test_denied_specialization_preserves_compatible_service_and_no_replacement():
     mem=Memory();m=ResidencyManager(mem);c=register(m,mem,'r',{40:(object(),)})
-    c.limit=1;m.modes.add('fp32');m.next_calibration=False;m.native_envelope=100
+    c.limit=1;m.modes.add('fp32');m.native_envelope=100
     m.observations['r']=[((1,40),100)];m.capture_residency['r']=[((1,40),100)]
     m.begin_step()
     for _ in range(4):admit=c.observe(20)
@@ -162,7 +162,7 @@ def test_capture_residency_uses_owned_storage_not_net_release():
     shared=torch.zeros(100,dtype=torch.uint8)
     c.entries['old']=(shared,torch.zeros(150,dtype=torch.uint8))
     m.register(c,'r',lambda k:(1,20),lambda k:c.entries.pop(k),resources=lambda entry:Resources(tensors=entry))
-    m.modes.add('fp32');m.next_calibration=False;m.begin_step();m.before(c,'new');m.capture_started(c)
+    m.modes.add('fp32');m.begin_step();m.before(c,'new');m.capture_started(c)
     unique=torch.zeros(200,dtype=torch.uint8);c.entries['new']=(shared,unique,unique[:10])
     del c.entries['old'];mem.free=450  # New200, unrelated old release150: net50.
     m.capture_finished(c)
@@ -174,7 +174,7 @@ def test_unchanged_fallback_shortages_do_not_repeat_sync_or_collection():
     def collect():mem.collections+=1
     def snapshot():mem.snapshots+=1;return []
     mem.collect=collect;mem.snapshot=snapshot;m=ResidencyManager(mem);c=register(m,mem,'r',{})
-    m.observations['r']=[((1,20),65)];m.modes.add('fp32');m.next_calibration=False
+    m.observations['r']=[((1,20),65)];m.modes.add('fp32')
     for _ in range(10):m.begin_step();c.observe(20);c.resolve(20,False);m.end_step()
     assert mem.syncs==1 and mem.collections==1 and mem.snapshots<=3
     assert m.pressure_skips==9
@@ -217,3 +217,22 @@ def test_pending_count_replacements_share_one_boundary_transaction():
     assert not b.finish() and mem.syncs==1  # Other adapter finish calls are cheap.
     held.sum().backward();del held
     assert live.finish() and not live.entries
+
+
+def test_standalone_cache_uses_shared_retirement_and_preserves_live_backward(monkeypatch):
+    mem=Memory()
+    monkeypatch.setattr('cuda_runtime.residency.CudaMemory',lambda:mem)
+    owner=OwnedReplay(lambda x:x.square())
+    cache=ReplayCache(1,resources=lambda entry:Resources(owner=entry))
+    cache.entries['old']=owner
+    held=owner(torch.ones(2,requires_grad=True))
+    cache.demand.observe('new');cache.retirement.propose('new')
+    assert not cache.finish() and cache.entries
+    manager=cache.residency
+    assert isinstance(manager,ResidencyManager) and not manager.active
+    assert manager.calibration_steps==0 and cache.retirement.blocked==1
+    assert not cache.finish() and mem.syncs==1
+    held.sum().backward();del held
+    assert cache.finish() and not cache.entries and cache.evictions==1
+    assert cache.residency is manager and manager.calibration_steps==0
+    assert not cache.finish() and mem.syncs==2

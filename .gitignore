@@ -7,3 +7,7 @@ __pycache__/
 /.venv/
 # project-managed PyTorch runtimes (see docs/TORCH_215_RUNTIME.md)
 /.runtime/
+
+# Temporary development scripts and checks; keep the directory guide.
+/tmp/*
+!/tmp/README.md

@@ -66,3 +66,5 @@ RL returns to BF16 CE differences. The gradient control now uses identical
 detached returns (0.17% gate-gradient difference), while independently checking
 full byte costs; tolerances were not relaxed. All 12 PG19 presets retain exact
 seeded parameters, checkpoint keys, RNG state and optimizer groups.
+
+Disposable development checks belong in [`tmp/`](../tmp/README.md), outside test discovery. Keep only the lean maintained correctness controls here.

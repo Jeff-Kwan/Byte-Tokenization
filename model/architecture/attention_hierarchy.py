@@ -185,8 +185,8 @@ class AttentionHierarchy(RoutedByteModel):
         if intervals is None:
             coarse = fine.new_empty(batch, routes, 0, self.coarse_dim)
         else:
-            sequence, pooled, _ = intervals
-            n = pooled.size(2)
+            n = intervals.size(2)
+            sequence = intervals.flatten(0, 1)
             # Causal right padding bounds compiled shapes to the 128-token grid.
             slots = self.coarse_slots(n, fine.size(2), getattr(run_stage, "coarse_bucket_size", 128))
             sequence = F.pad(sequence, (0, 0, 0, slots - n))

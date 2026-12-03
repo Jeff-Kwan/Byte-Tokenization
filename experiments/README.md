@@ -12,6 +12,7 @@ Importing modules does not launch training or diagnostics.
 | `config.py` | CLI defaults, configuration normalization and saved JSON loading |
 | `model_factory.py` | Construct models from configuration |
 | `optimizer.py` | Parameter groups, weight decay, learning rates and optimizer updates |
+| `provenance.py` | Runtime/backend identity and run provenance |
 | `microbatch.py` | Explicit microbatch gradient accumulation |
 | `input_pipeline.py` | Reusable pinned-memory byte staging and transfer lifetime handling |
 | `evaluation.py` | Held-out validation, byte-weighted metrics and optional routing controls |
@@ -45,3 +46,10 @@ Model mathematics and model-specific execution adapters belong in
 [`analysis/`](../analysis/README.md), and runtime measurements in
 [`profiling/`](../profiling/README.md). Keep datasets and generated run artifacts
 outside Git.
+
+Training snapshots contain only `experiments/`, `model/` and `cuda_runtime/`
+Python source, excluding hidden/generated directories. Profiling and diagnostics
+remain repository tools and are not part of frozen training snapshots.
+`data.training_windows` is the shared within-book/tail/NUL selection policy.
+
+Temporary launch scripts and development checks belong in [`tmp/`](../tmp/README.md). Keep reusable orchestration here and generated run artifacts in `runs/`.

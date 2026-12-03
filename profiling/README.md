@@ -76,3 +76,9 @@ ignored `runs/`, not in Git.
 
 Model execution is built with the same `TrainingExecution` and configured optimizer
 as training. Device counters are converted to reporting scalars only after measurement.
+
+The model driver requires exactly one configured model before construction.
+It uses the trainer’s window filtering policy and samples complete eligible
+training windows; all-NUL filtering follows the supplied configuration.
+
+One-off profiling drivers and experiments belong in [`tmp/`](../tmp/README.md). Reuse this directory’s shared measurement tools; save generated profiles in `runs/`.

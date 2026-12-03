@@ -34,3 +34,18 @@ def test_five_run_preparation_order_and_matched_protocol(tmp_path):
             assert c.lambda_emit==.1 and c.lambda_gate_confidence==0 and c.emission_ceiling==.5
             assert c.post_fine_layers==1 and c.layers_per_scale==[[1,2]]
     assert not (tmp_path/'queue'/'status.json').exists()  # Preparation never starts workers.
+
+
+def test_source_freeze_excludes_hidden_backups_and_non_training_tools(tmp_path,monkeypatch):
+    import shutil
+    from experiments import prepare_pg19_fusion_queue as freezer
+    root=tmp_path/'repo';root.mkdir()
+    shutil.copytree(freezer.ROOT/'configs',root/'configs')
+    for name in ('model/current.py','model/.ipynb_checkpoints/retired.py',
+                 'experiments/__pycache__/generated.py','profiling/tool.py','diagnostics/tool.py'):
+        path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text('# fixture\n')
+    monkeypatch.setattr(freezer,'ROOT',root)
+    monkeypatch.setattr(freezer.subprocess,'check_output',lambda *a,**k:'fixture-head\n')
+    manifest=freezer.prepare(tmp_path/'queue')
+    frozen=json.loads((manifest.parent/'source-manifest.json').read_text())
+    assert set(frozen['files'])=={'model/current.py'}

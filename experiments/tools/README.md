@@ -25,3 +25,5 @@ Training, profiling and load checks share `model.runtime.execution.TrainingExecu
 and `make_training_optimizer`; the trainer is not a helper re-export module.
 Saved aliases are normalized once at loading. New run configurations contain
 resolved canonical fields, with no inheritance/composition layer.
+
+One-off training checks belong in [`tmp/`](../../tmp/README.md); these shared tools must not depend on temporary scripts.

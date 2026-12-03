@@ -15,7 +15,7 @@ from model.runtime.execution import TrainingExecution
 from experiments.tools.model_factory import models
 from experiments.tools.optimizer import make_training_optimizer, optimizer_step
 from experiments.tools.config import load_config, pg19_config
-from experiments.data import open_bytes, book_windows
+from experiments.data import open_bytes, training_windows
 from experiments.tools.input_pipeline import PinnedWindowLoader
 
 
@@ -51,6 +51,8 @@ def main():
     out = Path(a.output)
     out.mkdir(parents=True, exist_ok=False)
     c = load_config(a.config) if a.config else build_config(a.model, a.width)
+    if len(c.layers_per_scale) != 1:
+        raise ValueError('exactly one model specification is required')
     report = dict(arguments=vars(a), config=vars(c), status='starting',
                   controls='Random initialization at configured B/T/G; bf16; LR0 AdamW executes full updates on varying real PG19 training windows. Input included; logging/checkpoints/validation excluded.')
     try:
@@ -64,7 +66,8 @@ def main():
             report['gpu'] = torch.cuda.get_device_name()
             report['torch'] = torch.__version__
             data = open_bytes(c.data, 'train')
-            valid = list(book_windows(c.data, 'train', len(data), c.length, drop_tails=True))
+            lengths, _ = training_windows(c, data)
+            valid = [start for start, length in lengths.items() if length == c.length] if lengths is not None else list(range(0, len(data)-c.length+1, c.length))
             order = np.random.default_rng(c.seed).permutation(valid)
             loader = resources.enter_context(PinnedWindowLoader(data, c.batch_size, c.length, 'cuda'))
             optimizer = make_training_optimizer(model, c, lr=0.)
@@ -81,7 +84,7 @@ def main():
                     value = getattr(graph, name, None)
                     if value is not None:
                         setattr(graph, name, meter.wrap(value, name))
-            def step(rate=None):
+            def step():
                 nonlocal step_number, unique_count
                 offset = step_number * c.batch_size
                 step_number += 1
@@ -89,15 +92,14 @@ def main():
                     tokens = loader.load(order[offset:offset+c.batch_size].tolist())
                 if execution.static_step is None:
                     optimizer.zero_grad(set_to_none=True)
-                actions = {} if rate is None else dict(actions=(torch.rand(c.batch_size, c.group_size, c.length, device='cuda') < rate,))
                 with tag('forward'), torch.autocast('cuda',dtype=torch.bfloat16):
-                    result = execution(tokens, **actions)
+                    result = execution(tokens)
                 if not execution.full_step:
                     with tag('backward'):
                         result['loss'].backward()
                     with tag('optimizer'):
                         optimizer_step(model, optimizer, c.max_grad_norm)
-                    if rate is None and model.gates:
+                    if model.gates:
                         unique_sum.add_(result['unique_routes'])
                         unique_count += 1
                 loss = result['byte_loss'].detach()

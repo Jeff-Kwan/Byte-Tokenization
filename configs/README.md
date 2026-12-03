@@ -23,3 +23,5 @@ defaults. Keep datasets, checkpoints and generated reports outside this director
 Older saved width/mixer/per-scale aliases are translated once at load into
 canonical two-scale settings. Presets and new run configs use the canonical fields;
 there is one adaptive replay policy rather than a selectable historical policy.
+
+Put disposable configuration drafts and conversion scripts in [`tmp/`](../tmp/README.md); only maintained presets belong here.

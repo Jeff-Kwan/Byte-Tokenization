@@ -86,3 +86,18 @@ def test_call_proxy_preserves_runtime_counter_updates():
     assert proxy(increment=2) == target.calls == 2
     assert trace == ['call']
     assert set(vars(proxy)) == {'_value', '_call'}
+
+
+@pytest.mark.parametrize('module_name',['profiling.profile_global_middle','diagnostics.stress_training'])
+def test_driver_rejects_multiple_models_before_building(module_name,tmp_path,monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+    driver=importlib.import_module(module_name)
+    config=SimpleNamespace(layers_per_scale=[[2],[4]],emission_ceiling=.5)
+    monkeypatch.setattr(driver,'load_config',lambda path:config)
+    def unexpected(*args,**kwargs):raise AssertionError('must reject before model construction')
+    monkeypatch.setattr(driver,'models',unexpected)
+    args=['driver']+(['baseline'] if 'profiling' in module_name else [])
+    monkeypatch.setattr('sys.argv',args+['--config','unused','--output',str(tmp_path/'out')])
+    with pytest.raises(ValueError,match='exactly one model'):
+        driver.main()

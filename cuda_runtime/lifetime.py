@@ -1,8 +1,7 @@
-"""Autograd-owned replay resources and completed-step eviction.
+"""Autograd-owned replay resources.
 
 This module owns GPU resources; the pure scheduling policy stays CUDA-free.
 """
-import gc
 from itertools import count
 import weakref
 import torch
@@ -68,36 +67,3 @@ class OwnedReplay:
             values=_KeepReplayAlive.apply(self,*values)
             return values[0] if single else values
         return outputs
-
-
-class BoundaryEviction:
-    """One pending replacement; never delete from forward or accumulate retirees.
-
-    The caller invokes finish only AFTER backward, optimizer, and releasing all
-    step results. If a retained autograd graph is still reachable, admission
-    waits. CUDA completion and cyclic collection happen only on eviction demand.
-    """
-    def __init__(self):self.pending=None;self.evictions=0;self.blocked=0
-    def propose(self,request):self.pending=request
-    def finish(self,graphs,demand,limit,owner=lambda entry:entry):
-        request=self.pending
-        if request is None:return False
-        if limit<1:
-            self.pending=None;return False
-        if request in graphs or len(graphs)<limit or request not in demand.recent:
-            self.pending=None;return False
-        # All capture/replay streams must finish BEFORE Python cyclic collection.
-        torch.cuda.synchronize();gc.collect()
-        for victim in demand.eviction_order(graphs):
-            entry=graphs[victim];replay=owner(entry)
-            if getattr(replay,'in_use',False):continue
-            del graphs[victim];demand.forget(victim)
-            self.pending=None;self.evictions+=1
-            del replay,entry
-            # Reclaim graph/function closure cycles while the device is quiescent,
-            # instead of leaving collection to a later capture or replay.
-            gc.collect()
-            torch.cuda.empty_cache()
-            return True
-        self.blocked+=1
-        return False

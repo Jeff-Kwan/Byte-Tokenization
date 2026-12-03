@@ -56,24 +56,61 @@ class Registration:
 
 class ResidencyManager:
     def __init__(self,memory=None,*,shared_resources=lambda:()):
-        self.memory=memory or CudaMemory();self.registrations=[];self.by_cache={};self.by_name={};self.active=False
-        self.step_changed=False;self.boundary_pressure=False;self.calibrating=False;self.next_calibration=True;self.current=set()
-        self.modes=set();self.mode=None;self.observations={};self.capture_observations={};self.capture_residency={};self.margin={};self.native_margin={}
-        self.native_steps=[];self.native_envelope=0;self.events=deque(maxlen=128);self.clock=0;self.access={}
-        self.snapshot=[];self.dirty=True;self.pending=None;self.phase=None
-        self.segments=[];self.features={};self.capture_deferrals=0;self.reclaims=0
-        self.requests={};self.inventory={};self.calibration_steps=0;self.unknown_captures=0
-        self.native_base_ordinary=0;self.native_origin=None;self.last_calibration=[]
-        self.memory_epoch=0;self.entry_signature=None;self.deferred={};self.deferred_skips=0
-        self.proposals=set()
-        self.execution={};self.phase_names={};self.measuring=False
-        self.operating={};self.operating_features={};self.error_evidence={}
-        self.boundary_capture_need=0
-        self.step_clock=0
-        self.owner_tokens=weakref.WeakKeyDictionary()
-        self.shared_resources=shared_resources
-        self.ensure_clock=0;self.pressure_failures={};self.pressure_skips=0
-        self.static_storage={};self.shared_storage={}
+        self.memory = memory or CudaMemory()
+        self.shared_resources = shared_resources
+        self.registrations = []
+        self.by_cache = {}
+        self.by_name = {}
+
+        # Current optimizer step and execution context.
+        self.active = self.calibrating = self.measuring = False
+        self.step_changed = self.boundary_pressure = False
+        self.mode = None
+        self.current = set()
+        self.proposals = set()
+        self.execution = {}
+        self.phase_names = {}
+        self.requests = {}
+        self.features = {}
+        self.phase = self.pending = None
+        self.segments = []
+        self.native_origin = None
+        self.operating_features = {}
+        self.boundary_capture_need = 0
+        self.step_clock = 0
+
+        # Measured complete-step, region and capture requirements.
+        self.modes = set()
+        self.observations = {}
+        self.capture_observations = {}
+        self.capture_residency = {}
+        self.margin = {}
+        self.native_margin = {}
+        self.native_steps = []
+        self.native_envelope = self.native_base_ordinary = 0
+        self.last_calibration = []
+        self.operating = {}
+        self.error_evidence = {}
+
+        # Physical inventory and lifetime-aware reclamation.
+        self.snapshot = []
+        self.inventory = {}
+        self.dirty = True
+        self.owner_tokens = weakref.WeakKeyDictionary()
+        self.static_storage = {}
+        self.shared_storage = {}
+        self.access = {}
+        self.clock = self.memory_epoch = 0
+        self.entry_signature = None
+        self.deferred = {}
+        self.pressure_failures = {}
+        self.ensure_clock = 0
+
+        # Cumulative telemetry and bounded event history.
+        self.events = deque(maxlen=128)
+        self.capture_deferrals = self.reclaims = 0
+        self.calibration_steps = self.unknown_captures = 0
+        self.deferred_skips = self.pressure_skips = 0
 
     def register(self,cache,name,size,release,*,resources=lambda entry:Resources(),features=None,dependencies=()):
         registration=Registration(cache,name,size,release,resources,features,tuple(dependencies))
@@ -97,9 +134,9 @@ class ResidencyManager:
         mode=str(torch.get_autocast_dtype('cuda')) if torch.is_autocast_enabled('cuda') else 'fp32'
         self.step_clock+=1
         self.mode=mode
-        self.active=True;self.calibrating=mode not in self.modes or self.next_calibration
+        self.active=True;self.calibrating=mode not in self.modes
         self.measuring=self.calibrating
-        self.next_calibration=False;self.execution={};self.phase_names={};self.operating_features={}
+        self.execution={};self.phase_names={};self.operating_features={}
         self.step_changed=False;self.current.clear();self.features={};self.phase=None;self.segments=[];self.native_origin=None
         self.boundary_capture_need=0
         if self.measuring:self.memory.reset_segment()
@@ -446,7 +483,6 @@ class ResidencyManager:
             ordered.append(leaf);remaining.remove(leaf)
         for token in ordered:
             r,removed=entries.pop(token);r.release(token[1]);r.cache.evictions+=1
-            if r.cache.retirement is not None:r.cache.retirement.evictions+=1
             self.access.pop(token,None);del removed
         self._drop_bookkeeping();self.memory.collect();self._refresh()
         return ordered
@@ -458,14 +494,8 @@ class ResidencyManager:
         can select their full release set before physical memory is measured.
         """
         if self.active:return False
-        pending=[]
-        for registration in self.registrations:
-            cache=registration.cache;retirement=cache.retirement
-            if retirement is None or retirement.pending is None:continue
-            request=retirement.pending
-            if cache.limit<1 or request in cache.entries or len(cache.entries)<cache.limit or request not in cache.demand.recent:
-                retirement.pending=None
-            else:pending.append(cache)
+        pending = [r.cache for r in self.registrations
+                   if r.cache.retirement is not None and r.cache.retirement.needed(r.cache)]
         if not pending:return False
         self.ensure_clock+=1
         context=dict(path='count_replacement',requests=[(c.residency_name,repr(c.retirement.pending)) for c in pending])
@@ -613,7 +643,7 @@ class ResidencyManager:
                     calibration_steps=self.calibration_steps,unmeasured_capture_forecasts=self.unknown_captures,
                     current_complete_step_incremental_bytes=self._full_envelope(),
                     native_base_ordinary_bytes=self.native_base_ordinary,last_calibration=self.last_calibration,
-                    calibration_next=self.next_calibration,observations={k:len(v) for k,v in self.observations.items()},
+                    observations={k:len(v) for k,v in self.observations.items()},
                     native_prediction_error_bytes=dict(self.native_margin),capture_prediction_error_bytes=dict(self.margin),
                     inventory_at_last_memory_event=self.inventory,
                     events=list(self.events)[-32:])

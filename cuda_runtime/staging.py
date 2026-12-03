@@ -1,6 +1,5 @@
-"""Persistent output bindings and dependency retirement, independent of models."""
+"""Persistent output bindings and borrowed-input contracts, independent of models."""
 from dataclasses import dataclass
-import gc
 import weakref
 import torch
 
@@ -94,15 +93,3 @@ class OutputRegistry:
 
 def binding_key(borrowed):
     return tuple((i,binding.key) for i,binding in borrowed.items())
-
-
-def retire_dependents(entries,resident,demand,owner=lambda entry:entry,*,collect=True):
-    """Retain the existing sync/collection boundary; never retire live consumers."""
-    stale=[key for key,entry in entries.items() if not owner(entry).in_use and
-           any(p not in resident for p in getattr(owner(entry),'producers',()))]
-    if stale:
-        torch.cuda.synchronize()
-        for key in stale:
-            del entries[key];demand.forget(key)
-        if collect:gc.collect();torch.cuda.empty_cache()
-    return len(stale)

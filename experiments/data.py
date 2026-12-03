@@ -46,6 +46,18 @@ def filter_all_nul_windows(stream, lengths):
 
 
 
+def training_windows(config, stream):
+    """Use the trainer's within-book window and all-NUL filtering policy."""
+    if not config.within_book:
+        return None, []
+    lengths = book_windows(config.data, 'train', len(stream), config.length,
+                           drop_tails=config.drop_book_tails)
+    if config.filter_all_nul_windows:
+        return filter_all_nul_windows(stream, lengths)
+    return lengths, []
+
+
+
 def training_batches(config, stream, rng, starts=None):
     if config.epochs is None and starts is None:
         for _ in range(config.steps):

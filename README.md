@@ -5,6 +5,34 @@ encoder reads bytes; emission gates close patches; pooling creates coarse tokens
 fusion conditions byte prediction on completed coarse states. Current code supports
 baselines and two-scale hierarchies. Three-scale redevelopment is deferred.
 
+## Repository structure
+
+```text
+Byte Tokenization/
+├── model/
+│   ├── architecture/   # Authoritative model computations
+│   ├── objective/      # Training objectives and routed-model behavior
+│   └── runtime/        # Model-specific execution adapters
+├── cuda_runtime/       # Generic compilation, replay and memory management
+├── experiments/
+│   └── tools/          # Shared training, validation and configuration tools
+├── configs/            # Maintained experiment presets
+├── analysis/           # Reusable research probes and generation
+├── profiling/          # Runtime, GPU utilization and VRAM measurements
+├── diagnostics/        # Directly invoked debugging and load tools
+├── tests/              # Lean correctness controls
+├── docs/
+│   ├── plans/          # Implementation and investigation plans
+│   └── reports/        # Maintained investigation and experiment write-ups
+├── tmp/                # Ignored temporary scripts and development checks
+├── data/               # Ignored datasets
+└── runs/               # Ignored generated results and checkpoints
+```
+
+Each maintained directory has a README describing its purpose and inventory.
+`tmp/README.md` is tracked; other temporary contents are ignored. Local environment
+and compiler caches (`.venv/`, `.runtime/`) are also ignored.
+
 ## Directory index
 
 | Directory | Purpose |
@@ -16,8 +44,9 @@ baselines and two-scale hierarchies. Three-scale redevelopment is deferred.
 | [analysis/](analysis/README.md) | Patch-age performance and emission-boundary probes |
 | [profiling/](profiling/README.md) | Shared runtime/VRAM measurement and model profiling commands |
 | [diagnostics/](diagnostics/README.md) | Directly invoked model load stress; no automatic preflight |
-| [docs/](docs/README.md) | Current method notes and investigation plans |
-| tests/ | Focused mathematical and execution-contract controls |
+| [docs/](docs/README.md) | User-designated documents, with plans and reports in their subdirectories |
+| [tests/](tests/README.md) | Focused mathematical and execution-contract controls |
+| [tmp/](tmp/README.md) | Temporary scripts, one-off checks and development scratch files |
 | data/ | Ignored datasets and preparation metadata |
 | runs/ | Ignored generated logs, checkpoints, reports and probe caches |
 
@@ -57,3 +86,10 @@ Within-book training filters entirely NUL windows; mixed corruption remains.
 Filtering records exclusions without changing corpus bytes or validation.
 Use training data for fitting and held-out validation for model selection. Keep
 all datasets and generated results out of Git.
+
+## Development hygiene
+
+Use [`tmp/`](tmp/README.md) for temporary scripts, checks and reproductions;
+remove them when finished. Keep maintained functionality in its owning package,
+and promote a useful temporary tool there rather than importing from `tmp/`.
+Generated logs, plots, checkpoints and probe caches belong in ignored `runs/`.

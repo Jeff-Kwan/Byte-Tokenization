@@ -26,3 +26,5 @@ filtering. Model modules supply the actual prediction and loss computations.
 `execution.py` supplies `TrainingExecution(model, optimizer, config)` to training,
 profiling and diagnostics, with `finish_step()` and `close()` lifecycle methods.
 Telemetry is an optional observer; runtime code does not import experiment logging.
+
+Temporary replay experiments and checks belong in [`tmp/`](../../tmp/README.md); maintained adapters must not import scratch code.

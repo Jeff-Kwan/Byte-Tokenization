@@ -21,3 +21,18 @@ def test_training_discards_tails_and_partial_batch_but_validation_keeps_bytes(tm
     complete = book_windows(tmp_path, "train", 33, 4)
     assert sum(complete.values()) == 33
     assert complete[0] == 3 and complete[31] == 2
+
+
+def test_training_window_policy_filters_only_all_nul_and_honors_tails(tmp_path):
+    from experiments.data import training_windows
+    stream=np.array([0,0,0,0,1,0,0,0,0,0],dtype=np.uint8)
+    np.save(tmp_path/'train_offsets.npy',np.array([0,10]))
+    config=SimpleNamespace(data=tmp_path,length=4,within_book=True,
+                           drop_book_tails=False,filter_all_nul_windows=True)
+    assert training_windows(config,stream)==({4:4},[0,8])
+    config.drop_book_tails=True
+    assert training_windows(config,stream)==({4:4},[0])
+    config.filter_all_nul_windows=False
+    assert training_windows(config,stream)==({0:4,4:4},[])
+    config.within_book=False
+    assert training_windows(config,stream)==(None,[])

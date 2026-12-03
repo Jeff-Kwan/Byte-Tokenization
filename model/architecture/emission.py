@@ -2,7 +2,6 @@
 import math
 
 from torch import nn
-from torch.nn import functional as F
 
 
 def make_emission_gate(dim, init_emit_prob=0.2):

@@ -18,7 +18,7 @@ import torch
 from experiments.tools.config import load_config, pg19_config
 from experiments.tools.model_factory import models
 from experiments.tools.optimizer import make_training_optimizer, optimizer_step
-from experiments.data import open_bytes, book_windows
+from experiments.data import open_bytes, training_windows
 from model.runtime.execution import TrainingExecution
 from experiments.tools.input_pipeline import PinnedWindowLoader
 from profiling.training import TrainingProfiler
@@ -46,6 +46,8 @@ def main():
         rate = min(rate, c.emission_ceiling)
     schedule = stress_phases(rate, args.hold)
     args.output.mkdir(parents=True, exist_ok=False)
+    if len(c.layers_per_scale) != 1:
+        raise ValueError('exactly one model specification is required')
     report = dict(status='starting', config=vars(c), phases=[], effective_stress_rate=rate)
     try:
         with ExitStack() as resources:
@@ -59,7 +61,8 @@ def main():
             execution = TrainingExecution(model, optimizer, c)
             resources.callback(execution.close)
             data = open_bytes(c.data, 'train')
-            offsets = list(book_windows(c.data, 'train', len(data), c.length, drop_tails=True))
+            lengths, _ = training_windows(c, data)
+            offsets = [start for start, length in lengths.items() if length == c.length] if lengths is not None else list(range(0, len(data)-c.length+1, c.length))
             if len(offsets) < c.batch_size:
                 raise ValueError('not enough windows for the requested batch')
             starts = np.random.default_rng(c.seed).permutation(offsets)[:c.batch_size].tolist()

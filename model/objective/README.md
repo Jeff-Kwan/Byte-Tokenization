@@ -14,3 +14,5 @@ Objectives consume a feature tensor directly. Training uses the selected route's
 NTP loss while reporting full-group byte NLL; emission penalties retain the
 original window denominator. Route scheduling, metadata transfer and ceiling
 execution filtering belong in `../runtime/routed_execution.py`.
+
+Use [`tmp/`](../../tmp/README.md) for one-off objective checks; keep reusable formulas here and persistent correctness controls in `tests/`.

@@ -7,7 +7,6 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
-import sys
 
 ROOT=Path(__file__).resolve().parents[1]
 RUNS=(('baseline-2','pg19-baseline-128d-2swa.json'),
@@ -20,8 +19,10 @@ RUNS=(('baseline-2','pg19-baseline-128d-2swa.json'),
 def prepare(output):
     output=output.resolve();output.mkdir(parents=True,exist_ok=False)
     source=output/'source';source.mkdir();hashes={}
-    for directory in ('cuda_runtime','model','experiments','profiling','diagnostics'):
+    for directory in ('cuda_runtime','model','experiments'):
         for path in (ROOT/directory).rglob('*.py'):
+            if any(part.startswith('.') or part == '__pycache__' for part in path.relative_to(ROOT).parts):
+                continue
             relative=path.relative_to(ROOT);dest=source/relative
             dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(path,dest)
             hashes[str(relative)]=hashlib.sha256(dest.read_bytes()).hexdigest()

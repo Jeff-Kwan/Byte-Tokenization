@@ -1,5 +1,4 @@
 """Byte-resolution SWA baseline with normalized channel projections."""
-import torch
 from torch import nn
 from model.architecture.attention_hierarchy import LocalAttentionBlock
 from model.objective.routed import RoutedByteModel

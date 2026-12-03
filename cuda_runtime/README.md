@@ -113,7 +113,10 @@ from actual/padded token volume. No historical run result is a current correctne
 or capacity guarantee.
 
 Local cache limits and shared memory pressure use the same residency retirement
-transaction. `ReplayCache` owns scheduling counters; model adapters own only
+transaction. A standalone cache lazily creates the same coordinator when a
+replacement is needed; without an optimizer-step lifecycle it performs no
+calibration. First-step calibration is tracked by observed autocast modes, with
+no separate pending-calibration flag. `ReplayCache` owns scheduling counters; model adapters own only
 computation, padding and retained buffers. Optional capture journals live in
 `diagnostics.capture_journal`; run provenance lives in `experiments.tools.provenance`.
 
@@ -167,3 +170,5 @@ The pool comparison measured 100 serialized replay/output-copy calls at the end:
 experiment, not a hierarchy speedup claim. Native source and
 [pool-sharing semantics](https://docs.pytorch.org/docs/2.15/notes/cuda.html#sharing-memory-across-captures)
 were checked against the installed 2.15 runtime.
+
+Put one-off runtime checks and debugging reproductions in [`tmp/`](../tmp/README.md). Keep reusable diagnostics in `diagnostics/` and remove scratch files when finished.

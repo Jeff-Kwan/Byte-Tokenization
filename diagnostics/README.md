@@ -57,3 +57,9 @@ For a specifically requested lifetime investigation, wrap the operation in
 `diagnostics.capture_journal.capture_lifetime_journal(path)`. Importing it installs
 no hooks. The scoped context removes its native hook handles when finished; it never patches
 CUDAGraph methods. Replay-end records enqueue notification, not GPU completion.
+
+The model driver requires exactly one configured model before construction.
+It uses the trainer’s window filtering policy and samples complete eligible
+training windows; all-NUL filtering follows the supplied configuration.
+
+Temporary bug reproductions and development checks belong in [`tmp/`](../tmp/README.md). Keep only reusable diagnostic commands here; save their generated evidence in `runs/`.

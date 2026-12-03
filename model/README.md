@@ -6,7 +6,7 @@ management lives in [`cuda_runtime/`](../cuda_runtime/README.md).
 
 ## Architecture: model mathematics
 
-[`architecture/`](architecture/) contains the authoritative model computations:
+[`architecture/`](architecture/README.md) contains the authoritative model computations:
 
 | Module | Responsibility |
 | --- | --- |
@@ -28,7 +28,7 @@ results and interval packing. Architecture classes inherit this common behavior.
 
 ## Runtime: model-specific execution
 
-[`runtime/`](runtime/) connects model methods to compilation, replay and efficient
+[`runtime/`](runtime/README.md) connects model methods to compilation, replay and efficient
 trajectory execution:
 
 | Module | Responsibility |
@@ -73,3 +73,5 @@ When changing an activation, attention module, pool or fusion, edit its actual
 architecture method. Change training formulas in `objective/`, and execution
 contracts or sharing in `runtime/`. The directory reorganization preserves model
 parameter names and state-dictionary checkpoint keys; imports use the new paths.
+
+Keep temporary architecture experiments and checks in [`tmp/`](../tmp/README.md); maintained model code must not depend on them.

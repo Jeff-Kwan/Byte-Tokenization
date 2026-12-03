@@ -27,3 +27,5 @@ preserving projection names and seeded initialization order.
 Training route planning, host metadata transfer and selected/reward execution
 live in `../runtime/routed_execution.py`; this directory defines the predictor
 computations used by both native and replay execution.
+
+Temporary mathematical checks and prototypes belong in [`tmp/`](../../tmp/README.md), not beside maintained architecture modules.

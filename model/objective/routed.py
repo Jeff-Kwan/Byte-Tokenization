@@ -133,7 +133,7 @@ class RoutedByteModel(nn.Module):
         if not count:
             return None
         pooled = self.pool_norms[0](self.pooling[0](hidden, interval_offsets(emit, count)))
-        return pooled.flatten(0, 1), pooled, counts
+        return pooled
 
     def _inference_threshold(self, threshold):
         if threshold == "auto":

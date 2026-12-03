@@ -5,7 +5,7 @@ import pytest
 import torch
 from cuda_runtime.cache import ReplayCache
 from cuda_runtime.lifetime import OwnedReplay
-from cuda_runtime.staging import OutputRegistry,retire_dependents,BorrowedInputs
+from cuda_runtime.staging import OutputRegistry,BorrowedInputs
 
 
 def test_owned_buffers_reject_overlap_and_retained_backward():

@@ -1,15 +1,32 @@
-"""Common cache bookkeeping; adapters own semantics, padding and CUDA cuda_runtime."""
+"""Common cache bookkeeping; adapters own semantics, padding and execution."""
 import time
+from dataclasses import dataclass
 from cuda_runtime.replay_policy import BucketDemand,smallest_compatible
-from cuda_runtime.lifetime import BoundaryEviction
 from cuda_runtime.spec import Allocation,Resources
+
+
+@dataclass
+class Replacement:
+    """Deferred count replacement, serviced only at a completed-step boundary."""
+    pending: object = None
+    blocked: int = 0
+
+    def propose(self, request):
+        self.pending = request
+
+    def needed(self, cache):
+        if (self.pending is None or cache.limit < 1 or self.pending in cache.entries
+                or len(cache.entries) < cache.limit or self.pending not in cache.demand.recent):
+            self.pending = None
+            return False
+        return True
 
 
 class ReplayCache:
     def __init__(self, limit, *, admission_hits=4, training=True, entries=None,resources=None):
         self.limit=limit;self.entries={} if entries is None else entries
         self.demand=BucketDemand(admission_hits=admission_hits)
-        self.retirement=BoundaryEviction() if training else None
+        self.retirement=Replacement() if training else None
         self.requests=self.captures=self.replays=self.hits=self.compatible_hits=self.evictions=0
         self.capture_ms=0.
         self.residency=None
@@ -77,14 +94,23 @@ class ReplayCache:
         self.replays+=1;self.hits+=int(hit);self.demand.accessed(key)
         if self.residency is not None:self.residency.accessed(self,key)
 
-    def finish(self,owner=None):
-        if self.retirement is not None:
-            if self.residency is not None:return self.residency.finish_counts()
-            owner=owner or (lambda entry:self.resources(entry).owner)
-            removed=self.retirement.finish(self.entries,self.demand,self.limit,owner)
-            self.evictions+=int(removed)
-            return removed
-        return False
+    def finish(self):
+        if self.retirement is None:
+            return False
+        if self.residency is None:
+            if not self.retirement.needed(self):
+                return False
+            # Standalone regions use the same lifetime/dependency transaction.
+            # Without begin_step(), this coordinator does no calibration or
+            # forward-path headroom planning.
+            from cuda_runtime.residency import ResidencyManager
+            manager = ResidencyManager()
+            def release(key):
+                del self.entries[key]
+                self.demand.forget(key)
+            manager.register(self, 'standalone', lambda key: (), release,
+                             resources=self.resources)
+        return self.residency.finish_counts()
 
     def stats(self):
         return dict(calls=self.requests,hits=self.hits,replays=self.replays,

@@ -1,7 +1,7 @@
 """Causal sliding-window self-attention using compiled PyTorch FlexAttention."""
 import torch
 from torch import nn
-from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+from torch.nn.attention.flex_attention import create_block_mask
 
 
 class LocalAttention(nn.Module):

@@ -12,7 +12,7 @@ from model.runtime.execution import TrainingExecution
 from experiments.tools.microbatch import backward_microbatch
 
 
-from experiments.data import open_bytes, offsets, windows, book_windows, filter_all_nul_windows, training_batches
+from experiments.data import open_bytes, offsets, windows, book_windows, training_windows, training_batches
 from experiments.tools.optimizer import make_training_optimizer, optimizer_step, set_learning_rate, learning_rate_metrics
 from experiments.tools.model_factory import models
 from experiments.tools.metrics import Metrics
@@ -40,6 +40,8 @@ def save_weights(out, instances, filename="weights.pt"):
 
 
 def train(config, out, device):
+    from experiments.tools.config import normalize_config
+    config = normalize_config(config)
     with ExitStack() as resources:
         return _train(config, out, device, resources)
 
@@ -49,14 +51,8 @@ def _train(config, out, device, resources):
     execution_batch = config.microbatch_size or config.batch_size
     full_step_replay = config.cuda_graph_train_step
     train_bytes = open_bytes(config.data, "train")
-    train_lengths = None
-    drop_book_tails = getattr(config, "drop_book_tails", False)
-    if getattr(config, "within_book", False):
-        train_lengths = book_windows(config.data, "train", len(train_bytes), config.length,
-                                     drop_tails=drop_book_tails)
-    excluded_nul = []
-    if train_lengths is not None and getattr(config, 'filter_all_nul_windows', True):
-        train_lengths, excluded_nul = filter_all_nul_windows(train_bytes, train_lengths)
+    drop_book_tails = config.drop_book_tails
+    train_lengths, excluded_nul = training_windows(config, train_bytes)
     if config.epochs is not None:
         window_count = len(train_lengths) if train_lengths is not None else math.ceil(len(train_bytes) / config.length)
         per_epoch = (window_count // config.batch_size if drop_book_tails else
@@ -64,12 +60,12 @@ def _train(config, out, device, resources):
         if per_epoch == 0:
             raise ValueError("no complete training batch available")
         config.steps = per_epoch * config.epochs
-    schedule_steps = getattr(config, "cosine_schedule_steps", None) or config.steps
+    schedule_steps = config.cosine_schedule_steps or config.steps
     if schedule_steps < config.steps:
         raise ValueError("cosine schedule steps must cover the requested training steps")
     torch.manual_seed(config.seed)
     instances = models(config, device)
-    cpu_threads = getattr(config, "cpu_threads", None)
+    cpu_threads = config.cpu_threads
     if cpu_threads is not None:
         torch.set_num_threads(cpu_threads)
     out.mkdir(parents=True, exist_ok=True)
@@ -104,14 +100,14 @@ def _train(config, out, device, resources):
         runtime_cleanup.callback(executions[name].close)
     train_starts = list(train_lengths) if train_lengths is not None else None
     loader = None
-    if getattr(config, "pinned_input", True):
+    if config.pinned_input:
         from experiments.tools.input_pipeline import PinnedWindowLoader
         loader = resources.enter_context(PinnedWindowLoader(train_bytes, config.batch_size, config.length, device))
-    tail_steps = getattr(config, "loss_tail_steps", 0)
+    tail_steps = config.loss_tail_steps
     tail_sums = {n: torch.zeros((), device=device, dtype=torch.float64) for n in instances} if tail_steps else {}
     tail_counts = {n: 0 for n in instances}
     from experiments.tools.training_telemetry import TrainingTelemetry, compact_replay_stats, buffered_telemetry
-    book_boundaries=(np.load(Path(config.data)/'train_offsets.npy').tolist() if getattr(config,'within_book',False) else [])
+    book_boundaries=(np.load(Path(config.data)/'train_offsets.npy').tolist() if config.within_book else [])
     telemetry={n:TrainingTelemetry(out/'ceiling_events.jsonl',model_name=n,book_offsets=book_boundaries,levels=len(m.gates))
                for n,m in instances.items() if getattr(m,'gates',())}
     for n,tracker in telemetry.items():instances[n].training_observer=tracker
@@ -129,7 +125,7 @@ def _train(config, out, device, resources):
             for row, start in enumerate(batch):
                 length = train_lengths[start] if train_lengths is not None else min(config.length, len(train_bytes) - start)
                 by_length.setdefault(length, []).append((row, start))
-            details_every = getattr(config, "log_details_every", 0)
+            details_every = config.log_details_every
             details = bool(details_every and step % details_every == 0)
             logging = step == 1 or step == config.steps or step % config.log_every == 0 or details
             metrics = {name: Metrics(config, details=details) for name in instances} if logging else {}
@@ -159,21 +155,21 @@ def _train(config, out, device, resources):
                     loader.mark_consumed()
             for name, opt in opts.items():
                 if not full_step_replay:
-                    optimizer_step(instances[name], opt, getattr(config, "max_grad_norm", None))
+                    optimizer_step(instances[name], opt, config.max_grad_norm)
             for execution in executions.values():
                 execution.finish_step()
             if step == 1 or step % config.checkpoint_every == 0 or step == config.steps:
                 save_weights(out, instances)
                 print(f"Saved weights.pt at step {step}", flush=True)
-            retain_every = getattr(config, "retain_checkpoint_every", None)
-            if step in getattr(config, "retain_checkpoint_steps", []) or (retain_every and step % retain_every == 0):
+            retain_every = config.retain_checkpoint_every
+            if step in config.retain_checkpoint_steps or (retain_every and step % retain_every == 0):
                 save_weights(out, instances, f"weights-step-{step}.pt")
                 print(f"Retained weights-step-{step}.pt", flush=True)
             if logging:
                 report = dict(step=step, elapsed_seconds=time.perf_counter() - training_started, **learning_rate_metrics(config, lr),
                               models={n: m.summary() for n, m in metrics.items()},
                               replay={n: execution.stats() for n, execution in executions.items() if execution.backbone is not None})
-                if not getattr(config,'detailed_replay_logging',False):
+                if not config.detailed_replay_logging:
                     report['replay']={n:compact_replay_stats(v) for n,v in report['replay'].items()}
                 elapsed=report['elapsed_seconds']
                 report['mean_step_wall_ms']=1000*(elapsed-previous_log_elapsed)/(step-previous_log_step)
