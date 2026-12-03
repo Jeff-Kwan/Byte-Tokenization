@@ -38,7 +38,7 @@
     "mode": "min"
   },
   "seed": 2222,
-  "execution": {
+  "cuda_runtime": {
     "worker_fasta_handles": "reopen_in_worker_init",
     "smoke_cpu_threads": 1
   }
