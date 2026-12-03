@@ -27,7 +27,6 @@ class RewardGraphs:
         self.coarse_bucket_size = coarse_bucket_size
         self.bucket_rows = bucket_rows
         self.byte_budget = None if cache_gib is None else int(cache_gib * 2**30)
-        self.pool_bytes = {}
         self.pool_shapes = {}
         self.graphs = self.cache.entries
         self.shared_inputs = {}
@@ -47,7 +46,6 @@ class RewardGraphs:
         if not self.shared_refs[shared]:
             del self.shared_refs[shared]
             del self.shared_inputs[shared]
-        self.pool_bytes.pop(key)
         self.pool_shapes.pop(key)
         self.demand.forget(key)
         if self.cache.residency is not None:self.cache.residency.dirty=True
@@ -57,7 +55,7 @@ class RewardGraphs:
         borrowed={(tensor.device,tensor.untyped_storage().data_ptr())
                   for key,entry in self.graphs.items() for i,tensor in enumerate(entry.inputs)
                   if len(key[0][i])>3}
-        return cache_footprint(self.pool_bytes,self.graphs,borrowed)
+        return cache_footprint(self.graphs,borrowed)
 
     def _trim(self,*,limit=None,incoming=0,keep=()):
         manager=self.cache.residency
@@ -77,10 +75,13 @@ class RewardGraphs:
 
     def _reserve_for(self,rows,slots):
         estimate=0
-        if self.pool_bytes:
+        if self.graphs:
+            from cuda_runtime.accounting import private_pool_reserved,graph_pools
+            reserved=private_pool_reserved()
             nearest=min(self.pool_shapes,key=lambda k:abs(self.pool_shapes[k][0]-rows)+abs(self.pool_shapes[k][1]-slots))
             old_rows,old_slots=self.pool_shapes[nearest]
-            estimate=self.pool_bytes[nearest]*rows/old_rows*max(1.,slots/max(1,old_slots))
+            retained=sum(reserved.get(pool,0) for pool in graph_pools((self.graphs[nearest].graph,)))
+            estimate=retained*rows/old_rows*max(1.,slots/max(1,old_slots))
         before=self.cache_footprint()['total_bytes']
         self._trim(limit=self.max_shapes-1,incoming=estimate)
         self.last_budget_decision=dict(reason='admit_for_measurement',budget_bytes=self.byte_budget,
@@ -218,9 +219,6 @@ class RewardGraphs:
             self.graphs[key] = entry
             self.entry_shared_key[key] = shared_key
             self.shared_refs[shared_key] = self.shared_refs.get(shared_key, 0) + 1
-            pool = graph.pool()
-            self.pool_bytes[key] = sum(segment["total_size"] for segment in torch.cuda.memory_snapshot()
-                                       if segment["segment_pool_id"] == pool)
             self.pool_shapes[key] = (target_rows, slots)
             # Finish candidate measurement before unrelated budget retirements.
             self.cache.capture_finished(capture_started)
@@ -247,8 +245,9 @@ class RewardGraphs:
         return ordinary()
 
     def stats(self):
-        return dict(**self.cache.stats(),pool_GiB=sum(self.pool_bytes.values())/2**30,
-            cache_footprint=self.cache_footprint(),last_budget_decision=self.last_budget_decision,
+        footprint=self.cache_footprint()
+        return dict(**self.cache.stats(),pool_GiB=footprint['private_pool_bytes']/2**30,
+            cache_footprint=footprint,last_budget_decision=self.last_budget_decision,
             budget_GiB=None if self.byte_budget is None else self.byte_budget/2**30,
             admission_rejections=self.admission_rejections,capacities=sorted(self.pool_shapes.values()),
             logical_rows=self.logical_rows,physical_rows=self.physical_rows,
@@ -303,7 +302,8 @@ class AttentionBackboneGraphs:
     def step_boundary(self):
         """After backward/optimizer; the shared manager retires dependency closures."""
         self.residency.end_step()
-        self.layout.step_boundary();self.result.step_boundary();self.selected.step_boundary();self.upstream.step_boundary()
+        self.residency.finish_counts()
+        self.upstream.sources.retain(self.upstream.resident_owners())
 
     def encode(self, tokens):
         if tokens.is_cuda and self.model.training and torch.is_grad_enabled():self.residency.begin_chunk()
@@ -325,7 +325,6 @@ class AttentionBackboneGraphs:
             self.reward.shared_inputs.clear()
             self.reward.shared_refs.clear()
             self.reward.entry_shared_key.clear()
-            self.reward.pool_bytes.clear()
             self.reward.pool_shapes.clear()
         self.residency.clear_step()
         gc.collect();torch.cuda.empty_cache()

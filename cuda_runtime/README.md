@@ -123,3 +123,47 @@ and 100 measured steps, without tracing/logging/checkpoints. Before/after:
 40.39/40.52 ms per step (+0.3%), 1.56 GiB peak allocated and 7.78 GiB peak
 reserved in both. Short-window NVML utilization was 98.6%/92.8%; step time is
 unchanged within this single comparison, but this is not a utilization guarantee.
+
+## PyTorch 2.15 native runtime APIs
+
+Private reservation uses `memory_stats_as_nested_dict()` per-pool counters.
+Snapshots omit traces and remain confined to allocation/accounting events; live
+allocated bytes and outside-pool cotangents are still accounted separately.
+Captured resources declare the actual `CUDAGraph.pools()` identities, discovered
+through a scoped native capture-end hook rather than inferred from new pools.
+
+Pending count replacements across registered caches retire in one completed-step
+transaction: one quiescence and one post-release collection/remeasurement. Physical
+pressure still reclaims incrementally and verifies bytes actually released.
+Forward capture uses one explicit stream for warmup and capture and relies on
+native `torch.cuda.graph` entry for synchronization/cache preparation.
+
+The journal uses removable native lifecycle hooks. Replay-end is an enqueue
+notification, **not GPU completion**, and never authorizes retirement.
+
+Quick controls: 27 CPU checks passed in 5.55s. Tiny native GPU controls matched
+outputs, input/parameter gradients and own-gradient AdamW states exactly, including
+unused/frozen parameters, retained backward, pool accounting and lifecycle hooks.
+No full hierarchy compiler matrix, long stress or training was run for this change.
+
+Two candidates were evaluated rather than made into permanent alternatives:
+
+- Shared serial reward-style pools passed arbitrary-order replay with copied
+  outputs. A single three-shape synthetic case reduced private reservation from
+  42 to 22 MiB, but after keeping only the small graph, independent pools shrank
+  to 2 MiB while the shared pool retained 22 MiB. Keep independent reward pools
+  so sparse demand can release dense-regime residency without flushing all graphs.
+- Native module capture passed tiny gradient/optimizer checks but reproduced
+  an AccumulateGrad stream-mismatch warning. Native replay retains original
+  forward outputs and thus capture-stream parameter gradient nodes. Detaching
+  the captured non-view output removed the warning with identical updates,
+  confirming the cause; in-place detachment cannot handle encoder output views.
+  Keep storage-sharing detached parameter leaves, avoiding private closure edits
+  or additional output copies. Native module capture needs an upstream fix that
+  detaches retained outputs after backward capture before replacing this path.
+
+The pool comparison measured 100 serialized replay/output-copy calls at the end:
+0.0376/0.0284 ms host time for independent/shared pools. This is a tiny allocation
+experiment, not a hierarchy speedup claim. Native source and
+[pool-sharing semantics](https://docs.pytorch.org/docs/2.15/notes/cuda.html#sharing-memory-across-captures)
+were checked against the installed 2.15 runtime.

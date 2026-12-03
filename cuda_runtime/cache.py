@@ -79,7 +79,7 @@ class ReplayCache:
 
     def finish(self,owner=None):
         if self.retirement is not None:
-            if self.residency is not None:return self.residency.retire_count(self)
+            if self.residency is not None:return self.residency.finish_counts()
             owner=owner or (lambda entry:self.resources(entry).owner)
             removed=self.retirement.finish(self.entries,self.demand,self.limit,owner)
             self.evictions+=int(removed)

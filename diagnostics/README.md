@@ -55,4 +55,5 @@ ignored `runs/`.
 
 For a specifically requested lifetime investigation, wrap the operation in
 `diagnostics.capture_journal.capture_lifetime_journal(path)`. Importing it installs
-no hooks. The scoped context restores its hooks when finished.
+no hooks. The scoped context removes its native hook handles when finished; it never patches
+CUDAGraph methods. Replay-end records enqueue notification, not GPU completion.

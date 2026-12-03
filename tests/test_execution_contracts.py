@@ -100,20 +100,34 @@ def test_parameter_only_grad_query_releases_replay_use():
 
 
 def test_capture_journal_is_scoped_and_restores_hooks(tmp_path,monkeypatch):
+    import json
+    from collections import OrderedDict
     from types import SimpleNamespace
+    from torch.cuda import graphs
+    from torch.utils.hooks import RemovableHandle
     from diagnostics.capture_journal import capture_lifetime_journal
     import cuda_runtime.capture as capture
-    class Graph:
-        def capture_begin(self):pass
-        def capture_end(self):pass
-        def replay(self):pass
-        def reset(self):pass
-        def pool(self):return (1,2)
-    original=Graph.replay
-    monkeypatch.setattr(torch.cuda,'CUDAGraph',Graph)
+    registries={}
+    for event in ('capture_start','capture_end','instantiate','replay_start','replay_end','destroy'):
+        registry=OrderedDict();registries[event]=registry
+        def register(callback, registry=registry):
+            handle=RemovableHandle(registry);registry[handle.id]=callback
+            return handle
+        monkeypatch.setattr(graphs,'register_graph_'+event+'_hook',register)
     monkeypatch.setattr(torch.cuda,'current_stream',lambda:SimpleNamespace(cuda_stream=7))
-    with pytest.raises(ValueError),capture_lifetime_journal(tmp_path/'journal.jsonl'):
-        Graph().replay()
+    class Graph:
+        def pool(self):return (1,2)
+    graph=Graph();ref=weakref.ref(graph)
+    path=tmp_path/'journal.jsonl'
+    with pytest.raises(ValueError),capture_lifetime_journal(path):
+        for event,registry in registries.items():
+            for callback in list(registry.values()):callback({11,12} if event=='destroy' else graph)
+        del graph;gc.collect()
+        assert ref() is None  # Installed callbacks do not keep graphs alive.
         assert capture._JOURNAL is not None
         raise ValueError('end scope')
-    assert capture._JOURNAL is None and Graph.replay is original
+    assert capture._JOURNAL is None and not any(registries.values())
+    rows=[json.loads(line) for line in path.read_text().splitlines()]
+    assert [row['event'] for row in rows]==['journal_start','capture_begin','capture_end','instantiate','replay_start','replay_end','destroy','journal_end']
+    assert rows[-2]['graph_ids']==[11,12]
+    assert 'not GPU completion' in rows[0]['replay_end']

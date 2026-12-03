@@ -88,7 +88,9 @@ def test_inventory_deduplicates_pool_and_static_storage():
     m=ResidencyManager(mem);x=torch.ones(5)
     a=register(m,mem,'a',{'x':(object(),(x,x))})
     b=register(m,mem,'b',{'y':(object(),(x,))})
-    m.pool_owners={(a,'x'):{(1,2)},(b,'y'):{(1,2)}};m.current.add((b,'y'));m._refresh()
+    for cache in (a,b):
+        m._registration(cache).resources=lambda entry:Resources(tensors=entry[1],pools=((1,2),))
+    m.current.add((b,'y'));m._refresh()
     assert m.inventory['private_reserved_bytes']==100
     assert m.inventory['registered_private_reserved_bytes']==100
     assert m.inventory['idle_private_reserved_upper_bound_bytes']==0
@@ -192,3 +194,26 @@ def test_local_forward_cache_limits_reclaim_once_and_keep_candidate():
     assert manager.trim(cache,limit=1,keep=('candidate',))
     assert list(cache.entries)==['candidate']
     assert mem.syncs==1 and cache.evictions==2
+
+
+def test_pending_count_replacements_share_one_boundary_transaction():
+    mem=Memory();manager=ResidencyManager(mem)
+    a=register(manager,mem,'a',{'old':(object(),)})
+    b=register(manager,mem,'b',{'old':(object(),)})
+    owner=OwnedReplay(lambda x:x.square())
+    held=owner(torch.ones(2,requires_grad=True))
+    live=register(manager,mem,'live',{'old':(owner,)})
+    caches=(a,b,live);collections=[];snapshots=[]
+    footprint=lambda:tuple(len(c.entries) for c in caches)
+    mem.collect=lambda:collections.append(footprint())
+    def snapshot():snapshots.append(footprint());return []
+    mem.snapshot=snapshot
+    for cache in caches:
+        cache.limit=1;cache.demand.observe('new');cache.retirement.propose('new')
+    assert a.finish()  # Drains a and b together; the retained owner stays live.
+    assert not a.entries and not b.entries and live.entries
+    assert mem.syncs==1 and collections.count((0,0,1))==1 and snapshots.count((0,0,1))==1
+    assert a.evictions==b.evictions==1
+    assert not b.finish() and mem.syncs==1  # Other adapter finish calls are cheap.
+    held.sum().backward();del held
+    assert live.finish() and not live.entries

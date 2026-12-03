@@ -8,6 +8,7 @@ import torch
 from cuda_runtime.lifetime import OwnedReplay
 from cuda_runtime.spec import Resources
 from cuda_runtime.staging import BorrowedInputs
+from cuda_runtime.accounting import graph_pools
 
 
 def retained_tensors(values):
@@ -44,7 +45,8 @@ class TrainingEntry:
 def training_resources(owner, extra=()):
     tensors = getattr(owner, 'static_tensors', getattr(owner, 'static_inputs', ()))
     return Resources(owner=owner, dependencies=getattr(owner, 'producers', ()),
-        tensors=(*tensors, *retained_tensors((owner.resources, extra))))
+        tensors=(*tensors, *retained_tensors((owner.resources, extra))),
+        pools=graph_pools(getattr(owner, 'graphs', ())))
 
 
 @dataclass
@@ -90,4 +92,4 @@ class ForwardEntry:
 
     def inventory(self):
         return Resources(dependencies=tuple(x for x in self.resources if isinstance(x, OwnedReplay)),
-            tensors=(*self.inputs, *retained_tensors(self.resources)), pools=(tuple(self.graph.pool()),))
+            tensors=(*self.inputs, *retained_tensors(self.resources)), pools=graph_pools((self.graph,)))

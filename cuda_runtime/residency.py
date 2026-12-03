@@ -12,6 +12,7 @@ from collections import deque
 import torch
 from cuda_runtime import memory_metrics
 from cuda_runtime.spec import Allocation,Resources
+from cuda_runtime.accounting import private_pool_reserved
 from cuda_runtime.estimates import forecast
 
 
@@ -19,7 +20,7 @@ class CudaMemory:
     def allocated(self):return torch.cuda.memory_allocated()
     def peak(self):return torch.cuda.max_memory_allocated()
     def reset_segment(self):memory_metrics.reset_segment()
-    def snapshot(self):return [s for s in torch.cuda.memory_snapshot() if s['device']==torch.cuda.current_device()]
+    def snapshot(self):return [s for s in torch.cuda.memory_snapshot(include_traces=False) if s['device']==torch.cuda.current_device()]
     def owns(self,tensor):return tensor.is_cuda and tensor.device.index==torch.cuda.current_device()
     def synchronize(self):torch.cuda.synchronize()
     def collect(self):gc.collect();torch.cuda.empty_cache()
@@ -30,7 +31,7 @@ class CudaMemory:
         # A stale snapshot cannot say how current allocated bytes divide between
         # ordinary and private pools. Charge ALL live bytes against ordinary
         # reserve for a safe lower bound; refresh only if the decision needs it.
-        private_reserved=sum(s['total_size'] for s in snapshot if tuple(s['segment_pool_id'])!=(0,0))
+        private_reserved=sum(private_pool_reserved().values())
         return torch.cuda.mem_get_info()[0]+max(0,torch.cuda.memory_reserved()-private_reserved-torch.cuda.memory_allocated())
     def exact_available(self,snapshot):
         """Use only immediately after snapshot(), with no intervening work."""
@@ -61,7 +62,7 @@ class ResidencyManager:
         self.native_steps=[];self.native_envelope=0;self.events=deque(maxlen=128);self.clock=0;self.access={}
         self.snapshot=[];self.dirty=True;self.pending=None;self.phase=None
         self.segments=[];self.features={};self.capture_deferrals=0;self.reclaims=0
-        self.requests={};self.pool_owners={};self.inventory={};self.calibration_steps=0;self.unknown_captures=0
+        self.requests={};self.inventory={};self.calibration_steps=0;self.unknown_captures=0
         self.native_base_ordinary=0;self.native_origin=None;self.last_calibration=[]
         self.memory_epoch=0;self.entry_signature=None;self.deferred={};self.deferred_skips=0
         self.proposals=set()
@@ -162,8 +163,7 @@ class ResidencyManager:
             self.memory_epoch+=1;self.deferred.clear();self.pressure_failures.clear();self.entry_signature=signature
         for token,(r,entry) in entries.items():
             resource=r.resources(entry);owner=resource.owner
-            pools=self.pool_owners.get(token,set())
-            pools=pools|set(resource.pools)
+            pools=set(resource.pools)
             for pool in pools:refs.setdefault(pool,set()).add(token)
             closure=self._closure(token,entries)
             if not self._protected(closure,entries):eligible.add(token)
@@ -186,7 +186,6 @@ class ResidencyManager:
     def _drop_bookkeeping(self):
         """Never keep a removed owner alive until a later allocator snapshot."""
         self.access={token:clock for token,clock in self.access.items() if token[1] in token[0].entries}
-        self.pool_owners={token:pools for token,pools in self.pool_owners.items() if token[1] in token[0].entries}
         for owner,tokens in list(self.owner_tokens.items()):
             live={token for token in tokens if token[1] in token[0].entries and
                   self._registration(token[0]).resources(token[0].entries[token[1]]).owner is owner}
@@ -386,14 +385,13 @@ class ResidencyManager:
         if prediction is not None:self._error('capture',name,peak-prediction)
         self._remember(self.capture_observations,name,size,peak)
         self.pending=None;self.step_changed=True;snapshot=self.memory.snapshot()
-        self.pool_owners[(cache,key)]={tuple(s['segment_pool_id']) for s in snapshot if tuple(s['segment_pool_id'])!=(0,0)}-before.keys()
         self._refresh(snapshot)
         # Ownership growth, not net free-memory change: unrelated releases must
         # never cancel the candidate's physical footprint.
         entry=cache.entries.get(key)
         if entry is not None:
             resource=self._registration(cache).resources(entry)
-            owned_pools=self.pool_owners[(cache,key)]|set(resource.pools);pools={}
+            owned_pools=set(resource.pools);pools={}
             for segment in snapshot:
                 pool=tuple(segment['segment_pool_id'])
                 if pool in owned_pools:pools[pool]=pools.get(pool,0)+segment['total_size']
@@ -453,25 +451,53 @@ class ResidencyManager:
         self._drop_bookkeeping();self.memory.collect();self._refresh()
         return ordered
 
-    def retire_count(self,cache):
-        """Local bucket count replacement uses the same ownership transaction."""
-        retirement=cache.retirement;request=retirement.pending
-        if request is None:return False
-        if cache.limit<1 or request in cache.entries or len(cache.entries)<cache.limit or request not in cache.demand.recent:
-            retirement.pending=None;return False
+    def finish_counts(self):
+        """Drain all pending count replacements in one completed-step transaction.
+
+        Pressure reclamation remains incremental: only local count replacements
+        can select their full release set before physical memory is measured.
+        """
+        if self.active:return False
+        pending=[]
+        for registration in self.registrations:
+            cache=registration.cache;retirement=cache.retirement
+            if retirement is None or retirement.pending is None:continue
+            request=retirement.pending
+            if cache.limit<1 or request in cache.entries or len(cache.entries)<cache.limit or request not in cache.demand.recent:
+                retirement.pending=None
+            else:pending.append(cache)
+        if not pending:return False
         self.ensure_clock+=1
-        context=dict(path='count_replacement',region=cache.residency_name,request=repr(request))
+        context=dict(path='count_replacement',requests=[(c.residency_name,repr(c.retirement.pending)) for c in pending])
         key=self._pressure_key(0,False,context)
-        if self._recent_shortage(key,0):retirement.blocked+=1;self.pressure_skips+=1;return False
-        self._quiesce();entries=self._entries()
-        for candidate in cache.demand.eviction_order(cache.entries):
-            token=(cache,candidate);closure=self._closure(token,entries)
-            if self._protected(closure,entries):continue
-            self._release_closure(entries,closure);retirement.pending=None;self.dirty=True
-            return True
-        retirement.blocked+=1
-        self._shortage(self._pressure_key(0,False,context),0,float('-inf'),0)
-        return False
+        if self._recent_shortage(key,0):
+            self.pressure_skips+=1
+            return False
+        self._quiesce();entries=self._entries();selected=set()
+        for cache in pending:
+            # A previously chosen producer closure may already free this cache.
+            if sum((cache,key) not in selected for key in cache.entries)<cache.limit:
+                cache.retirement.pending=None
+                continue
+            for candidate in cache.demand.eviction_order(cache.entries):
+                if (cache,candidate) in selected:continue
+                closure=self._closure((cache,candidate),entries)
+                if self._protected(closure,entries):continue
+                selected|=closure
+                cache.retirement.pending=None
+                break
+            else:cache.retirement.blocked+=1
+        if selected:self._release_closure(entries,selected)
+        # Shared closures may satisfy later requests even when their own oldest
+        # candidate was protected. Do not retain obsolete replacement requests.
+        blocked=[]
+        for cache in pending:
+            if len(cache.entries)<cache.limit:cache.retirement.pending=None
+            elif cache.retirement.pending is not None:blocked.append(cache)
+        if blocked:
+            context=dict(path='count_replacement',requests=[(c.residency_name,repr(c.retirement.pending)) for c in blocked])
+            self._shortage(self._pressure_key(0,False,context),0,float('-inf'),0)
+        return bool(selected)
 
     def trim(self,cache,*,limit=None,byte_budget=None,footprint=lambda:0,incoming=0,keep=()):
         """Reclaim a cache's local excess with one safe synchronization.
@@ -575,7 +601,7 @@ class ResidencyManager:
         self.requests.clear();self.phase=None;self.dirty=True
         self.deferred.clear()
         self.operating.clear();self.proposals.clear()
-        self.owner_tokens.clear();self.access.clear();self.pool_owners.clear();self.entry_signature=None
+        self.owner_tokens.clear();self.access.clear();self.entry_signature=None
         self.pressure_failures.clear()
         self.static_storage.clear();self.shared_storage.clear()
 

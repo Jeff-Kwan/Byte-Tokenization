@@ -1,6 +1,7 @@
 """Model-independent capture with private cotangents and owned input buffers."""
 from contextlib import nullcontext
 import types
+import weakref
 import torch
 
 # Diagnostics installs its scoped journal here; ordinary capture does no logging.
@@ -20,9 +21,9 @@ def capture_forward(function,static,*,dtype=None,warmup=3):
     def autocast():return nullcontext() if dtype is None else torch.autocast('cuda',dtype=dtype,cache_enabled=False)
     with torch.cuda.stream(stream),torch.no_grad(),autocast():
         for _ in range(warmup):function(*static)
-    current.wait_stream(stream);torch.cuda.synchronize();torch.cuda.empty_cache()
+    current.wait_stream(stream)
     graph=torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph),torch.no_grad(),autocast():output=function(*static)
+    with torch.cuda.graph(graph,stream=stream),torch.no_grad(),autocast():output=function(*static)
     if journal is not None:
         journal.helper('helper_capture_end','forward',graph=id(graph),
                        warmup_stream=journal.stream(stream),pool=journal.pool_of(graph))
@@ -71,6 +72,9 @@ def capture_autograd(module, inputs, borrowed=None, resources=(),*,dtype=torch.b
     named = tuple(module.named_parameters())
     names = tuple(name for name, _ in named)
     parameters = tuple(parameter for _, parameter in named)
+    # Native module capture retains the original forward autograd graph, keeping
+    # capture-stream AccumulateGrad nodes attached to real parameters. Isolate
+    # those nodes with storage-sharing leaves; optimizer parameters stay intact.
     leaves = tuple(p.detach().requires_grad_(p.requires_grad) for p in parameters)
     samples = tuple((x.detach() if i in borrowed else torch.zeros_like(x)).requires_grad_(x.requires_grad)
                     for i,x in enumerate(inputs))
@@ -84,10 +88,17 @@ def capture_autograd(module, inputs, borrowed=None, resources=(),*,dtype=torch.b
         args, weights = values[:len(inputs)], values[len(inputs):]
         with annotation():
             return torch.func.functional_call(module, dict(zip(names, weights)), args)
-    with (nullcontext() if dtype is None else torch.autocast('cuda', dtype=dtype, cache_enabled=False)):
-        replay = torch.cuda.make_graphed_callables(forward, (*samples, *leaves),
-                    num_warmup_iters=2, allow_unused_input=True,
-                    **({'enable_annotations': True} if enable_annotations else {}))
+    # Discover native forward/backward pools without retaining temporary
+    # autotuning graphs that may be captured during warmup.
+    graphs=[]
+    handle=torch.cuda.graphs.register_graph_capture_end_hook(lambda graph:graphs.append(weakref.ref(graph)))
+    try:
+        with (nullcontext() if dtype is None else torch.autocast('cuda', dtype=dtype, cache_enabled=False)):
+            replay = torch.cuda.make_graphed_callables(forward, (*samples, *leaves),
+                        num_warmup_iters=2, allow_unused_input=True,
+                        **({'enable_annotations': True} if enable_annotations else {}))
+    finally:
+        handle.remove()
     if journal is not None:
         journal.helper('helper_capture_end','autograd',current_stream=journal.stream(),
                        replay=type(replay).__name__)
@@ -95,6 +106,7 @@ def capture_autograd(module, inputs, borrowed=None, resources=(),*,dtype=torch.b
     from cuda_runtime.staging import BorrowedInputs
     contract=BorrowedInputs.capture(inputs,borrowed) if borrowed else None
     owned=OwnedReplay(replay,parameters,resources,input_contract=contract)
+    owned.graphs=tuple({id(graph):graph for ref in graphs if (graph:=ref()) is not None}.values())
     owned.module=module
     owned.static_inputs=samples
     owned.static_tensors=replay_tensors(replay,parameters)
