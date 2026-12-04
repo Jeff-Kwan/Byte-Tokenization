@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from model.runtime.execution import TrainingExecution
+from cuda_runtime.memory_metrics import allocator_usage
 from experiments.tools.microbatch import backward_microbatch
 
 
@@ -198,6 +199,7 @@ def _train(config, out, device, resources):
                 report['mean_step_wall_ms']=1000*(elapsed-previous_log_elapsed)/(step-previous_log_step)
                 report['gpu_utilization']=window_average(gpu_sampler.samples,
                     training_started+previous_log_elapsed,training_started+elapsed) if gpu_sampler else None
+                report['vram']=allocator_usage(device)
                 report['gpu_utilization_error']=gpu_utilization_error or (gpu_sampler.error if gpu_sampler else None)
                 report['ceiling']={n:t.summary() for n,t in telemetry.items()}
                 previous_log_step,previous_log_elapsed=step,elapsed
@@ -218,6 +220,7 @@ def _train(config, out, device, resources):
     save_json(out/'training-summary.json',dict(steps=config.steps,elapsed_seconds=training_ended-training_started,
               gpu_utilization=window_average(gpu_sampler.samples,training_started,training_ended) if gpu_sampler else None,
               gpu_utilization_error=gpu_utilization_error or (gpu_sampler.error if gpu_sampler else None),
+              vram=allocator_usage(device),
               runtime=runtime_record,
               ceiling={n:t.summary() for n,t in telemetry.items()},
               replay={n:compact_replay_stats(execution.stats()) for n,execution in executions.items() if execution.backbone is not None}))

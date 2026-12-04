@@ -886,3 +886,15 @@ internal results; the existing `executed_routes_per_window` log metric remains.
 Historical saved JSON may contain `deduplicate_routes`; normalization discards
 it without restoring the retired behavior. Old dedup-on results do not describe
 the current algorithm. G1, ceiling isolation and `grad=None` remain supported.
+
+### Lightweight VRAM logging
+
+Training logs and `training-summary.json` include `vram` with current allocated
+and reserved bytes and cumulative allocated/reserved peaks from PyTorch's
+host allocator counters. Read only at existing log boundaries (normally every
+200 steps plus first/final) and the final summary. This adds a few host counter
+reads/JSON fields, not literal zero overhead; it adds no GPU synchronization,
+allocator snapshots, tensor transfers or per-step sampling. Existing peak
+harvesting preserves peaks across residency measurement resets. Peaks can
+include setup; counters cover this process's PyTorch allocator, including graph
+pools, rather than total device usage or other processes. CPU runs record null.

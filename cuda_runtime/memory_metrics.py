@@ -25,3 +25,15 @@ def max_memory_allocated(device=None):
 
 def max_memory_reserved(device=None):
     harvest(device);return _peaks[_key(device)][1]
+
+
+def allocator_usage(device):
+    """Host allocator counters only: no synchronization, snapshots or resets."""
+    if torch.device(device).type != 'cuda':
+        return None
+    harvest(device)
+    peak_allocated, peak_reserved = _peaks[_key(device)]
+    return dict(allocated_bytes=torch.cuda.memory_allocated(device),
+                reserved_bytes=torch.cuda.memory_reserved(device),
+                peak_allocated_bytes=peak_allocated,
+                peak_reserved_bytes=peak_reserved)
