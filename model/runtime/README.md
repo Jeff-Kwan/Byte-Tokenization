@@ -24,6 +24,6 @@ offline `replay_costs`; `replay_horizon` sets its training horizon.
 Training cache admission uses shared residency/headroom, with no graph-count or
 per-region GiB quota.
 
-[Cost preparation](../../profiling/README.md) ·
+[Cost preparation](../../diagnostics/README.md) ·
 [Adapter contracts and shared-provider behavior](../../docs/reports/IMPLEMENTATION_REFERENCE.md#model-execution-adapters) ·
 [Verification](../../docs/reports/SHARED_DOWNSTREAM_REPLAY.md)

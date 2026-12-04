@@ -88,9 +88,9 @@ Evidence: [full production report](../../runs/profiling/adaptive-allocation-gpu/
 
 ## Setup, cleanup and uncertainty
 
-`diagnostics.checkpoint_churn` is the single reusable direct checkpoint-churn
+`diagnostics.measure_training` is the single reusable direct checkpoint-churn
 command; it imports only maintained infrastructure and requires explicit paths.
-`profiling.replay_costs` supplies the separate executable four-capture preparation
+`diagnostics.replay_costs` supplies the separate executable four-capture preparation
 workflow. Its input/setup and capture-accounting contracts have CPU coverage;
 the new end-to-end calibration CLI has not received a separate GPU run. It uses
 independent selected input leaves unless real borrowed bindings are supplied,

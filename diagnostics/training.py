@@ -37,8 +37,8 @@ import time
 import torch
 
 from cuda_runtime import memory_metrics
-from profiling.metrics import CallProxy, NvmlSampler, statistics_ms, window_average
-from profiling.setup import SetupMeasurements, compiler_snapshot, compiler_delta
+from diagnostics.metrics import CallProxy, NvmlSampler, statistics_ms, window_average
+from diagnostics.setup import SetupMeasurements, compiler_snapshot, compiler_delta
 from cuda_runtime.accounting import private_pool_reserved
 
 

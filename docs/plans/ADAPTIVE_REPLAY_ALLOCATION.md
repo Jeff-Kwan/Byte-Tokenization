@@ -46,7 +46,7 @@ removing them.
 | `cuda_runtime/residency.py` | One shared physical-feasibility authority, reservations, dependency protection and retirement transactions |
 | `cuda_runtime/estimates.py` and accounting helpers | Contextual memory forecasts, observed-error feedback and deduplicated physical resources |
 | `model/runtime/` | Region registration, semantic compatibility, exact capture inputs, padding/staging and model-derived work features |
-| `profiling/` | Separately invoked cost preparation and performance measurement |
+| `diagnostics/` | Separately invoked cost preparation and performance measurement |
 
 Use the existing allocation/resource contracts. Remove process-local class
 replacement, method monkeypatching, predictor proxies and hiding entries from a

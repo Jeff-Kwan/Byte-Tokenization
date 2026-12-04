@@ -20,6 +20,6 @@ Hierarchy training defaults to G2 with route deduplication off; baselines use G1
 | `hg38-hyenadna.json` | Pinned upstream hg38 source/data provenance and preparation settings |
 
 [Training and queue usage](../experiments/README.md) ·
-[Replay-cost preparation](../profiling/README.md)
+[Replay-cost preparation](../diagnostics/README.md)
 
 Keep configuration drafts in `tmp/`, datasets in `data/`, and run artifacts in `runs/`.

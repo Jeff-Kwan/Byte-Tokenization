@@ -72,5 +72,5 @@ must be copied before the owner is overwritten.
 [Raw reports](../../runs/profiling/stock-setup-reuse-20261204/comparison.json),
 [cache controls](../../runs/profiling/stock-setup-reuse-20261204/controls.json),
 [source snapshots](../../runs/profiling/stock-setup-reuse-20261204/source/),
-[shared pipeline](../../profiling/README.md) and
+[shared pipeline](../../diagnostics/README.md) and
 [execution proposal](../plans/REUSE_NTP_GRAPH_FOR_REWARDS.md).

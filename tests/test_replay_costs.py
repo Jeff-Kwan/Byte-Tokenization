@@ -2,7 +2,7 @@
 import json
 from contextlib import nullcontext
 from types import SimpleNamespace
-from profiling.replay_costs import _route_anchors
+from diagnostics.replay_costs import _route_anchors
 import pytest
 import torch
 

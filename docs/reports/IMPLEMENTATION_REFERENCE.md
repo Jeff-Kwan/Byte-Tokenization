@@ -117,7 +117,7 @@ that horizon. Saved JSON configs use `replay_costs` and `replay_horizon` fields.
 There is no policy selector or automatic training calibration.
 
 Prepare inputs separately using
-[`profiling.replay_costs.prepare_costs`](../../profiling/replay_costs.py), passing real
+[`diagnostics.replay_costs.prepare_costs`](../../diagnostics/replay_costs.py), passing real
 packed selected/reward `PredictorInputs`. The callable uses one representative
 capacity per region and at most four predictor captures, including repeated
 captures. It measures selected forward/backward, no-grad reward forward and whole
@@ -133,7 +133,7 @@ A seed change alone does not require recalibration. Cost extrapolation is frozen
 for a run; improving its model is separate from changing scheduler behavior.
 
 For fixed-batch shared providers, use
-`profiling.replay_costs --execution-protocol reward-first-shared-training-v1`
+`diagnostics.replay_costs --execution-protocol reward-first-shared-training-v1`
 or `prepare_shared_costs(model, selected)`. One full-training entry supplies
 forward-plus-copy reward costs and forward/backward NTP costs, with two captures
 inside the same four-capture budget. Separate and shared artifacts are not
@@ -241,7 +241,7 @@ removable lifecycle hooks; replay-end means enqueue, never GPU completion.
 Use focused output/gradient/optimizer, ownership and variable-shape controls for
 changed interfaces. The shared GPU workflow reuses one compiled hierarchy.
 [`diagnostics/`](../../diagnostics/README.md) commands run only when invoked directly;
-[`profiling/`](../../profiling/README.md) owns measurement infrastructure. Put temporary
+[`diagnostics/`](../../diagnostics/README.md) owns measurement infrastructure. Put temporary
 checks in [`tmp/`](../../tmp/README.md), raw evidence in `runs/`, and findings in
 [`docs/reports/`](README.md). Algorithm rationale and limitations
 are in [the allocation conclusion](ADAPTIVE_REPLAY_ALLOCATION.md).
@@ -297,7 +297,7 @@ execution options, device and Torch/CUDA/backend settings; validation runs once
 during setup. Baseline
 whole-step replay does not require predictor anchors.
 
-[`profiling.replay_costs.prepare_costs`](../../profiling/replay_costs.py) prepares
+[`diagnostics.replay_costs.prepare_costs`](../../diagnostics/replay_costs.py) prepares
 anchors separately from real packed predictor inputs. Training never calibrates
 event timings or invents bootstrap costs. `PredictorCosts` keeps the accepted
 parameter-linear/global-attention work proxy in the model adapter. Reuse an
@@ -336,7 +336,7 @@ there is no extra training switch.
 Shared execution requires a cost artifact declaring
 `reward-first-shared-training-v1` with forward-only reward and full-training NTP
 anchors for one B-row provider. Prepare it explicitly with
-`python -m profiling.replay_costs --config CONFIG --checkpoint WEIGHTS --output COSTS --execution-protocol reward-first-shared-training-v1`.
+`python -m diagnostics.replay_costs --config CONFIG --checkpoint WEIGHTS --output COSTS --execution-protocol reward-first-shared-training-v1`.
 Separate-predictor batching needs its matching separate artifact; incompatible
 protocols fail setup. Calibration is never launched by training.
 
@@ -400,8 +400,7 @@ by the training caller.
 `cuda_runtime/` owns model-independent capture, staging, borrowing, autograd-buffer
 ownership, cache scheduling and shared memory residency. It must not import model
 implementations. Model adapters supply callables, capacities, resources and
-dependencies. Profiling and standalone load diagnostics remain in `profiling/`
-and `diagnostics/`; they are not automatic training prerequisites.
+dependencies. Profiling and standalone load diagnostics live in `diagnostics/`; they are not automatic training prerequisites.
 
 When changing an activation, attention module, pool or fusion, edit its actual
 architecture method. Change training formulas in `objective/`, and execution
@@ -418,7 +417,7 @@ Supply the actual setup and complete-step callable. Regions wrap execution
 boundaries, not mathematical layer hooks:
 
 ```python
-from profiling.training import TrainingProfiler
+from diagnostics.training import TrainingProfiler
 
 with TrainingProfiler('cuda') as meter:
     with meter.region('model_setup'):
@@ -465,7 +464,7 @@ in `tmp/`, raw evidence in `runs/`, and findings in `docs/reports/`.
 Run the separate offline preparation command before enabling economic training:
 
 ```bash
-.venv/bin/python -m profiling.replay_costs --config CONFIG.json \
+.venv/bin/python -m diagnostics.replay_costs --config CONFIG.json \
   --checkpoint WEIGHTS.pt --output runs/replay-costs.json
 ```
 
@@ -486,14 +485,14 @@ coarse work. Nothing retries or substitutes smaller B/T/G. An unsuccessful repea
 capture writes an explicitly partial artifact and exits nonzero; training rejects
 partial artifacts.
 
-`profiling.replay_costs.prepare_costs` also accepts an isolated model/data setup. It needs no existing cost
+`diagnostics.replay_costs.prepare_costs` also accepts an isolated model/data setup. It needs no existing cost
 file and constructs no scheduler. Supply real packed predictor tensors, capacity
 and optional `BufferBinding` producer declarations; do not call it amid a training
 step or use guessed timing values to bootstrap scheduling.
 
 ```python
 import torch
-from profiling.replay_costs import PredictorInputs, prepare_costs
+from diagnostics.replay_costs import PredictorInputs, prepare_costs
 
 # model and tokens come from the usual model factory and filtered training data.
 # selected_masks and reward_masks/rows are real sampled packed route inputs.
@@ -534,108 +533,72 @@ separate from training; real failures and partial measurements remain explicit.
 
 ## Diagnostic execution and metric scopes
 
-### Training timing and memory
+### Unified training measurement
 
-From the repository root, using a saved training configuration:
-
-```bash
-.venv/bin/python -m diagnostics.measure_training --config configs/pg19-comparison-256d-film.json --warmup 20 --steps 100 --output runs/timing-hierarchy
-.venv/bin/python -m diagnostics.measure_training --config configs/pg19-comparison-256d-baseline-4.json --warmup 20 --steps 100 --output runs/timing-baseline
-```
-
-`--config` is required and must contain exactly one model specification.
-Architecture, dimensions, layers, fusion, data path, batch/context/G and
-compile/replay options come from it. There are no architecture presets in this
-command. It uses the shared model factory and production `TrainingExecution`;
-new supported architectures need no separate measurement script. CUDA and BF16
-follow the current training measurement protocol.
-
-`--output` must be a new directory. Optional `--checkpoint` loads named-model
-weights; otherwise initialization uses the config seed. Full AdamW executes at
-LR0 and a final check verifies unchanged weights. Optimizer/RNG/cache state still
-advances. Filtered, complete real training windows follow the trainer's data
-policy; the deterministic shuffled order repeats if necessary, without shrinking
-the requested batch. Training logging, checkpoints and validation are excluded.
-
-All metrics use **one model setup**, through the shared
-[`TrainingProfiler`](../../profiling/README.md):
-
-- Total setup, pre-warmup/warmup and first caller-defined replay-ready time.
-- Inclusive compiler timers/cache counters and native capture recording time.
-- Clean wall/stream mean, median and P95 step time; optional NVML availability
-  is reported explicitly rather than treating missing coverage as zero use.
-- Setup and measured allocated/reserved peaks, warmed reservation and private
-  graph-pool reservation; replay statistics before and after measurement.
-
-Hierarchy configurations must include `replay_costs`, pointing to a compatible
-offline artifact; use `profiling.replay_costs` to prepare one explicitly.
-
-Defaults:20 warmup steps,500 measured steps, no component trace.
-`--trace-steps 3` adds a separate diagnostic pass on the same prepared model,
-with named input/forward/backward/optimizer and available runtime-region costs.
-`--setup-memory` adds setup allocator snapshots around cache release and capture.
-These options add diagnostic overhead; they are outside clean step timing.
-
-The full `report.json` contains config and metrics; an optional trace is written
-to `trace.json`, and stdout prints a short summary. Failures/OOM write their
-traceback and exit nonzero. No fallback lowers B/G or disables configured
-execution features. Setup ends after the requested warmup; readiness records
-only the first observed replay condition, not coverage of all future shapes.
-Check replay/compiler counters for continued adaptation during timing.
-
-Compiler/stage/component timings overlap and must not be added together.
-Component memory peaks are device-wide, not exclusive ownership. A complete-step
-CUDA graph can be opaque; its forward/backward/optimizer appear together unless
-it supplies finer annotations. Use the Python profiler API to remeasure or trace
-an already prepared custom callable without another compile. No runs or checks
-are launched on import or as part of training.
-
-### Learned-checkpoint churn
+`diagnostics.measure_training` replaces the separate checkpoint-churn and
+checkpoint-profiling drivers. It supports one configured baseline or hierarchy,
+with optional checkpoint weights. Architecture, dimensions, layers, fusion,
+batch/context/G, deduplication, ceiling and compile/replay settings come from the
+saved configuration and production `TrainingExecution`.
 
 ```bash
-.venv/bin/python -m diagnostics.checkpoint_churn \
-  --config runs/MODEL/config.json --checkpoint runs/MODEL/weights.pt \
-  --costs runs/COSTS.json --rng-state runs/INITIAL_RNG.pt \
-  --scheduler-horizon 42792 --output runs/checkpoint-churn
+.venv/bin/python -m diagnostics.measure_training \
+  --config CONFIG.json --checkpoint WEIGHTS.pt --output runs/training-profile \
+  --warmup 200 --steps 800 --sync-steps 400 --trace-steps 3 --final-steps 200
 ```
 
-This is the single maintained learned-checkpoint churn command. It uses the
-production scheduler and saved architecture, batch/context/G, deduplication and
-ceiling settings. It accepts exactly one configured model with hierarchy replay.
-Checkpoint, config, frozen cost anchors and a new output directory are explicit;
-there are no model-width, fusion or checkpoint presets. It does not calibrate
-costs, resume optimizer learning, run validation or launch full training.
+Defaults:200 warmup,800 asynchronous measured steps,200 final asynchronous steps;
+synchronized timing, traces and phase fences default to zero. `--async-steps`
+is an alias for `--steps`. All phases reuse one model, optimizer and live replay
+runtime. `--final-steps 0` omits the final window. Full forward/backward/AdamW runs
+at LR0; final controls check unchanged parameters and finite losses. Complete-step
+baseline graphs already contain backward/optimizer and are invoked only once.
+Smaller microbatches are rejected rather than silently changing the workload.
+Filtered complete training windows follow the configured data policy.
 
-Defaults are 200 warmup steps, 800 clean measured steps and 200 clean final steps
-on later data. `--scheduler-horizon` is required and must extend beyond every
-window, representing continued training rather than ending at the measured step.
-`--trace-steps N` adds a separate component trace before final timing; it defaults
-to zero. `--rng-state` optionally restores an existing initial CPU/CUDA state,
-or writes it once after model/runtime setup for matched comparisons.
+`--config` must specify exactly one model. `--output` must be a new directory.
+Hierarchy replay requires compatible offline costs and a continuing horizon that
+extends beyond **all** phases; `--costs` and `--scheduler-horizon` override saved
+settings. No online calibration occurs. Optional `--rng-state` creates or restores
+initial CPU/CUDA RNG after runtime setup. Optional `--separate-predictors` selects
+the separate-pool execution reference with its own matching cost artifact.
 
-Full forward/backward/AdamW runs at LR0; a final exact check confirms parameters
-are unchanged. Fresh optimizer and graph caches are used. Training windows follow
-the configured filtering policy and deterministic seeded order. The command keeps
-B/context/G intact and treats CUDA/OOM failures as failures, with no workload
-reduction or replay disabling.
+Asynchronous, synchronized and final timing restart the same initial data/RNG
+stream. Caches, scheduler and optimizer moments continue advancing; this is not
+a cache-reset randomized A/B experiment. Synchronized timing fences every step;
+`--fenced-steps N` instead adds an intrusive region-latency diagnostic outside
+clean timing. `--trace-steps N` records component/backward ranges and kernels on
+the same model, also outside clean timing. `--setup-memory` adds detailed setup
+snapshots. No diagnostic is attached to normal training.
 
-`report.json` retains source/config/checkpoint identities, setup/compiler costs,
-clean-window timing, utilization, VRAM and before/after runtime counters.
-`windows.main` and `windows.final` summarize per-region captures, evictions,
-capture time, native calls/reasons, planner decisions and scheduler CPU overhead.
-`native-reasons.json` separates missing compatible replay from estimated-cost
-native execution and includes available capacities, frozen cost estimates and
-admission reasons. These estimates are not per-call timing measurements.
-`steps.jsonl` records existing host route metadata and source identities; sparse
-ceiling events stay buffered. No additional device transfer, phase fence or
-per-step allocator snapshot is introduced. Optional tracing is excluded from
-clean timing; the final window includes all execution costs after that trace.
+`report.json` retains config/checkpoint/source identities, setup/compiler/capture
+costs, per-window wall/stream mean/median/P95, utilization, allocator peaks,
+region captures/evictions/capture time, scheduler CPU/wall overhead and native
+calls/reasons by region/shape. `native-reasons.json` contains per-window deltas,
+including available capacities and estimated costs where exposed by the runtime.
+Both region totals and reward/NTP role deltas are retained for shared providers.
+Host routing counts and requested/served capacities accompany shared dispatch;
+ceiling events stay buffered. No additional routing GPU transfer is introduced.
+Memory boundary snapshots include parameter/gradient/optimizer storage and graph
+pools. Peak counters use the runtime's shared accounting so residency measurement
+resets do not erase earlier peaks. Failures write nonzero-exit evidence rather than reducing B/T/G.
 
-For a matched dedup-off reference, `--separate-predictors` selects the existing
-separate NTP/reward execution protocol and requires its own compatible cost
-artifact. The default uses normal production selection, including shared
-providers for supported fixed batches. Both arms can restore the same
-`--rng-state`; the override changes execution only and is not a training flag.
+Public autograd node hooks label captured backward during traces/fences only.
+CUPTI graph IDs separate graph-contained GPU work from ordinary launches;
+missing IDs are unknown. Ordinary launches do not measure a complete native
+predictor's latency. Kernel categories describe whole fused kernels. Nested
+ranges overlap; stream durations are not necessarily exclusive work and allocator
+peaks are device-wide, not exclusive component ownership. A complete-step graph
+can remain opaque without finer internal annotations. Missing NVML coverage is
+reported explicitly.
+
+The reusable [`TrainingProfiler`](../../diagnostics/training.py) remains available
+for custom prepared callables. Its `measure()` and `trace()` reuse caller-owned
+execution without reconstructing the model. Verification:28 focused CPU controls passed in4.81s, covering measurement
+reducers, entrypoint validation, offline-cost contracts and snapshot exclusions.
+Both measurement and cost-preparation CLI help commands loaded successfully.
+Baseline/shared/separate GPU wiring has not been rerun for this change; no GPU
+benchmark or new performance result is claimed.
 
 ### Training load stress
 
@@ -705,9 +668,16 @@ Patch age is relative to emission boundaries, not absolute window position. Byte
 NLL at position j predicts that byte from j−1; emission at j first affects the
 prediction at j+1. Edge/censored patches and bin definitions are documented in the
 generated report. Different models choose different patches, so age-conditioned
-NLL comparisons alone do not establish a causal fusion effect. Emission statistics
-describe thresholded decisions, not gate confidence; word categories are ASCII
-based. Empty statistics are reported as null.
+NLL comparisons alone do not establish a causal fusion effect. Boundary placement describes thresholded decisions; word categories are ASCII
+based. Gate confidence is reported separately for all, emitted and skipped
+positions, excluding the final window byte just as placement does. Statistics
+include mean p, mean/median max(p,1-p), Bernoulli entropy in bits, and fractions
+with confidence >=90%, >=99% and >=99.9%. These are probability statistics;
+saturated sigmoid outputs do not recover logit magnitude. JSON and Markdown
+include confidence summaries; `gate-confidence.csv` provides tabular groups.
+New shared caches store probabilities from the same inference pass. Older caches
+remain readable and explicitly report unavailable confidence; recollect to obtain
+it. Empty groups have zero count and null statistics.
 
 ### Generation
 
@@ -798,3 +768,12 @@ See [shared downstream replay](SHARED_DOWNSTREAM_REPLAY.md),
 [production allocation](LEAN_REPLAY_PRODUCTION.md),
 [allocation conclusions](ADAPTIVE_REPLAY_ALLOCATION.md) and
 [PyTorch runtime controls](PYTORCH_215_RUNTIME_CONTROLS.md) for results and limitations.
+
+## Checkpoint profiling evidence
+
+The temporary shared-provider profiling workflow has GPU evidence under
+`tmp/bilinear_profile/results/`. Its frozen source and build-specific kernel-stage
+mapping remain investigation evidence. The maintained equivalent is now
+`diagnostics.measure_training`, described above; there is no second checkpoint
+profiling command. The consolidation has CPU-only verification, with no new GPU
+benchmark or performance claim.

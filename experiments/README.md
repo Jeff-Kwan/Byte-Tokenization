@@ -23,11 +23,11 @@ and validation machinery lives in [tools/](tools/README.md).
 Queue preparation writes configs and frozen source without launching; use
 `--launch` explicitly. `--wide` prepares the 256D and 128-256-128 comparisons.
 Queue workers continue after a failed run. Hierarchy replay requires compatible
-offline [replay costs](../profiling/README.md); queues do not calibrate them.
+offline [replay costs](../diagnostics/README.md); queues do not calibrate them.
 
 `data.training_windows` supplies configured book/tail/NUL filtering. Source
 snapshots include `experiments/`, `model/` and `cuda_runtime/` Python files,
 excluding hidden/generated directories.
 
 [Model code](../model/README.md) · [Analysis](../analysis/README.md) ·
-[Profiling](../profiling/README.md) · [Diagnostics](../diagnostics/README.md)
+[Diagnostics and profiling](../diagnostics/README.md)

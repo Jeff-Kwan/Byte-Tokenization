@@ -25,7 +25,7 @@ def probe_parser(description):
 
 
 def probe_data(args):
-    """Collect once, or load immutable aligned costs/masks/raw bytes on CPU.
+    """Collect once, or load immutable aligned costs/masks/gate probabilities/raw bytes on CPU.
 
     This is inference I/O, not another analysis entrypoint. Both probes use the
     same validation sampler, checkpoint selection and cache/provenance contract.
@@ -54,13 +54,18 @@ def probe_data(args):
         for entry in meta['models']:
             with np.load(cache / entry['arrays'], allow_pickle=False) as archive:
                 costs, masks = archive['costs'], archive['emissions']
+                probabilities = archive['probabilities'] if 'probabilities' in archive else None
             if costs.shape != raw.shape or masks.shape != raw.shape or masks.dtype != np.bool_:
                 raise ValueError('probe arrays must match the shared [windows, bytes] tokens')
             if not np.isfinite(costs).all():
                 raise ValueError('nonfinite byte costs in probe cache')
             if entry['label'] in arrays:
                 raise ValueError('duplicate probe label')
-            arrays[entry['label']] = dict(costs=costs, emissions=masks)
+            if probabilities is not None and (probabilities.shape != raw.shape or
+                    not np.isfinite(probabilities).all() or
+                    np.any((probabilities < 0) | (probabilities > 1))):
+                raise ValueError('gate probabilities must be finite aligned arrays in [0,1]')
+            arrays[entry['label']] = dict(costs=costs, emissions=masks, probabilities=probabilities)
         return meta, raw, arrays
 
     args.output.mkdir(parents=True, exist_ok=True)
@@ -139,7 +144,7 @@ def probe_data(args):
         model.load_state_dict(state)
         del saved, state
         model = model.to('cuda').eval()
-        costs, masks = [], []
+        costs, masks, probabilities = [], [], []
         with torch.no_grad():
             for _, tokens, valid, lengths in validation_batches(config, stream, starts, [first.length]*len(starts), 'cuda'):
                 with autocast(torch.device('cuda')):
@@ -147,9 +152,11 @@ def probe_data(args):
                 n = len(lengths)
                 costs.append(result['byte_costs'][:n, 0].float().cpu().numpy())
                 masks.append(result['actions'][0][:n, 0].cpu().numpy())
+                probabilities.append(result['probabilities'][0][:n, 0].float().cpu().numpy())
                 del result
         filename = f'model-{i:03d}.npz'
-        np.savez_compressed(cache / filename, costs=np.concatenate(costs), emissions=np.concatenate(masks))
+        np.savez_compressed(cache / filename, costs=np.concatenate(costs), emissions=np.concatenate(masks),
+                            probabilities=np.concatenate(probabilities))
         meta['models'].append(dict(label=label, run=str(run.resolve()), checkpoint=str(checkpoint.resolve()),
             checkpoint_sha256=sha(checkpoint), config_sha256=sha(run / 'config.json'), model_key=key, arrays=filename))
         print(f'{label}: collected {len(starts)} validation windows', flush=True)

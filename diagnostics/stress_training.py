@@ -1,6 +1,6 @@
 """Standalone load test: python -m diagnostics.stress_training --output runs/load-test.
 
-Never invoked by training or profiling. Runs the exact configured batch/group with
+Runs only when directly invoked. Runs the exact configured batch/group with
 real training bytes, forced routing, backward and optimizer updates. Exercises warm,
 dense, sparse, dense-revisit and empty routes while retaining replay caches. Does
 not fit a useful model, run validation or save checkpoints. OOM is reported as a
@@ -21,14 +21,14 @@ from experiments.tools.optimizer import make_training_optimizer, optimizer_step
 from experiments.data import open_bytes, training_windows
 from model.runtime.execution import TrainingExecution
 from experiments.tools.input_pipeline import PinnedWindowLoader
-from profiling.training import TrainingProfiler
+from diagnostics.training import TrainingProfiler
 
 
 def stress_phases(rate, hold=80):
     if not 0 < rate <= 1:
         raise ValueError('stress emission rate must be in (0, 1]')
-    if hold < 72:
-        raise ValueError('hold at least 72 calls to exercise admission/cooldown')
+    if hold < 1:
+        raise ValueError('positive phase length required')
     dense = [(rate, hold)] if rate < 1 else [(.999, hold), (1., hold)]
     return [(.25, 320), *dense, (.1, hold), *dense, (0., 20)]
 

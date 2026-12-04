@@ -26,5 +26,5 @@ Adapters provide callables, capacities and resources to `ReplayAllocation` and
 `ResidencyManager`; `PoolLease` coordinates shared training providers.
 
 [Integration, scheduling and lifetime contracts](../docs/reports/IMPLEMENTATION_REFERENCE.md#cuda-runtime-contracts) ·
-[Cost preparation](../profiling/README.md) ·
+[Cost preparation](../diagnostics/README.md) ·
 [Verification and results](../docs/reports/SHARED_DOWNSTREAM_REPLAY.md)

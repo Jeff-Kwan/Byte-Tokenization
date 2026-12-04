@@ -1,5 +1,5 @@
 import pytest
-from profiling.metrics import window_average,statistics_ms
+from diagnostics.metrics import window_average,statistics_ms
 
 
 def test_utilization_uses_measurement_window_and_duration():
@@ -16,7 +16,7 @@ def test_stream_statistics():
 
 
 def test_component_memory_counts_transient_peak_without_summing_nested_ranges():
-    from profiling.training import component_report
+    from diagnostics.training import component_report
     class Event:
         def elapsed_time(self, other):return 2.
     def scope(key, name):
@@ -43,7 +43,7 @@ def test_component_memory_counts_transient_peak_without_summing_nested_ranges():
 
 
 """Profiling instrumentation must not shadow mutable runtime counters."""
-from profiling.metrics import CallProxy
+from diagnostics.metrics import CallProxy
 
 
 def test_call_proxy_preserves_runtime_counter_updates():
@@ -78,7 +78,7 @@ def test_call_proxy_preserves_runtime_counter_updates():
 
 
 def test_compiler_timings_are_deltas_and_not_nested_sums():
-    from profiling.setup import compiler_delta
+    from diagnostics.setup import compiler_delta
     before=dict(timers={'_compile.compile_inner':(9.,)},counters={'inductor':{'fxgraph_cache_hit':3}})
     after=dict(timers={'_compile.compile_inner':(9.,2.),'backend':(1.5,)},
                counters={'inductor':{'fxgraph_cache_hit':5,'fxgraph_cache_miss':1}})

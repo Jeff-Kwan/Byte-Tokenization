@@ -25,7 +25,7 @@ def test_source_freeze_excludes_hidden_backups_and_non_training_tools(tmp_path,m
     root=tmp_path/'repo';root.mkdir()
     shutil.copytree(freezer.ROOT/'configs',root/'configs')
     for name in ('model/current.py','model/.ipynb_checkpoints/retired.py',
-                 'experiments/__pycache__/generated.py','profiling/tool.py','diagnostics/tool.py'):
+                 'experiments/__pycache__/generated.py','diagnostics/tool.py'):
         path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text('# fixture\n')
     monkeypatch.setattr(freezer,'ROOT',root)
     monkeypatch.setattr(freezer.subprocess,'check_output',lambda *a,**k:'fixture-head\n')

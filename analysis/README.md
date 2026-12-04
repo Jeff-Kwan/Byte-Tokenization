@@ -5,7 +5,7 @@ Reusable checkpoint analyses. Keep one script per analysis.
 | Module | Analysis |
 | --- | --- |
 | [analyze_patch_age.py](analyze_patch_age.py) | Per-byte NLL at integer byte distances after emission, distances before the next emission, and fractional patch age. Includes paired early/late patch comparisons and window-bootstrap uncertainty. |
-| [analyze_emissions.py](analyze_emissions.py) | Boundary placement: character/whitespace and word statistics, patch lengths, cross-model boundary overlap and rendered examples. |
+| [analyze_emissions.py](analyze_emissions.py) | Boundary placement, gate confidence/entropy, character/word statistics, patch lengths, boundary overlap and examples. |
 | [generate.py](generate.py) | Top-k checkpoint generation after a random validation passage. |
 | [probe_data.py](probe_data.py) | Shared argument parsing, checkpoint inference and immutable cache I/O; helper module, not an analysis command. |
 | `__init__.py` | Package marker; no analysis runs on import. |

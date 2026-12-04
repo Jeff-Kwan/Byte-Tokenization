@@ -1,6 +1,6 @@
 """Explicit offline native/replay/capture cost preparation from real input anchors.
 
-Run python -m profiling.replay_costs --config CONFIG --output COSTS, or
+Run python -m diagnostics.replay_costs --config CONFIG --output COSTS, or
 call prepare_costs(model, selected=..., reward=...) in an isolated setup.
 It never runs from training, constructs a scheduler or invents bootstrap costs.
 Two initial plus at most two repeated captures produce the accepted four-capture
@@ -21,7 +21,7 @@ from cuda_runtime.residency import ResidencyManager
 from model.runtime.backbone_graph import RewardGraphs
 from model.runtime.region_graph import SelectedGraphs
 from model.runtime.region_graph import SelectedRegion, attention_resources, capture_region
-from profiling.setup import compiler_delta, compiler_snapshot
+from diagnostics.setup import compiler_delta, compiler_snapshot
 
 
 @dataclass

@@ -1,4 +1,4 @@
-"""Emission behavior: lexical/character placement, patch lengths, overlap and examples."""
+"""Emission behavior: boundary placement, gate confidence, patch lengths and examples."""
 import itertools
 import json
 import numpy as np
@@ -18,6 +18,34 @@ def render(raw,mask):
     raw=np.asarray(raw,dtype=np.uint8)
     return '|'.join(bytes(part).decode('utf8','replace') for part in
         np.split(raw,np.flatnonzero(mask)+1)).replace('\n','\\n').replace('\r','\\r')
+
+
+def gate_confidence(probabilities, emissions):
+    """Modal Bernoulli confidence, split by observed emission decision.
+
+    Uses eligible placement positions (all but the last window byte). Missing
+    probabilities in an older cache are unavailable, never inferred from masks.
+    """
+    if probabilities is None:
+        return None
+    p=np.asarray(probabilities,dtype=np.float64)
+    if p.shape!=emissions.shape or not np.isfinite(p).all() or np.any((p<0)|(p>1)):
+        raise ValueError('gate probabilities must be finite aligned arrays in [0,1]')
+    p=p[:,:-1];mask=emissions[:,:-1]
+    confidence=np.maximum(p,1-p)
+    tiny=np.finfo(p.dtype).tiny
+    entropy=-(p*np.log2(np.maximum(p,tiny))+(1-p)*np.log2(np.maximum(1-p,tiny)))
+    groups={}
+    for name,keep in (('all',np.ones(p.shape,dtype=bool)),('emit',mask),('skip',~mask)):
+        values=confidence[keep]
+        groups[name]=dict(positions=int(values.size),
+            mean_probability=float(p[keep].mean()) if values.size else None,
+            mean_confidence=float(values.mean()) if values.size else None,
+            median_confidence=float(np.median(values)) if values.size else None,
+            mean_entropy_bits=float(entropy[keep].mean()) if values.size else None,
+            **{f'fraction_confidence_ge_{label}':float((values>=threshold).mean()) if values.size else None
+               for label,threshold in (('90pct',.9),('99pct',.99),('99_9pct',.999))})
+    return groups
 
 
 def summarize(raw, data, *, offset_range=3, example_bytes=220, examples=3):
@@ -64,6 +92,7 @@ def summarize(raw, data, *, offset_range=3, example_bytes=220, examples=3):
                 before=word_lengths.get(int(k),(0,0));word_lengths[int(k)]=(before[0]+int(counts[k]),before[1]+int(divided[k]))
         lengths=np.concatenate(length_arrays)
         result['models'][name]=dict(emissions=n,rate=rate,categories=cats,
+            gate_confidence=gate_confidence(z.get('probabilities'),z['emissions']),
             per_byte_emission_probability={str(i):dict(character=repr(chr(i)),occurrences=int(opp[i]),emissions=int(histogram[i]),probability=float(rates[i])) for i in np.flatnonzero(opp)},
             fraction_positions_with_near_fixed_character_rate=ratio(opp[(rates<.01)|(rates>.99)].sum(),opp.sum()),
             top_emission_bytes=[dict(byte=int(i),character=repr(chr(i)),share=float(histogram[i]/n)) for i in np.argsort(histogram)[::-1][:16] if histogram[i]] if n else [],
@@ -110,6 +139,13 @@ def write_results(report,output):
         writer=csv.DictWriter(file,fieldnames=('model','category','emissions','share','opportunities','emission_probability','lift'));writer.writeheader()
         for label,z in report['models'].items():
             for category,row in z['categories'].items():writer.writerow(dict(model=label,category=category,**row))
+    with (output/'gate-confidence.csv').open('w') as file:
+        fields=('model','group','positions','mean_probability','mean_confidence','median_confidence',
+                'mean_entropy_bits','fraction_confidence_ge_90pct','fraction_confidence_ge_99pct','fraction_confidence_ge_99_9pct')
+        writer=csv.DictWriter(file,fieldnames=fields);writer.writeheader()
+        for label,z in report['models'].items():
+            for group,row in (z['gate_confidence'] or {}).items():
+                writer.writerow(dict(model=label,group=group,**row))
     chars=list(b' \n.,-abcdefghijklmnopqrstuvwxyz')
     labels=['space','\\n','.',',','-']+list('abcdefghijklmnopqrstuvwxyz')
     values=np.array([[100*z['per_byte_emission_probability'].get(str(c),{'probability':np.nan})['probability'] for c in chars] for z in report['models'].values()])
@@ -132,12 +168,21 @@ def write_results(report,output):
         '| Model | Emission | Cuts after whitespace | Cuts inside words | Words split | Mean/median/P90 bytes |','|---|---:|---:|---:|---:|---|']
     for name,z in report['models'].items():
         c=z['categories'];lines.append(f"| {name} | {pct(z['rate'])} | {pct(c['after_whitespace']['share'])} | {pct(c['inside_word']['share'])} | {pct(z['word_split_fraction'])} | {number(z['mean_patch_length'])}/{number(z['median_patch_length'])}/{number(z['p90_patch_length'])} |")
+    lines+=['','## Gate confidence','',
+        'Confidence = max(p, 1-p); entropy is Bernoulli entropy in bits. Same positions as placement statistics.',
+        '', '| Model | Decisions | Positions | Mean p | Mean confidence | Entropy bits | Confidence >=99% |',
+        '|---|---|---:|---:|---:|---:|---:|']
+    for name,z in report['models'].items():
+        if z['gate_confidence'] is None:
+            lines.append(f'| {name} | unavailable (cache has no probabilities) | | | | | |')
+        for group,row in (z['gate_confidence'] or {}).items():
+            lines.append(f"| {name} | {group} | {row['positions']} | {pct(row['mean_probability'])} | {pct(row['mean_confidence'])} | {number(row['mean_entropy_bits'])} | {pct(row['fraction_confidence_ge_99pct'])} |")
     lines+=['','## Matched boundary overlap','','| Pair | F1 | Jaccard |','|---|---:|---:|']
     for pair,z in report['pairs'].items():lines.append(f"| {pair} | {number(z['f1'])} | {number(z['jaccard'])} |")
     for e in report['examples']:
         lines+=['','## Example', '',e['raw'],'']
         for name,text in e['models'].items():lines +=[name,'```text',text,'```','']
-    lines+=['','Character rates describe thresholded decisions, not gate-logit confidence. Empty denominators are null. ASCII word categories overlap; Unicode word parsing is not implied. Models choose their own boundaries, so comparisons do not isolate a causal architecture effect.']
+    lines+=['','Character rates describe thresholded decisions; confidence statistics use gate probabilities, not recovered logits. Older caches without probabilities require recollection for confidence. Empty denominators are null. ASCII word categories overlap; Unicode word parsing is not implied. Models choose their own boundaries, so comparisons do not isolate a causal architecture effect.']
     (output/'BOUNDARIES.md').write_text('\n'.join(lines)+'\n')
 
 

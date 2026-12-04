@@ -207,7 +207,7 @@ remaining blocker and the evidence, rather than claiming the implementation done
 
 ## 5. Prepare costs separately and keep telemetry cheap
 
-Extend `profiling.replay_costs.prepare_costs` to prepare a shared-provider artifact:
+Extend `diagnostics.replay_costs.prepare_costs` to prepare a shared-provider artifact:
 one representative full training entry, native/replay forward-only and
 forward/backward anchors, and whole capture/retirement costs including trimming.
 Keep the existing small capture budget; no additional capacity sweep. Record B,
