@@ -68,6 +68,5 @@
   "emission_ceiling": 0.5,
   "filter_all_nul_windows": true,
   "pinned_input": true,
-  "optimize_routes": true,
-  "deduplicate_routes": false
+  "optimize_routes": true
 }

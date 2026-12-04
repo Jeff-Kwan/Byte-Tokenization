@@ -25,7 +25,7 @@ GPU compiler caches live under [`cache/checks/`](../cache/README.md).
 CPU controls use no CUDA or compilation. `attention_reference.py` supplies the
 native attention oracle. `test_gpu_workflow.py` reuses one compiled G3 hierarchy
 for output, gradient, optimizer, routing, replay, shared-provider, inference,
-checkpoint and native-CUDA checks.
+checkpoint, native-CUDA and scheduler-free native-variable checks.
 
 [Workflow scope and tolerances](../docs/reports/IMPLEMENTATION_REFERENCE.md#correctness-workflow-and-limits) ·
 [Recorded outcomes](../docs/reports/PYTORCH_215_RUNTIME_CONTROLS.md)

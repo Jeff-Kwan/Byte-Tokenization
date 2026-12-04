@@ -148,7 +148,7 @@ def probe_data(args):
         with torch.no_grad():
             for _, tokens, valid, lengths in validation_batches(config, stream, starts, [first.length]*len(starts), 'cuda'):
                 with autocast(torch.device('cuda')):
-                    result = model(tokens, 1, threshold=threshold, deduplicate=True, valid_lengths=valid)
+                    result = model(tokens, 1, threshold=threshold, valid_lengths=valid)
                 n = len(lengths)
                 costs.append(result['byte_costs'][:n, 0].float().cpu().numpy())
                 masks.append(result['actions'][0][:n, 0].cpu().numpy())

@@ -144,13 +144,13 @@ def execute(args):
     total=args.warmup+args.async_steps+args.sync_steps+args.trace_steps+args.fenced_steps+args.final_steps
     config.replay_costs = str(Path(args.costs or config.replay_costs).resolve()) if (args.costs or config.replay_costs) else None
     config.replay_horizon = args.scheduler_horizon or config.replay_horizon or config.steps
-    if config.cuda_graph_backbone and (not isinstance(config.replay_horizon,int) or config.replay_horizon<=total):
+    if config.cuda_graph_backbone and not config.native_variable_regions and (not isinstance(config.replay_horizon,int) or config.replay_horizon<=total):
         raise ValueError('scheduler horizon must extend beyond whole diagnostic')
     report=dict(status='starting',arguments=vars(args),config=vars(config),sources={str(p.relative_to(ROOT)):file_hash(p) for folder in ('model','cuda_runtime','diagnostics')
         for p in (ROOT/folder).rglob('*.py') if not any(x.startswith('.') for x in p.relative_to(ROOT).parts)},
         checkpoint_sha256=file_hash(args.checkpoint) if args.checkpoint else None,config_sha256=file_hash(args.config),
         profile_source_sha256=file_hash(__file__),
-        controls='One configured model and live runtime across all phases; optional checkpoint or seeded initialization. LR0 full forward/backward/AdamW. Saved B/T/G, dedup/ceiling/objectives/precision unchanged. No training logging/checkpoints/validation. Matched initial RNG/data for async/sync/final; scheduler and optimizer state keep advancing.',
+        controls='One configured model and live runtime across all phases; optional checkpoint or seeded initialization. LR0 full forward/backward/AdamW. Saved B/T/G, ceiling/objectives/precision unchanged; all trajectories execute. No training logging/checkpoints/validation. Matched initial RNG/data for async/sync/final; scheduler and optimizer state keep advancing.',
         measurement_order=['warmup','asynchronous','per_step_synchronous','component_trace','phase_fenced_diagnostic','final_asynchronous'])
     counter=0; cursor=0; phase='setup'; fenced=False
     fence_rows=[]; dispatch=[]; losses=[]
@@ -198,7 +198,8 @@ def execute(args):
         stack.callback(observer.flush)
         report.update(model=name,parameters=sum(p.numel() for p in model.parameters()),
             torch=torch.__version__,device=torch.cuda.get_device_name(),
-            frozen_costs=json.loads(Path(config.replay_costs).read_text()) if graph is not None else None)
+            frozen_costs=json.loads(Path(config.replay_costs).read_text())
+                if graph is not None and not config.native_variable_regions else None)
 
         torch.manual_seed(config.seed)
         if args.rng_state:
@@ -291,7 +292,9 @@ def execute(args):
             return loss
 
         def state():
-            return dict(replay=graph.stats(),policy=graph.allocation.stats()) if graph is not None else dict(replay={},policy={})
+            allocation = getattr(graph, 'allocation', None)
+            return dict(replay=graph.stats() if graph is not None else {},
+                        policy=allocation.stats() if allocation is not None else {})
         def storage_bytes(tensors):
             seen={}
             for t in tensors:
@@ -300,14 +303,15 @@ def execute(args):
             return sum(seen.values())
         def memory_snapshot(label,detail=False):
             torch.cuda.synchronize()
-            if graph is not None:graph.residency.prepare_inventory()
+            residency = getattr(graph, 'residency', None)
+            if residency is not None:residency.prepare_inventory()
             item=dict(label=label,allocated_bytes=torch.cuda.memory_allocated(),reserved_bytes=torch.cuda.memory_reserved(),
                 peak_allocated_bytes=memory_metrics.max_memory_allocated(),peak_reserved_bytes=memory_metrics.max_memory_reserved(),
                 parameter_bytes=storage_bytes(model.parameters()),gradient_bytes=storage_bytes(p.grad for p in model.parameters()),
                 optimizer_state_bytes=storage_bytes(v for s in optimizer.state.values() for v in s.values()),
                 model_buffer_bytes=storage_bytes(model.buffers()),
                 private_pools=[dict(pool=p,bytes=b) for p,b in private_pool_reserved().items()],
-                inventory=graph.residency.inventory if graph is not None else None,replay=state()['replay'])
+                inventory=residency.inventory if residency is not None else None,replay=state()['replay'])
             if detail:dump(output/(label+'-allocator-snapshot.json'),torch.cuda.memory_snapshot(include_traces=False))
             memory.append(item)
         def snapshot_rng():return (torch.get_rng_state(),torch.cuda.get_rng_state_all())
@@ -334,7 +338,14 @@ def execute(args):
         warm=time.perf_counter()
         for index in range(args.warmup):
             last=step()
-            ready=(bool(graph.residency.execution) and all(v[0]=='replay' for v in graph.residency.execution.values())) if graph is not None else (not execution.full_step or execution.static_step is not None)
+            residency = getattr(graph, 'residency', None)
+            if residency is not None:
+                ready = bool(residency.execution) and all(v[0]=='replay' for v in residency.execution.values())
+            elif graph is not None:
+                stats = graph.stats()
+                ready = all(stats[name].get('replays', 0) > 0 for name in ('upstream', 'layout', 'result'))
+            else:
+                ready = not execution.full_step or execution.static_step is not None
             if ready:meter.setup.ready(index+1)
         torch.cuda.synchronize()
         meter.setup.finish(warm,args.warmup);meter.phase='idle'
@@ -426,9 +437,9 @@ def main(argv=None):
     if config.microbatch_size is not None and config.microbatch_size!=config.batch_size:
         p.error('this command measures full-batch execution; smaller microbatches are not supported')
     horizon=args.scheduler_horizon or config.replay_horizon or config.steps
-    if config.cuda_graph_backbone and (not isinstance(horizon,int) or horizon<=total):
+    if config.cuda_graph_backbone and not config.native_variable_regions and (not isinstance(horizon,int) or horizon<=total):
         p.error('supply a continuing scheduler horizon beyond every diagnostic window')
-    if config.cuda_graph_backbone and not (args.costs or config.replay_costs):
+    if config.cuda_graph_backbone and not config.native_variable_regions and not (args.costs or config.replay_costs):
         p.error('hierarchy replay requires a compatible offline cost artifact')
     output=Path(args.output).resolve()
     if output.exists():p.error('output directory already exists')

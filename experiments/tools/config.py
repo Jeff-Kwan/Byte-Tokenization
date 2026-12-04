@@ -24,9 +24,11 @@ def build_parser():
     training.add_argument("--compile-whole-baseline", action="store_true", help="compile the complete fixed-shape baseline and byte CE; validation uses the native model")
     training.add_argument("--cuda-graph-backbone", action=argparse.BooleanOptionalAction, default=None,
                           help="enable hierarchy encoder/gate and decoder region replay")
+    training.add_argument('--native-variable-regions', action='store_true',
+                          help='compiled native pooling/coarse/fusion/decoder/rewards on 128-token buckets; replay only fixed regions; no scheduler or calibration')
     training.add_argument("--cuda-graph-selected", action="store_true",
                           help="replay encoder, policy preparation, selected predictor and joint loss; training always uses selected-route byte NTP")
-    training.add_argument('--replay-costs', help='offline frozen hierarchy predictor costs JSON; required for hierarchy replay')
+    training.add_argument('--replay-costs', help='optional frozen predictor costs JSON; missing/incompatible costs are calibrated and cached at training setup')
     training.add_argument('--replay-horizon', type=int, help='remaining optimizer-step horizon for economic replay (defaults to training steps)')
     training.add_argument("--cpu-threads", type=int, help="CPU workers after seeded model initialization")
     training.add_argument("--coarse-bucket-size", type=int, default=128)
@@ -35,8 +37,6 @@ def build_parser():
     training.add_argument("--bucket-reward-rows", action="store_true")
     training.add_argument("--cuda-graph-reward", action="store_true",
                           help="forward-only replay of packed no-grad rewards for single-route NTP")
-    training.add_argument("--deduplicate-routes", action="store_true",
-                          help="execute each unique sampled boundary mask once per window")
     training.add_argument("--pinned-input", action="store_true",
                           help="stage byte windows through two reusable pinned host/device buffers")
     training.add_argument("--fused-regions", action=argparse.BooleanOptionalAction, default=True, help="compile actual block, pooling and fusion methods")
@@ -135,6 +135,8 @@ def normalize_config(config):
     policy = values.pop('reward_cache_policy', 'bucket')
     if policy != 'bucket':
         raise ValueError('only adaptive bucket replay is supported')
+    # Accept old saved configurations without restoring removed dedup behavior.
+    values.pop('deduplicate_routes', None)
     # Historical configs remain loadable, but retired training quotas must not
     # override shared residency/headroom planning. Replay has explicit flags.
     for field in ('coarse_graph_cache', 'reward_graph_cache', 'reward_graph_cache_gib'):
@@ -155,6 +157,11 @@ def normalize_config(config):
         # Baselines need no hierarchy adapter; gated models require selected replay.
         if result.cuda_graph_backbone is None:
             result.cuda_graph_backbone = result.cuda_graph_selected
+        if result.native_variable_regions:
+            # This is an execution mode, not a combination of legacy replay flags.
+            result.cuda_graph_backbone = result.cuda_graph_selected = True
+            result.optimize_routes = result.fused_regions = result.compile = True
+            result.coarse_bucket_size = 128
         if result.scale_widths is not None:
             widths = result.scale_widths
             if result.coarse_width is not None or len(widths) != 2 or widths[0] != result.width or any(len(layers)!=2 for layers in result.layers_per_scale):
@@ -197,6 +204,10 @@ def validate_training(config):
     if config.epochs is not None and config.epochs < 1:
         raise ValueError('epochs must be positive')
     hierarchy = any(len(layers)>1 for layers in config.layers_per_scale)
+    if config.native_variable_regions and (config.compile_whole_baseline or config.cuda_graph_train_step):
+        raise ValueError('native-variable-regions cannot use whole-baseline or whole-step capture')
+    if config.native_variable_regions and (not hierarchy or any(len(layers)!=2 for layers in config.layers_per_scale)):
+        raise ValueError('native-variable-regions requires two-scale hierarchy models')
     if hierarchy and config.group_size < 2 and config.lambda_route != 0:
         raise ValueError('group_size must be at least two for learned boundaries')
     if config.log_details_every < 0 or config.loss_tail_steps < 0:

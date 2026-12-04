@@ -17,11 +17,10 @@ def test_nul_filter_preserves_mixed_and_short_windows():
 
 @pytest.mark.parametrize('optimized',[False,True])
 @pytest.mark.parametrize('all_rejected',[False,True])
-@pytest.mark.parametrize('dedup',[False,True])
-def test_fast_ceiling_skips_only_rejected_window_and_matches_gradient(optimized,all_rejected,dedup):
+def test_fast_ceiling_skips_only_rejected_window_and_matches_gradient(optimized,all_rejected):
     torch.set_num_threads(1);torch.manual_seed(32)
     m=cpu_attention(AttentionHierarchy((1,1),dim=8,heads=2,window=4,post_depth=1,lambda_emit=.1,emission_ceiling=.5))
-    m.optimize_routes=optimized;m.deduplicate_routes=dedup
+    m.optimize_routes=optimized
     ref=copy.deepcopy(m);ref.emission_ceiling=None
     x=torch.randint(256,(2,8));a=torch.zeros(2,3,8,dtype=torch.bool)
     a[0,0,::2]=True;a[0,1,1::2]=True;a[0,2,::3]=True;a[1]=True
@@ -33,7 +32,7 @@ def test_fast_ceiling_skips_only_rejected_window_and_matches_gradient(optimized,
         return original(tokens,fine,rows,masks,*args,**kwargs)
     m._packed_route_objective=record
     result=m(x,3,actions=(a,));assert result['prediction_active'].tolist()==([False,False] if all_rejected else [True,False])
-    assert decoded==([] if all_rejected else [[0,1], [0,0] if dedup else [0,0,1,1]])
+    assert decoded==([] if all_rejected else [[0,1], [0,0,1,1]])
     if not all_rejected:
         assert not result['byte_costs'][1].any()
     h,z=ref.encode_policy_level(0,x);e=torch.ones_like(a);policy=(z.expand_as(a),a,e)

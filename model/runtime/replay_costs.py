@@ -54,8 +54,8 @@ class PredictorCosts:
         if not path:
             raise ValueError(
                 'Hierarchy replay requires --replay-costs with offline selected/reward '
-                'anchors. Prepare them separately with diagnostics.replay_costs; '
-                'training never calibrates costs automatically.')
+                'anchors. Training resolves them automatically at setup; direct runtime '
+                'callers can prepare them with diagnostics.replay_costs.')
         self.values = json.loads(Path(path).read_text())
         self.execution_protocol=execution_protocol
         expected=execution_protocol or 'separate-predictors'

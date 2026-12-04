@@ -34,7 +34,7 @@ class TrainingTelemetry:
             if key not in self._seen:self.examined+=1;self._seen.add(key)
             if not blocked and not (self.levels>1 and level==0):
                 self.actual[f'selected_level{level}']+=a[0]
-                self.actual[f'reward_level{level}']+=sum(n for i,n in enumerate(a) if i and representatives[i]==i)
+                self.actual[f'reward_level{level}']+=sum(a[1:])
             if not any(n > int(opportunities*ceiling) for n,opportunities in zip(a,e)):continue
             self.level_triggers[level]+=1
             if key in self._skipped:continue
@@ -46,10 +46,10 @@ class TrainingTelemetry:
                 book_index=book,first_triggering_level=level,sampled_emission_counts=a,eligible_counts=e))
 
     def volumes(self,level,counts,eligible,first,rejected):
-        for a,representatives,blocked in zip(counts,first,rejected):
+        for a,blocked in zip(counts,rejected):
             if blocked:continue
             self.actual[f'selected_level{level}']+=a[0]
-            self.actual[f'reward_level{level}']+=sum(n for i,n in enumerate(a) if i and representatives[i]==i)
+            self.actual[f'reward_level{level}']+=sum(a[1:])
 
     def capacity(self, region, rows, slots):self.padded[region]+=rows*slots
 
@@ -92,6 +92,8 @@ def compact_replay_stats(stats):
         for row in allocation.get('role_served', ()):
             replays[row['role']] += row['calls']
         regions['role_replays'] = dict(replays)
+    for field in ('backend', 'coarse_bucket_size'):
+        if field in stats:regions[field]=stats[field]
     if stats.get('execution_protocol') is not None:
         regions['execution_protocol'] = stats['execution_protocol']
     return regions

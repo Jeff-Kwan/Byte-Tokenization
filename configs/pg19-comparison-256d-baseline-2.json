@@ -72,6 +72,5 @@
     "swa"
   ],
   "pinned_input": true,
-  "optimize_routes": true,
-  "deduplicate_routes": false
+  "optimize_routes": true
 }

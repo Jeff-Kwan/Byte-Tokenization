@@ -77,6 +77,18 @@ def _train(config, out, device, resources):
     (out / 'training_filter.json').write_text(json.dumps(dict(
         rule='exclude all-NUL tiled training windows only', excluded_starts=excluded_nul,
         excluded_windows=len(excluded_nul)))+'\n')
+    from copy import copy
+    from experiments.tools.replay_costs import ensure_replay_costs
+    execution_configs = {}
+    for (name, model), layers in zip(instances.items(), config.layers_per_scale):
+        setup = copy(config)
+        setup.layers_per_scale = [layers]
+        setup.replay_costs = ensure_replay_costs(model, setup)
+        execution_configs[name] = setup
+    if len(execution_configs) == 1:
+        config.replay_costs = next(iter(execution_configs.values())).replay_costs
+    save_json(out / 'replay-cost-artifacts.json',
+              {name: setup.replay_costs for name, setup in execution_configs.items()})
     with (out / "config.json").open("x") as file:
         json.dump(vars(config), file, indent=2)
         file.write("\n")
@@ -96,7 +108,7 @@ def _train(config, out, device, resources):
     executions = {}
     for name, model in instances.items():
         model.train()
-        executions[name] = TrainingExecution(model, opts[name], config)
+        executions[name] = TrainingExecution(model, opts[name], execution_configs[name])
         runtime_cleanup.callback(executions[name].close)
     train_starts = list(train_lengths) if train_lengths is not None else None
     loader = None
@@ -111,6 +123,17 @@ def _train(config, out, device, resources):
     telemetry={n:TrainingTelemetry(out/'ceiling_events.jsonl',model_name=n,book_offsets=book_boundaries,levels=len(m.gates))
                for n,m in instances.items() if getattr(m,'gates',())}
     for n,tracker in telemetry.items():instances[n].training_observer=tracker
+    from cuda_runtime.utilization import NvmlSampler, window_average
+    gpu_sampler=None;gpu_utilization_error=None
+    if device.type=='cuda':
+        try:
+            gpu_sampler=NvmlSampler(uuid=torch.cuda.get_device_properties(device).uuid,interval=1.)
+            resources.callback(gpu_sampler.close)
+            gpu_sampler.start()
+        except Exception as error:
+            gpu_utilization_error=repr(error)
+            if gpu_sampler is not None:gpu_sampler.close()
+            gpu_sampler=None
     previous_log_step=0;previous_log_elapsed=0.
     training_started = time.perf_counter()
     with (out / "training.jsonl").open("w") as log, buffered_telemetry(telemetry):
@@ -173,6 +196,9 @@ def _train(config, out, device, resources):
                     report['replay']={n:compact_replay_stats(v) for n,v in report['replay'].items()}
                 elapsed=report['elapsed_seconds']
                 report['mean_step_wall_ms']=1000*(elapsed-previous_log_elapsed)/(step-previous_log_step)
+                report['gpu_utilization']=window_average(gpu_sampler.samples,
+                    training_started+previous_log_elapsed,training_started+elapsed) if gpu_sampler else None
+                report['gpu_utilization_error']=gpu_utilization_error or (gpu_sampler.error if gpu_sampler else None)
                 report['ceiling']={n:t.summary() for n,t in telemetry.items()}
                 previous_log_step,previous_log_elapsed=step,elapsed
                 for tracker in telemetry.values():tracker.flush()
@@ -186,8 +212,12 @@ def _train(config, out, device, resources):
                 save_json(out / f"evaluation-epoch-{step // per_epoch}.json", report)
                 for model in instances.values():
                     model.train()
+    training_ended=time.perf_counter()
+    if gpu_sampler is not None:gpu_sampler.close()
     for tracker in telemetry.values():tracker.flush()
-    save_json(out/'training-summary.json',dict(steps=config.steps,elapsed_seconds=time.perf_counter()-training_started,
+    save_json(out/'training-summary.json',dict(steps=config.steps,elapsed_seconds=training_ended-training_started,
+              gpu_utilization=window_average(gpu_sampler.samples,training_started,training_ended) if gpu_sampler else None,
+              gpu_utilization_error=gpu_utilization_error or (gpu_sampler.error if gpu_sampler else None),
               runtime=runtime_record,
               ceiling={n:t.summary() for n,t in telemetry.items()},
               replay={n:compact_replay_stats(execution.stats()) for n,execution in executions.items() if execution.backbone is not None}))

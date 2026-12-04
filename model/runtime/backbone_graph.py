@@ -260,11 +260,11 @@ class AttentionBackboneGraphs:
         self.model = model
         from model.runtime.region_graph import ResultGraphs, SelectedGraphs, UpstreamGraphs
         from model.runtime.policy_graph import PolicyLayoutGraphs
-        # Dedup-on keeps its packed multi-row reward adapter. The explicit
-        # override is for a diagnostic control, not a training configuration.
-        self.shared_downstream = (not model.deduplicate_routes and reward_replay) if shared_downstream is None else shared_downstream
-        if self.shared_downstream and (model.deduplicate_routes or not reward_replay):
-            raise ValueError('shared downstream requires dedup off and reward replay enabled')
+        # Fixed batches normally share providers. Explicit separate dispatch is
+        # retained for microbatch/tail execution and diagnostic comparisons.
+        self.shared_downstream = reward_replay if shared_downstream is None else shared_downstream
+        if self.shared_downstream and not reward_replay:
+            raise ValueError('shared downstream requires reward replay enabled')
         if self.shared_downstream:
             from model.runtime.shared_downstream import SharedDownstream
             self.downstream = self.selected = SharedDownstream(model, max_shapes, coarse_bucket_size)

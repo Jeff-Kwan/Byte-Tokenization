@@ -1,7 +1,8 @@
 # Diagnostics
 
 Directly invoked profiling, replay-cost preparation and execution diagnostics.
-No automatic training or preflight hooks.
+Cost preparation is also called by training setup on a cache miss; other
+diagnostics run only when invoked directly. No preflight hooks.
 
 | Module | Job |
 | --- | --- |

@@ -105,19 +105,17 @@ class AttentionHierarchy(RoutedByteModel):
         self.pooling = nn.ModuleList(pooling_factory(dim, out_dim=scale_dims[i+1], **pool_heads)
                                      for i in range(len(self.gates)))
         self.pool_norms = nn.ModuleList(nn.RMSNorm(scale_dims[i+1], eps=1e-5) for i in range(len(self.gates)))
-        self.deduplicate_routes = False
         self.optimize_routes = False
         self.readout = nn.Linear(dim, 256, bias=False)
 
     def forward(self, tokens, group_size=2, *, actions=None, ablate_coarse=False, stage_backbone=None,
-                threshold="auto", deduplicate=None, valid_lengths=None):
+                threshold="auto", valid_lengths=None):
         """Run one scale or a hierarchy.
 
         By default, training samples and eval uses threshold 0.5. Explicit
         ``threshold=None`` requests stochastic sampling even in eval mode.
         ``threshold`` emits deterministically where the gate probability reaches
         the threshold, so a single route can be evaluated without sampling.
-        ``deduplicate`` overrides the configured exact route deduplication flag.
         Optimized selected/upstream replay is a joint ``loss.backward()``
         training backend. Only the joint loss remains differentiable; returned
         component losses, logits and probabilities are detached diagnostics.
@@ -152,14 +150,11 @@ class AttentionHierarchy(RoutedByteModel):
             fine, precomputed_logits, prepared = encode(tokens)
         else:
             fine = run_stage(0, self.embedding(tokens))[:, None]
-        use_dedup = self.deduplicate_routes if deduplicate is None else deduplicate
         if self.gates and self.training and torch.is_grad_enabled():
             from model.runtime.routed_execution import routed_training
             return routed_training(self, tokens, fine, routes, actions[0], run_stage,
-                                      ablate_coarse, threshold, use_dedup,
+                                      ablate_coarse, threshold,
                                       prepared=prepared, precomputed_logits=precomputed_logits)
-        if self.gates and use_dedup:
-            return self._deduplicated_result(tokens, fine, routes, actions[0], run_stage, ablate_coarse, threshold, valid_available)
         if self.gates:
             available = (torch.ones(batch, routes, length, dtype=torch.bool, device=tokens.device)
                          if valid_available is None else valid_available)
@@ -180,7 +175,7 @@ class AttentionHierarchy(RoutedByteModel):
         return hidden, self.gates[0](hidden).squeeze(-1).float()
 
     def _hierarchy_result(self, tokens, fine, policy, intervals, run_stage, ablate):
-        """Original full-group execution, also used when no duplicates are found."""
+        """Full-group evaluation using every requested route."""
         batch, routes, _ = policy[1].shape
         if intervals is None:
             coarse = fine.new_empty(batch, routes, 0, self.coarse_dim)
@@ -195,28 +190,6 @@ class AttentionHierarchy(RoutedByteModel):
         if self.post is not None:
             fused = self.post(fused.flatten(0, 1)).unflatten(0, (batch, routes))
         return self._result(fused, tokens, [policy])
-
-    def _deduplicated_result(self, tokens, fine, routes, actions, run_stage, ablate, threshold, available=None):
-        from model.runtime.route_dedup import unique_routes
-        batch, length = tokens.shape
-        if available is None:
-            available = torch.ones(batch, routes, length, dtype=torch.bool, device=tokens.device)
-        policy, _ = self._emit_intervals(fine, actions, available, threshold=threshold, pool=False)
-        rows, masks, inverse = unique_routes(policy[1])
-        if rows is None:
-            intervals = self._pack_intervals(fine, policy[1])
-            result = self._hierarchy_result(tokens, fine, policy, intervals, run_stage, ablate)
-            result["unique_routes"] = batch * routes
-            result["dedup_fallback"] = True
-            return result
-        scores, costs = self._packed_route_objective(tokens, fine, rows, masks, run_stage, ablate)
-        # Restore the original G samples AFTER cross-entropy. Autograd sums each
-        # representative's multiplicities; routing sees the unchanged LOO group.
-        scores = scores[:, 0].index_select(0, inverse).unflatten(0, (batch, routes))
-        costs = costs[:, 0].index_select(0, inverse).unflatten(0, (batch, routes))
-        result = self._result(None, tokens, [policy], byte_objective=(scores, costs))
-        result["unique_routes"] = rows.numel()
-        return result
 
     def _packed_route_objective(self, tokens, fine, rows, masks, run_stage, ablate, *, slots=None, prepared=None, identity_rows=False):
         """Score a packed set of routes, sharing byte projections by window."""

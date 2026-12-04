@@ -69,6 +69,5 @@
   "filter_all_nul_windows": true,
   "detailed_replay_logging": false,
   "pinned_input": true,
-  "optimize_routes": true,
-  "deduplicate_routes": false
+  "optimize_routes": true
 }

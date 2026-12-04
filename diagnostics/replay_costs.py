@@ -2,7 +2,8 @@
 
 Run python -m diagnostics.replay_costs --config CONFIG --output COSTS, or
 call prepare_costs(model, selected=..., reward=...) in an isolated setup.
-It never runs from training, constructs a scheduler or invents bootstrap costs.
+Training may invoke this in an isolated setup worker on a cache miss.
+It never constructs a scheduler or invents bootstrap costs.
 Two initial plus at most two repeated captures produce the accepted four-capture
 protocol. Actual model methods, capture helpers and shared retirement are used.
 """
@@ -398,8 +399,6 @@ def prepare_shared_costs(model, selected, *, output=None):
     """
     if output is not None and Path(output).exists():
         raise FileExistsError('refusing to overwrite an existing shared cost artifact')
-    if getattr(model, 'deduplicate_routes', False):
-        raise ValueError('shared-protocol preparation requires explicit dedup off')
     from cuda_runtime.cache import ReplayCache
     from cuda_runtime.lifetime import PoolLease
     from model.runtime.replay_costs import artifact_identity
@@ -541,9 +540,9 @@ def _build_parser():
 
 
 def _route_anchors(model, config, tokens):
-    """Use the production sampling/ceiling/dedup math, without replay or training."""
+    """Use the production sampling/ceiling math, without replay or training."""
     from model.objective.routed import sample_emission_actions, ceiling_masks
-    from model.runtime.route_dedup import route_layout
+    from model.runtime.routing import route_layout
     batch, length = tokens.shape
     if config.group_size < 2:
         raise ValueError('offline predictor preparation requires reward trajectories (G >= 2)')
@@ -555,7 +554,7 @@ def _route_anchors(model, config, tokens):
         actions = sample_emission_actions(model.policy_probability(expanded), torch.rand_like(expanded)) & available
         masks, rejected = ceiling_masks(actions, available, model.emission_ceiling)
         native_layout = getattr(route_layout, '_torchdynamo_orig_callable', route_layout)
-        first, compact, metadata = native_layout(masks, config.deduplicate_routes)
+        _, compact, metadata = native_layout(masks)
     # Match the original detached graph-input surfaces: selected measurement
     # includes predictor backward, not encoder/preparation backward.
     fine = fine.detach().requires_grad_(True)
@@ -568,12 +567,7 @@ def _route_anchors(model, config, tokens):
     remaining = compact[:reward_count]
     reward_rows = remaining // config.group_size
     reward_masks = masks.flatten(0, 1).index_select(0, remaining)
-    if config.deduplicate_routes and rejected is not None:
-        keep = ~rejected.index_select(0, reward_rows)
-        reward_rows, reward_masks = reward_rows[keep], reward_masks[keep]
     count = reward_rows.numel()
-    if not count:
-        raise ValueError('all sampled reward routes were rejected; choose another --batch-index')
     if config.bucket_reward_rows:
         target = min(1 << (count-1).bit_length(), batch*(config.group_size-1))
         reward_rows = torch.nn.functional.pad(reward_rows, (0, target-count))
@@ -587,7 +581,7 @@ def _route_anchors(model, config, tokens):
                   model.coarse_slots(reward_n, length, config.coarse_bucket_size)),
         tensors=tuple(value.detach() for value in (tokens, fine, reward_rows, reward_masks, *prepared)))
     return selected, reward, dict(group_size=config.group_size,
-        sampled_counts=actions.sum(-1).cpu().tolist(), deduplicate=config.deduplicate_routes,
+        sampled_counts=actions.sum(-1).cpu().tolist(),
         ceiling=model.emission_ceiling,
         rejected_windows=0 if rejected is None else int(rejected.sum()),
         actual_reward_rows=count, padded_reward_rows=reward_rows.numel())
@@ -611,8 +605,6 @@ def main(argv=None):
     config = load_config(args.config)
     if len(config.layers_per_scale) != 1:
         raise ValueError('exactly one hierarchy model must be configured')
-    if args.execution_protocol=='reward-first-shared-training-v1' and config.deduplicate_routes:
-        raise ValueError('shared-protocol preparation requires explicit dedup off')
     if config.microbatch_size is not None and config.microbatch_size != config.batch_size:
         raise ValueError('offline preparation preserves the configured full batch; microbatch substitution is not supported')
     if config.cpu_threads is not None:

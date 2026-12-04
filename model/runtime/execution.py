@@ -5,8 +5,7 @@ def shared_pool_eligible(config):
     """One fixed-shape predictor call per optimizer step, with shared rewards."""
     full_chunk = (config.microbatch_size or config.batch_size) >= config.batch_size
     fixed_windows = (config.within_book and config.drop_book_tails) or (config.epochs is None and not config.within_book)
-    return (not config.deduplicate_routes and config.cuda_graph_reward
-            and full_chunk and fixed_windows)
+    return config.cuda_graph_reward and full_chunk and fixed_windows
 
 
 class TrainingExecution:
@@ -22,13 +21,18 @@ class TrainingExecution:
                 raise ValueError('whole-baseline compilation requires a baseline without hierarchy replay')
             from model.runtime.compiled_baseline import compile_baseline
             self.compiled = compile_baseline(model, config.length)
+        elif config.native_variable_regions:
+            if shared_downstream is True:
+                raise ValueError('native-variable execution has no shared graph providers')
+            from model.runtime.native_variable import NativeVariableRegions
+            self.backbone = NativeVariableRegions(model)
         elif config.cuda_graph_backbone:
             from model.runtime.backbone_graph import AttentionBackboneGraphs
             eligible = shared_pool_eligible(config)
             shared = eligible if shared_downstream is None else shared_downstream
             if shared and not eligible:
-                raise ValueError('shared downstream requires fixed-shape full-batch execution, dedup off and reward replay')
-            if not eligible and not config.deduplicate_routes and config.cuda_graph_reward:
+                raise ValueError('shared downstream requires fixed-shape full-batch execution and reward replay')
+            if not eligible and config.cuda_graph_reward:
                 import warnings
                 warnings.warn('Using separate predictor replay for configured microbatch/tail batching; '
                               'shared pools require one fixed-shape forward per optimizer step. '

@@ -15,7 +15,7 @@ from torch.nn import functional as F
 
 pytestmark = pytest.mark.gpu
 ANGLES = ('outputs', 'gradients', 'optimizer', 'routing', 'replay',
-          'shared_provider', 'inference', 'checkpoint', 'native_cuda')
+          'shared_provider', 'native_variable', 'inference', 'checkpoint', 'native_cuda')
 
 
 def native_reference(model):
@@ -82,7 +82,6 @@ def workflow(tmp_path_factory):
         # Both protocols use this same compiled model and native reference.
         # Frozen correctness proxies are deliberately free to capture; this is
         # not calibration or a claim about their real execution costs.
-        fast.deduplicate_routes = reference.deduplicate_routes = not shared
         costs = directory/('shared-costs.json' if shared else 'separate-costs.json')
         anchor = dict(capacity=(2,128,64), native_ms=1., replay_ms=.5,
                       capture_ms=0., retire_ms=0.)
@@ -99,7 +98,7 @@ def workflow(tmp_path_factory):
         adapter = AttentionBackboneGraphs(fast, 2 if shared else 1,
             selected_replay=True, reward_replay=True, coarse_bucket_size=32,
             reward_cache=1, reward_admission_hits=2, reward_cache_gib=1.,
-            replay_costs=costs, replay_horizon=100)
+            replay_costs=costs, replay_horizon=100, shared_downstream=shared)
         # Only the small fixed-region tracker is shortened. The economic
         # four-in-32 admission itself stays intact and is covered on CPU.
         caches = [adapter.upstream.cache, adapter.upstream.preparation_cache,
@@ -143,14 +142,21 @@ def workflow(tmp_path_factory):
     reward_copies = []
     graph = None
     try:
-        for phase, phase_cases in (('separate', cases), ('shared', shared_cases)):
+        for phase, phase_cases in (('separate', cases), ('shared', shared_cases),
+                                  ('native', [('warm',base)]*4 + [('larger',larger), ('off',torch.zeros_like(base)), ('mixed',mixed), ('rejected',torch.ones_like(base)), ('revisit',base)])):
             shared = phase == 'shared'
-            graph = make_graph(shared)
+            if phase == 'native':
+                from model.runtime.native_variable import NativeVariableRegions
+                graph = NativeVariableRegions(fast)
+            else:
+                graph = make_graph(shared)
+            phase_tokens = tokens.repeat(1,3) if phase == 'native' else tokens
+            if phase == 'native':phase_cases = [(label, masks.repeat(1,1,3)) for label,masks in phase_cases]
             before_skips = tracker.summary()['windows_skipped']
             if shared:
                 check('shared_provider', 'production dispatch', lambda: require(
                     graph.shared_downstream and graph.selected is graph.downstream and graph.reward is None,
-                    'dedup-off did not select the single shared provider family'))
+                    'fixed-batch training did not select the single shared provider family'))
                 original_reward = graph.downstream.reward
                 def copied_reward(*args, **kwargs):
                     # At most G-1 tiny B-row detached cost copies survive this
@@ -164,7 +170,8 @@ def workflow(tmp_path_factory):
                 reward_copies.clear()
                 # Producer binding establishment can replace the policy object.
                 # Shorten only the test review interval, on its current instance.
-                graph.allocation.policy.interval = 1
+                if phase != 'native':
+                    graph.allocation.policy.interval = 1
                 # Matched starting state. Each optimizer then uses its OWN computed
                 # gradients, including None participation and moments from prior steps.
                 fast.load_state_dict(reference.state_dict())
@@ -175,7 +182,7 @@ def workflow(tmp_path_factory):
                                                        ('reference',reference,optimizers[0],None)):
                     optimizer.zero_grad(set_to_none=True)
                     with torch.autocast('cuda', dtype=torch.bfloat16, cache_enabled=False):
-                        result = model(tokens, 3, actions=(masks,), stage_backbone=adapter)
+                        result = model(phase_tokens, 3, actions=(masks,), stage_backbone=adapter)
                     if label=='fast':comparison_costs['costs']=result['byte_costs'].detach()
                     result['loss'].backward()
                     outputs[label]=result
@@ -186,7 +193,7 @@ def workflow(tmp_path_factory):
                 active = [True, False] if name=='mixed' else [False,False] if name=='rejected' else [True,True]
                 check('routing', case_label+'/ceiling', lambda: require(actual['prediction_windows']==sum(active), 'incorrect active windows'))
                 if name=='partial':
-                    check('routing', 'partial multiplicity', lambda: require(int(actual['unique_routes'])==4, 'expected two unique routes per window'))
+                    check('routing', 'repeated masks execute independently', lambda: require(int(actual['executed_routes'])==6, 'every sampled route must execute'))
                 for (pname,p),q in zip(reference.named_parameters(), fast.parameters()):
                     group = pname.split('.')[0]
                     check('gradients', case_label+'/'+pname+'/participation', lambda p=p,q=q: require((p.grad is None)==(q.grad is None), 'grad=None mismatch'))
@@ -235,55 +242,66 @@ def workflow(tmp_path_factory):
                     print(f'GPU {phase} workflow: {step}/{len(phase_cases)} steps ({name})', flush=True)
             stats = graph.stats()
             metrics['replay'][phase] = stats
-            for key in ('selected','upstream','layout','result'):
+            for key in (('upstream','layout','result') if phase == 'native' else ('selected','upstream','layout','result')):
                 check('replay', phase+'/'+key, lambda key=key: require(stats[key]['hits']>0, f'{key} never replayed'))
             check('replay', phase+'/preparation', lambda: require(
                 stats['upstream']['preparation_hits']>0, 'pool preparation never replayed'))
-            check('replay', phase+'/dynamic capacity', lambda: require(
-                graph.selected.cache.captures>=2, 'second coarse capacity was never captured'))
-            check('replay', phase+'/economic decisions', lambda: require(
-                stats['allocation']['policy'].get('decisions',0)>0, 'production scheduler never reviewed demand'))
-            check('routing', phase+'/ceiling telemetry', lambda: require(
-                tracker.summary()['windows_skipped']-before_skips==3, 'expected one mixed and two rejected windows'))
-            if shared:
-                downstream = graph.downstream
-                events = list(downstream.events)
-                captures = list(downstream.capture_events)
-                calls = stats['allocation']['role_calls']
-                native = stats['allocation']['role_native']
-                for role in ('reward', 'ntp'):
-                    check('shared_provider', role+'/replay', lambda role=role: require(
-                        calls.get(role,0)>native.get(role,0), f'{role} never used the provider'))
-                check('shared_provider', 'roles counted once', lambda: require(
-                    calls.get('reward',0)==2*calls.get('ntp',0), 'G3 did not execute two rewards then NTP'))
-                steps = {event['step'] for event in events}
-                for step in steps:
-                    order = [event['kind'] for event in events if event['step']==step
-                             and event['kind'] in ('reward','ntp')]
-                    check('shared_provider', f'step{step}/order', lambda order=order: require(
-                        order==['reward','reward','ntp'], f'incorrect shared execution order {order}'))
-                check('shared_provider', 'both buckets captured', lambda: require(
-                    {32,64} <= {event['slots'] for event in captures}, 'missing full-training bucket transition'))
-                check('shared_provider', 'reward-motivated full capture', lambda: require(
-                    any(event['slots']==64 and event['ntp_requested_slots']==32 and
-                        event['creation_context']=='full_training_preparation' for event in captures),
-                    'larger reward demand did not create its provider at training preparation'))
-                for key, entry in downstream.graphs.items():
-                    check('shared_provider', f'capacity{key[1]}/full forward+backward', lambda entry=entry: require(
-                        len(entry.owner.graphs)==2 and entry.owner.module is entry.module,
-                        'a shared provider contains only a forward graph'))
-                pools = [{tuple(pool) for graph in entry.owner.graphs for pool in graph.pools()}
-                         for entry in downstream.graphs.values()]
-                check('shared_provider', 'one shared physical pool', lambda: require(
-                    len(pools)>=2 and bool(set.intersection(*pools)), 'bucket providers do not share their pool'))
-                check('shared_provider', 'small bucket revisited', lambda: require(
-                    any(event['kind']=='ntp' and event['replay'] and event['requested']==32
-                        and event['step']>=12 for event in events), 'smaller NTP request was not replayed after the transition'))
+            if phase == 'native':
+                check('native_variable','static replay and no economics',lambda: require(
+                    stats['backend']=='native-variable' and not hasattr(graph,'allocation')
+                    and not hasattr(graph,'residency'), 'native mode instantiated scheduling'))
+                for role in ('selected','reward'):
+                    check('native_variable',role+'/128-token native execution',lambda role=role: require(
+                        stats[role]['calls']>0 and stats[role]['captures']==0 and
+                        set(stats[role]['capacities']) <= {0,128,256} and {128,256} <= set(stats[role]['capacities']),
+                        'variable region captured or used a nonaligned capacity'))
+                metrics['native_variable']=stats
             else:
-                check('replay', 'separate/reward', lambda: require(stats['reward']['hits']>0, 'reward never replayed'))
-                for key in ('selected','reward'):
-                    check('replay', key+'/retirement', lambda key=key: require(
-                        stats[key]['evictions']>0, 'safe replacement never exercised'))
+                check('replay', phase+'/dynamic capacity', lambda: require(
+                    graph.selected.cache.captures>=2, 'second coarse capacity was never captured'))
+                check('replay', phase+'/economic decisions', lambda: require(
+                    stats['allocation']['policy'].get('decisions',0)>0, 'production scheduler never reviewed demand'))
+                check('routing', phase+'/ceiling telemetry', lambda: require(
+                    tracker.summary()['windows_skipped']-before_skips==3, 'expected one mixed and two rejected windows'))
+                if shared:
+                    downstream = graph.downstream
+                    events = list(downstream.events)
+                    captures = list(downstream.capture_events)
+                    calls = stats['allocation']['role_calls']
+                    native = stats['allocation']['role_native']
+                    for role in ('reward', 'ntp'):
+                        check('shared_provider', role+'/replay', lambda role=role: require(
+                            calls.get(role,0)>native.get(role,0), f'{role} never used the provider'))
+                    check('shared_provider', 'roles counted once', lambda: require(
+                        calls.get('reward',0)==2*calls.get('ntp',0), 'G3 did not execute two rewards then NTP'))
+                    steps = {event['step'] for event in events}
+                    for step in steps:
+                        order = [event['kind'] for event in events if event['step']==step
+                                 and event['kind'] in ('reward','ntp')]
+                        check('shared_provider', f'step{step}/order', lambda order=order: require(
+                            order==['reward','reward','ntp'], f'incorrect shared execution order {order}'))
+                    check('shared_provider', 'both buckets captured', lambda: require(
+                        {32,64} <= {event['slots'] for event in captures}, 'missing full-training bucket transition'))
+                    check('shared_provider', 'reward-motivated full capture', lambda: require(
+                        any(event['slots']==64 and event['ntp_requested_slots']==32 and
+                            event['creation_context']=='full_training_preparation' for event in captures),
+                        'larger reward demand did not create its provider at training preparation'))
+                    for key, entry in downstream.graphs.items():
+                        check('shared_provider', f'capacity{key[1]}/full forward+backward', lambda entry=entry: require(
+                            len(entry.owner.graphs)==2 and entry.owner.module is entry.module,
+                            'a shared provider contains only a forward graph'))
+                    pools = [{tuple(pool) for graph in entry.owner.graphs for pool in graph.pools()}
+                             for entry in downstream.graphs.values()]
+                    check('shared_provider', 'one shared physical pool', lambda: require(
+                        len(pools)>=2 and bool(set.intersection(*pools)), 'bucket providers do not share their pool'))
+                    check('shared_provider', 'small bucket revisited', lambda: require(
+                        any(event['kind']=='ntp' and event['replay'] and event['requested']==32
+                            and event['step']>=12 for event in events), 'smaller NTP request was not replayed after the transition'))
+                else:
+                    check('replay', 'separate/reward', lambda: require(stats['reward']['hits']>0, 'reward never replayed'))
+                    for key in ('selected','reward'):
+                        check('replay', key+'/retirement', lambda key=key: require(
+                            stats[key]['evictions']>0, 'safe replacement never exercised'))
             graph.clear()
             graph = None
         metrics['gradients'] = dict(worst_relative_by_module=worst_gradient)
@@ -292,6 +310,7 @@ def workflow(tmp_path_factory):
             check('replay','compiled actual block',lambda block=block: require(bool(block._compiled_forward.variants), 'production compiler unused'))
         # Inference uses only the native oracle: avoids compiling a second grad
         # mode. Validate alignment, causality and partial-window padding together.
+        reference._routing_objective = route_objective
         reference.eval()
         with torch.no_grad(),torch.autocast('cuda',dtype=torch.bfloat16,cache_enabled=False):
             changed=tokens.clone();changed[:,64:]=(changed[:,64:]+31)%256
@@ -324,7 +343,7 @@ def native_cuda_controls(check,close,require,metrics):
     from cuda_runtime.capture import capture_autograd
     from cuda_runtime.staging import OutputRegistry
     from model.runtime.static_baseline_step import StaticBaselineStep
-    from model.runtime.route_dedup import restore_route_costs
+    from model.runtime.routing import restore_route_costs
     producer=capture_autograd(torch.nn.Linear(8,8).cuda(),(torch.randn(2,8,device='cuda',requires_grad=True),))
     x=torch.randn(2,8,device='cuda',requires_grad=True)
     with torch.autocast('cuda',dtype=torch.bfloat16,cache_enabled=False):y=producer(x)
@@ -336,12 +355,11 @@ def native_cuda_controls(check,close,require,metrics):
     else: check('native_cuda','live producer overwrite',lambda:require(False,'overwrite guard failed'))
     z.sum().backward()
     with torch.autocast('cuda',dtype=torch.bfloat16,cache_enabled=False):producer(x).sum().backward()
-    # Exact restoration kernel, including payloads/multiplicities and no rewards.
+    # Exact route assembly preserves copied cost payloads without deduplication.
     selected=torch.tensor([1.,-0.,float('inf'),float('nan')],device='cuda').view(1,1,4)
-    reward=selected.flip(-1)
-    first=torch.tensor([[0,1,1]],device='cuda');compact=torch.tensor([1,0],device='cuda')
-    restored=restore_route_costs(selected,reward,first,compact,compiled=False)
-    check('native_cuda','exact reward gather',lambda:require(torch.equal(restored.view(torch.int32),torch.cat((selected,reward,reward),1).view(torch.int32)), 'restored payload/multiplicity changed'))
+    reward=selected.flip(-1).repeat(2,1,1)
+    restored=restore_route_costs(selected,reward)
+    check('native_cuda','exact reward gather',lambda:require(torch.equal(restored.view(torch.int32),torch.cat((selected,reward.reshape(1,2,4)),1).view(torch.int32)), 'restored payload changed'))
     class TinyBaseline(torch.nn.Module):
         gates=()
         def __init__(self):super().__init__();self.readout=torch.nn.Linear(8,4)

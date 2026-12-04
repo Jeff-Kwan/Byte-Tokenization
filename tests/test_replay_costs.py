@@ -109,7 +109,7 @@ def test_real_route_preparation_preserves_group_and_detached_leaf_surfaces(monke
             return logits.sigmoid()
         def coarse_slots(self, n, length, bucket):
             return n
-    config = SimpleNamespace(group_size=3, deduplicate_routes=True, bucket_reward_rows=True, coarse_bucket_size=1)
+    config = SimpleNamespace(group_size=3, bucket_reward_rows=True, coarse_bucket_size=1)
     selected, reward, stats = _route_anchors(Model(), config, torch.ones(2, 4, dtype=torch.long))
     assert stats['group_size'] == 3 and stats['actual_reward_rows'] == 4
     assert selected.capacity == (2, 4, 1) and reward.capacity == (4, 4, 1)
@@ -117,3 +117,53 @@ def test_real_route_preparation_preserves_group_and_detached_leaf_surfaces(monke
     assert all(x.is_leaf for x in selected.tensors)
     assert selected.tensors[1].requires_grad and selected.tensors[4].requires_grad
     assert all(not x.requires_grad for x in reward.tensors)
+
+
+def test_automatic_training_costs_reuse_and_publish(tmp_path, monkeypatch):
+    from pathlib import Path
+    from experiments.tools.replay_costs import ensure_replay_costs
+    model, path, values = artifact(tmp_path)
+    model.gates = [object()]
+    config = SimpleNamespace(replay_costs=str(path), cuda_graph_backbone=True,
+        cuda_graph_reward=True, batch_size=2,
+        microbatch_size=None, within_book=True, drop_book_tails=False, epochs=1,
+        length=128, group_size=2, coarse_bucket_size=64, bucket_reward_rows=True)
+    monkeypatch.setenv('BYTE_REPLAY_COST_CACHE', str(tmp_path/'cache'))
+    calls=[]
+    def worker(command, **kwargs):
+        calls.append(command)
+        Path(command[command.index('--output')+1]).write_text(json.dumps(values))
+    monkeypatch.setattr('experiments.tools.replay_costs.subprocess.run', worker)
+    assert ensure_replay_costs(model, config) == str(path.resolve())
+    assert not calls
+    # Foreign explicit data must not replace the matching cache or be overwritten.
+    foreign = dict(values, gpu='foreign')
+    path.write_text(json.dumps(foreign))
+    before = torch.get_rng_state().clone()
+    resolved = ensure_replay_costs(model, config)
+    assert len(calls) == 1 and resolved != str(path)
+    assert torch.equal(before, torch.get_rng_state())
+    assert json.loads(path.read_text())['gpu'] == 'foreign'
+    assert ensure_replay_costs(model, config) == resolved
+    assert len(calls) == 1
+    assert not list((tmp_path/'cache').glob('prepare-*'))
+
+
+def test_automatic_costs_do_not_publish_partial_data(tmp_path, monkeypatch):
+    from pathlib import Path
+    from experiments.tools.replay_costs import ensure_replay_costs
+    model, path, values = artifact(tmp_path)
+    model.gates = [object()]
+    config = SimpleNamespace(replay_costs=None, cuda_graph_backbone=True,
+        cuda_graph_reward=True, batch_size=2,
+        microbatch_size=None, within_book=True, drop_book_tails=False, epochs=1,
+        length=128, group_size=2, coarse_bucket_size=64, bucket_reward_rows=True)
+    monkeypatch.setenv('BYTE_REPLAY_COST_CACHE', str(tmp_path/'cache'))
+    def worker(command, **kwargs):
+        Path(command[command.index('--output')+1]).write_text(json.dumps(dict(values, status='partial')))
+    monkeypatch.setattr('experiments.tools.replay_costs.subprocess.run', worker)
+    with pytest.raises(ValueError, match='complete'):
+        ensure_replay_costs(model, config)
+    assert not list((tmp_path/'cache').iterdir())
+    model.gates = []
+    assert ensure_replay_costs(model, config) is None

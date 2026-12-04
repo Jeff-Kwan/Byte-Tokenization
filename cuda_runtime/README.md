@@ -18,6 +18,7 @@ residency. Model adapters live in [model/runtime/](../model/runtime/README.md).
 | `estimates.py` | Memory forecasts from contextual observations and allocation features |
 | `accounting.py` | Deduplicate retained storage and private-pool footprints |
 | `memory_metrics.py` | Preserve reporting peaks across measurement resets |
+| `utilization.py` | Host-only NVML sampling for training and diagnostics |
 | `backend_lifetime.py` | Version-checked Inductor benchmark/module ownership guards |
 
 Use PyTorch 2.15.0+cu132 with `TORCH_CUBLAS_WORKSPACE_CACHE` unset or zero.

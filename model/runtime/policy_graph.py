@@ -30,8 +30,8 @@ class PolicyLayoutGraphs:
         self.cache=ReplayCache(max_shapes,admission_hits=2,entries=self.graphs,resources=ForwardEntry.inventory)
         self.demand=self.cache.demand
 
-    def __call__(self, native_logits, available, known=None, threshold=None, deduplicate=True):
-        from model.runtime.route_dedup import route_layout
+    def __call__(self, native_logits, available, known=None, threshold=None):
+        from model.runtime.routing import route_layout
         from model.objective.routed import sample_emission_actions,ceiling_masks
         if known is not None and (known.shape != available.shape or known.dtype != torch.bool):
             raise ValueError('boundary masks must be boolean [batch, group, bytes]')
@@ -47,8 +47,8 @@ class PolicyLayoutGraphs:
                       known if mode == 'known' else native_logits.new_empty(0))
             inputs = (native_logits.detach(), available, source)
             key = (tuple((x.device, x.dtype, x.shape, x.stride()) for x in inputs),
-                   mode, threshold, deduplicate,ceiling)
-            self.cache.describe(key,tuple(available.shape),semantic=(mode,deduplicate,ceiling))
+                   mode, threshold,ceiling)
+            self.cache.describe(key,tuple(available.shape),semantic=(mode,ceiling))
 
             def operation(native, valid, samples):
                 expanded = native.float().expand_as(valid)
@@ -62,7 +62,7 @@ class PolicyLayoutGraphs:
                     masks = probability >= threshold
                 masks = masks & valid
                 execution_masks,rejected=ceiling_masks(masks,valid,ceiling)
-                first, compact, metadata = route_layout(execution_masks, deduplicate)
+                first, compact, metadata = route_layout(execution_masks)
                 return masks, first, compact, metadata,execution_masks,rejected
 
             seen=self.cache.observe(key)

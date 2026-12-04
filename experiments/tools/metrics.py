@@ -78,7 +78,7 @@ class Metrics:
         values = [scalar(result["byte_loss"]) * tokens.numel(),
                   scalar(result["route_loss"]) * tokens.size(0) if result["actions"] else scalar(0.),
                   scalar(result.get("ntp_loss", 0.)) * tokens.numel(),
-                  scalar(result.get("unique_routes", 0))]
+                  scalar(result.get("executed_routes", 0))]
         count = len(result["actions"])
         if self._gate_count is None:
             self._gate_count = count

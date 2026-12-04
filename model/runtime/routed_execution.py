@@ -100,24 +100,22 @@ def _shared_predictors(model, downstream, tokens, fine, rows, masks, rejected,
     return scores, selected_costs, costs
 
 
-def routed_training(model, tokens, fine, routes, actions, run_stage, ablate, threshold, dedup,
+def routed_training(model, tokens, fine, routes, actions, run_stage, ablate, threshold,
                     *, prepared=None, precomputed_logits=None):
     """One route layout and cost restoration for native and replay execution.
 
     Slot zero trains byte NTP. The unchanged full group supplies detached RL
     rewards; original policies retain the penalty/reporting semantics.
     """
-    from model.runtime.route_dedup import route_layout, restore_route_costs
+    from model.runtime.routing import route_layout, restore_route_costs
     batch, length = tokens.shape
     optimized = model.optimize_routes
     downstream = getattr(run_stage, 'downstream', None) if optimized else None
-    if downstream is not None and dedup:
-        raise ValueError('shared providers require disabled route deduplication')
     available = (torch.ones(batch, 1, length, dtype=torch.bool, device=tokens.device).expand(batch, routes, length)
                  if optimized else torch.ones(batch, routes, length, dtype=torch.bool, device=tokens.device))
     layout = getattr(run_stage, 'layout', None) if optimized and precomputed_logits is not None else None
     if layout is not None:
-        planned = layout(precomputed_logits, available, actions, threshold, dedup)
+        planned = layout(precomputed_logits, available, actions, threshold)
         original_policy = planned.policy
         masks, rejected = planned.execution_masks, planned.rejected
         first, compact, metadata = planned.first, planned.compact, planned.metadata
@@ -128,7 +126,7 @@ def routed_training(model, tokens, fine, routes, actions, run_stage, ablate, thr
         masks = policy[1]
         layout_function = route_layout if optimized else getattr(route_layout, '_torchdynamo_orig_callable', route_layout)
         with torch.no_grad():
-            first, compact, metadata = layout_function(masks, dedup)
+            first, compact, metadata = layout_function(masks)
     with torch.no_grad():
         if rejected is not None:
             metadata = torch.cat((metadata, rejected.to(metadata.dtype)))
@@ -193,8 +191,8 @@ def routed_training(model, tokens, fine, routes, actions, run_stage, ablate, thr
                     return None, reward_replay(tokens, fine.detach(), rr, rm, ablate, reward_prepared,
                         max_rows=batch * (routes - 1), emission_count=reward_n)
                 _, reward_costs = ceiling_decode(model, reward_call, reward_rows, rejected, length,
-                                                 scores=False, pad=not dedup)
-            costs = restore_route_costs(selected_costs, reward_costs, first, compact, compiled=optimized)
+                                                 scores=False, pad=True)
+            costs = restore_route_costs(selected_costs, reward_costs)
     result_builder = getattr(run_stage, 'result', None) if optimized else None
     if result_builder is not None:
         result = result_builder(scores, selected_costs, costs, [original_policy], reward_count == 0,
@@ -207,6 +205,6 @@ def routed_training(model, tokens, fine, routes, actions, run_stage, ablate, thr
         result['ntp_loss'] = ntp_loss
     result['prediction_active'] = None if rejected is None else ~rejected
     result['prediction_windows'] = batch - sum(flags)
-    result['unique_routes'] = batch + reward_count - (0 if rejected is None else
+    result['executed_routes'] = batch + reward_count - (0 if rejected is None else
         rejected.sum() + rejected.index_select(0, remaining // routes).sum())
     return result

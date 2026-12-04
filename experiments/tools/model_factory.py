@@ -66,7 +66,6 @@ def models(config, device):
             if isinstance(attention, GlobalAttention):
                 attention.prepare(config.length, device)
         # Execution choices remain separate from the model's learning objective.
-        model.deduplicate_routes = config.deduplicate_routes
         model.optimize_routes = config.optimize_routes
         if config.fused_regions:
             from model.runtime.fused_regions import enable_fused_regions

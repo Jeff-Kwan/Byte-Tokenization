@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-import model.runtime.route_dedup as route_dedup
+import model.runtime.routing as routing
 from model.runtime.policy_graph import PolicyLayoutGraphs
 
 
@@ -14,7 +14,7 @@ def exercise(device):
     runtime.demand.cooldown = 0
     native = torch.linspace(-2, 2, 2 * 137, device=device).reshape(2, 1, 137).requires_grad_()
     available = torch.ones(2, 1, 137, dtype=torch.bool, device=device).expand(2, 3, 137)
-    expected_layout = getattr(route_dedup.route_layout, '_torchdynamo_orig_callable', route_dedup.route_layout)
+    expected_layout = getattr(routing.route_layout, '_torchdynamo_orig_callable', routing.route_layout)
     try:
         for mode in ['sampled']*3+['known']*3+['threshold']*3:
             torch.manual_seed(831)
@@ -51,9 +51,9 @@ def exercise(device):
 
 
 def test_policy_layout_preserves_cpu_masks_rng_and_logit_gradients(monkeypatch):
-    for name in ['first_occurrences', 'route_layout']:
-        fn = getattr(route_dedup, name)
-        monkeypatch.setattr(route_dedup, name, getattr(fn, '_torchdynamo_orig_callable', fn))
+    for name in ['route_layout']:
+        fn = getattr(routing, name)
+        monkeypatch.setattr(routing, name, getattr(fn, '_torchdynamo_orig_callable', fn))
     exercise('cpu')
 
 
@@ -66,11 +66,11 @@ def test_ceiling_and_layout_keep_original_actions_and_single_layout(monkeypatch,
                          [[5.,5.,5.,5.,5.,5.,5.,5.]]],requires_grad=True)
     available=torch.ones(2,1,8,dtype=torch.bool).expand(2,3,8)
     known=torch.zeros_like(available);known[0,:,::4]=True;known[1]=True
-    calls=[];original=getattr(route_dedup.route_layout,'_torchdynamo_orig_callable',route_dedup.route_layout)
-    def once(masks,deduplicate):
+    calls=[];original=getattr(routing.route_layout,'_torchdynamo_orig_callable',routing.route_layout)
+    def once(masks):
         calls.append(masks.clone())
-        return original(masks,deduplicate)
-    monkeypatch.setattr(route_dedup,'route_layout',once)
+        return original(masks)
+    monkeypatch.setattr(routing,'route_layout',once)
     torch.manual_seed(19);before=torch.get_rng_state()
     expected=(known if mode=='known' else native.detach().expand_as(available).sigmoid()>=.5
               if mode=='threshold' else torch.rand_like(native.expand_as(available))<native.detach().sigmoid())
@@ -83,7 +83,7 @@ def test_ceiling_and_layout_keep_original_actions_and_single_layout(monkeypatch,
     assert out.rejected.tolist()==[False,True]
     execution=expected.clone();execution[1]=False
     assert torch.equal(out.execution_masks,execution) and torch.equal(calls[0],execution)
-    for actual,reference in zip((out.first,out.compact,out.metadata),original(execution,True)):
+    for actual,reference in zip((out.first,out.compact,out.metadata),original(execution)):
         torch.testing.assert_close(actual,reference)
     out.policy[0].sum().backward()
     torch.testing.assert_close(native.grad,torch.full_like(native,3.))

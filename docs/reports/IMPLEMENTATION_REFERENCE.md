@@ -18,8 +18,8 @@ the legacy stream cache restores unsafe workspace behavior.
 ```
 
 Use saved configs for exact model/training settings. Current hierarchy training
-uses one byte-NTP gradient route and sampled no-grad reward routes. Exact
-per-window deduplication is configurable. With dedup off and fixed batches,
+uses one byte-NTP gradient route and sampled no-grad reward routes. Every
+sampled route executes independently, including identical masks. With fixed batches,
 reward forwards reuse full-training providers in one shared downstream pool,
 copying costs before NTP. Model, objective and execution code share one
 mathematical implementation. Validation uses deterministic p>=0.5 emissions by
@@ -36,8 +36,8 @@ Current PG19 hierarchy presets use a 50% sampled emission ceiling. If any route
 exceeds the ceiling, only that window's trajectory group skips downstream
 prediction and REINFORCE; its per-window probability-squared penalty still trains
 the gate and encoder. Selected NTP keeps the full batch using zero-emission dummy
-rows with zero prediction loss. Reward rows use the same padding when dedup is
-off; with dedup on they are omitted. An entirely rejected batch skips prediction.
+rows with zero prediction loss. Reward rows use the same padding. An entirely
+rejected batch skips prediction.
 Other windows continue. Validation evaluates every window.
 This is a practical compute failsafe, recommended above the normal compression
 operating point. Adjust `--emission-ceiling`, or set it to `none` at the risk of
@@ -110,18 +110,21 @@ GPU timers, device transfers, synchronization or per-step snapshots.
 
 ### Frozen cost setup
 
-Hierarchy replay requires an offline JSON artifact through `--replay-costs PATH`.
+Economic hierarchy replay uses a compatible measured JSON artifact; training
+setup resolves `--replay-costs PATH`, then its cache, then isolated calibration.
+Native-variable execution needs none of these.
 `--replay-horizon STEPS` gives the remaining optimizer-step investment horizon;
 omitting it uses configured training steps. Diagnostic windows must end before
 that horizon. Saved JSON configs use `replay_costs` and `replay_horizon` fields.
-There is no policy selector or automatic training calibration.
+There is no legacy policy selector or online component calibration.
 
 Prepare inputs separately using
 [`diagnostics.replay_costs.prepare_costs`](../../diagnostics/replay_costs.py), passing real
 packed selected/reward `PredictorInputs`. The callable uses one representative
 capacity per region and at most four predictor captures, including repeated
 captures. It measures selected forward/backward, no-grad reward forward and whole
-capture/retirement transactions. It is an offline Python API, not a training hook.
+capture/retirement transactions. Training may invoke its CLI in an isolated
+setup worker; ordinary training steps do not run it.
 Do not use a partial artifact as complete scheduling input. The adapter validates
 required finite, nonnegative millisecond anchors and exact recorded model/execution/
 device/backend identity. Partial artifacts or incompatible parameter shapes, work
@@ -249,16 +252,16 @@ are in [the allocation conclusion](ADAPTIVE_REPLAY_ALLOCATION.md).
 ## Model execution adapters
 
 Do not duplicate model equations here. Preserve sampling/RNG consumption,
-multiplicity, gradient participation and producer lifetimes. See
+trajectory count, gradient participation and producer lifetimes. See
 [CUDA runtime contracts](../../cuda_runtime/README.md) for admission, staging,
 headroom and safe retirement. Profiling and diagnostics are separate commands.
 
 `routed_execution.py` owns one route layout and cost-restoration flow for native
-and replay training, including the metadata transfer, deduplication and ceiling
+and replay training, including the metadata transfer, route assembly and ceiling
 filtering. Model modules supply the actual prediction and loss computations.
 Ceiling rejection keeps selected NTP rows at the original batch size, with
 zero-emission masks and zeroed prediction costs/gradients for rejected rows.
-Reward rows stay padded when dedup is off and compact away when dedup is on.
+Reward rows stay padded at the configured batch size.
 Completely rejected batches execute only the gate penalty. Original samples,
 loss denominators and sampling RNG are preserved.
 Grouped joint-loss replay always receives a boolean activity mask (all true when
@@ -291,22 +294,25 @@ and the offline calibration capture allowance does not constrain training.
 Configure hierarchy replay with `--replay-costs PATH` (saved JSON `replay_costs`),
 pointing to protocol-compatible offline anchors. `--replay-horizon STEPS` (JSON
 `replay_horizon`) sets the remaining optimizer-step horizon; otherwise training
-uses its configured step count. Missing, partial or incompatible costs fail setup. `artifact_identity(model)` is
+uses its configured step count. Training setup validates an explicit artifact first, then its compatible cache.
+Missing, partial or incompatible costs trigger isolated setup calibration.
+Calibration failures stop setup. Direct runtime callers still require valid costs. `artifact_identity(model)` is
 shared with offline preparation and records parameter shapes, work features, model
 execution options, device and Torch/CUDA/backend settings; validation runs once
 during setup. Baseline
 whole-step replay does not require predictor anchors.
 
 [`diagnostics.replay_costs.prepare_costs`](../../diagnostics/replay_costs.py) prepares
-anchors separately from real packed predictor inputs. Training never calibrates
-event timings or invents bootstrap costs. `PredictorCosts` keeps the accepted
+anchors from real packed training-data predictor inputs. Training invokes this
+in a separate setup process only on a cost-cache miss; it never measures online
+component timings or invents bootstrap costs. `PredictorCosts` keeps the accepted
 parameter-linear/global-attention work proxy in the model adapter. Reuse an
 artifact only for compatible model features and device/backend settings.
 
 Capture uses exact described inputs; a compatible larger replay is a serving
 option, not permission to capture a smaller buffer under a larger key. Native
 cost bypass remains explicit while the retained graph stays accounted for.
-Sampling, deduplication and ceiling semantics do not depend on execution choice.
+Sampling and ceiling semantics do not depend on execution choice.
 Per-region cache counters and allocation native-reason aggregates are exposed by
 `stats()` for training telemetry and directly invoked diagnostics. A missing graph
 is not automatically a memory refusal. Estimates cannot guarantee every unseen
@@ -315,7 +321,7 @@ workspace fits; real OOM propagates without silently changing workload.
 
 ### Shared downstream execution
 
-For dedup-off hierarchy training with reward replay, `TrainingExecution` selects
+For fixed-batch hierarchy training with reward replay, `TrainingExecution` selects
 one physical downstream provider family when the configured batching guarantees
 one fixed-shape forward per optimizer update. Each reward uses the same full
 training provider under no-grad, copies its costs, then training preparation can
@@ -371,7 +377,7 @@ Temporary mathematical checks and prototypes belong in [`tmp/`](../../tmp/README
 ## Objective semantics
 
 The base computes byte losses and `_loss_terms`, then assembles diagnostic
-results separately. It also pools completed byte intervals for architecture classes. Trajectory deduplication and cost restoration live in `../runtime/`;
+results separately. It also pools completed byte intervals for architecture classes. All-route layout and reward-cost assembly live in `../runtime/`;
 they preserve the intended objective while reducing duplicate execution.
 
 Objectives consume a feature tensor directly. Training uses the selected route's
@@ -468,7 +474,7 @@ Run the separate offline preparation command before enabling economic training:
   --checkpoint WEIGHTS.pt --output runs/replay-costs.json
 ```
 
-For fixed-batch, dedup-off shared providers, add
+For fixed-batch shared providers, add
 `--execution-protocol reward-first-shared-training-v1`. This prepares one full
 training provider and two role anchors: reward forward plus an independent cost
 copy, and NTP forward/backward. It uses two captures, within the same four-capture
@@ -479,7 +485,7 @@ measurement. `prepare_shared_costs(model, selected)` is the corresponding Python
 Checkpoint loading is optional; omitting it uses configured seeded initialization.
 The command loads one full filtered training batch, prepares the actual encoder,
 gate and pooling inputs, samples the full configured G, and applies the configured
-ceiling, deduplication and bucket padding. `--batch-index` selects another full
+ceiling and bucket padding. `--batch-index` selects another full
 batch in the deterministic shuffled order if this batch has no selected/reward
 coarse work. Nothing retries or substitutes smaller B/T/G. An unsuccessful repeated
 capture writes an explicitly partial artifact and exits nonzero; training rejects
@@ -528,8 +534,8 @@ The returned/exported artifact records units in field names, capacities, native/
 replay observations, capture/retirement scope and the canonical model/device/backend
 identity checked by training. The command also records normalized configuration,
 source windows, sampled counts and config/checkpoint provenance. Existing files are never overwritten. There is
-no automatic calibration, preflight or online component timing. Preparation is
-separate from training; real failures and partial measurements remain explicit.
+no preflight or online component timing. Training may call the command in an
+isolated setup worker; real failures and partial measurements remain explicit.
 
 ## Diagnostic execution and metric scopes
 
@@ -538,7 +544,7 @@ separate from training; real failures and partial measurements remain explicit.
 `diagnostics.measure_training` replaces the separate checkpoint-churn and
 checkpoint-profiling drivers. It supports one configured baseline or hierarchy,
 with optional checkpoint weights. Architecture, dimensions, layers, fusion,
-batch/context/G, deduplication, ceiling and compile/replay settings come from the
+batch/context/G, ceiling and compile/replay settings come from the
 saved configuration and production `TrainingExecution`.
 
 ```bash
@@ -631,7 +637,7 @@ never prepares timing anchors automatically. `--stress-rate` defaults to the mod
 there is no ceiling. Requested rates and masks remain bounded by an enabled
 ceiling so the test exercises downstream work rather than intentionally skipping
 over-ceiling windows. With no ceiling and a requested rate of 100%, dense phases
-include both 99.9% and 100% to cover distinct routes and deterministic deduplication.
+include both 99.9% and 100% to cover near-dense and fully dense routes.
 The same uniform samples are reused across phases for controlled load changes.
 
 Each phase reports runtime, peak allocated/reserved memory, byte NLL and replay
@@ -713,9 +719,9 @@ Use [`tmp/`](../../tmp/README.md) for one-off exploratory scripts. Keep reusable
 
 `test_gpu_workflow.py` builds **one** small `[1,2]+[1]` G3 hierarchy with production
 whole-block compilation, global RoPE, Flex pooling/fusion and adaptive replay.
-One module-scoped fixture runs separate dedup-on and shared dedup-off phases
-on that same compiled model; nine reported cases reuse its observations. Each
-phase supplies matching frozen correctness-only cost metadata, including distinct
+One module-scoped fixture runs separate-predictor, shared-provider and native-variable
+phases on that same compiled model; ten reported cases reuse its observations.
+Economic-replay phases supply matching frozen correctness-only cost metadata, including distinct
 reward/NTP roles for the shared provider:
 
 - Output/loss agreement with a native dense/segmented reference.
@@ -723,7 +729,7 @@ reward/NTP roles for the shared provider:
   participation; full byte costs remain independently compared. This separates
   differentiation error from BF16 noise amplified by centered reward differences.
 - Own-gradient AdamW updates, state participation, moments and counters.
-- Partial duplicates, all-off routes, mixed and completely ceiling-rejected windows.
+- Repeated masks executed independently, all-off routes, mixed and completely ceiling-rejected windows.
 - Encoder/preparation, selected, reward, layout and result replay, capacity change
   and revisit, and confirmation that actual block compilation ran.
 - Shared-provider dispatch with rewards before NTP, independent detached reward
@@ -751,6 +757,23 @@ Disposable development checks belong in [`tmp/`](../../tmp/README.md), outside t
 
 ## Training telemetry
 
+`gpu_utilization` is the time-weighted average NVML GPU-busy percentage over
+that log's wall-time interval; `training-summary.json` reports the whole training
+interval. A host thread samples once per second, selected by CUDA device UUID.
+Training and diagnostics share the same sampler. No per-step device reads,
+CUDA events or synchronization are added; averaging runs only when logging.
+Model setup and final validation are excluded; compilation/capture, checkpoint
+and logging stalls within training remain included. Intermediate epoch validation,
+when configured, is inside that wall-time interval. This is whole-device activity,
+so other processes can contribute. It does not measure SM occupancy or FLOP use.
+
+Missing NVML or a sampling failure leaves utilization null when no samples cover
+the interval, with `gpu_utilization_error` describing failures; training continues.
+An initial interval shorter than the sampling period may also have no sample.
+If sampling fails partway through training, the summary retains the average of
+available observations with the error recorded. No GPU overhead benchmark has
+been run for this telemetry addition.
+
 `sampled_coarse_sequence_lengths` reports cumulative count/min/mean/median/max
 per level across all sampled routes, before ceiling rejection or padding.
 It uses existing CPU metadata; no added GPU transfer or synchronization.
@@ -777,3 +800,89 @@ mapping remain investigation evidence. The maintained equivalent is now
 `diagnostics.measure_training`, described above; there is no second checkpoint
 profiling command. The consolidation has CPU-only verification, with no new GPU
 benchmark or performance claim.
+
+### Automatic replay-cost setup
+
+`experiments.tools.replay_costs.ensure_replay_costs` validates an explicit artifact,
+then checks `cache/replay-costs/` using model/device/backend identity, execution
+protocol, B/T/G and bucket settings. `BYTE_REPLAY_COST_CACHE` overrides the
+cache directory; queue launchers point it at the project cache, outside frozen
+source. Explicit compatible artifacts remain valid without recalibration.
+
+On a miss, the existing four-capture preparation runs in a separate process
+before optimizer creation and training. It uses configured training data and
+seeded fresh initialization, with the actual execution batch (including an
+explicitly configured microbatch). Parent parameters, optimizer state and RNG
+are untouched. Multi-model runs resolve each architecture independently. Paths
+are recorded in `replay-cost-artifacts.json` and, for single-model runs, saved
+`config.json`. Candidate artifacts are validated before atomic cache publication;
+failed or partial preparation cannot silently substitute estimated costs.
+
+This changes setup behavior only: no calibration is performed during ordinary
+steps. Cached costs remain empirical, and compatibility is not a guarantee of
+identical timings across clocks, load or learned routing regimes. No GPU
+calibration was launched to verify this wiring change; focused CPU tests mock
+the subprocess and validate cache reuse, rejection and publication.
+
+## Static replay with native variable regions
+
+Set `native_variable_regions: true` in a training JSON configuration, or pass
+`--native-variable-regions` on the training CLI. This is an optional execution
+mode; existing presets continue to use economic replay unless overridden.
+
+Normalization enables optimized route metadata, actual-method compilation and
+fixed-region replay, and selects a 128-token coarse grid even if the saved
+configuration previously requested larger replay buckets. It rejects baseline
+models and conflicting whole-baseline/whole-step capture. Baseline execution is
+unchanged. Architecture, G, B, sequence length, optimizer, objectives and the
+emission ceiling remain configured as before; every sampled route executes.
+
+`NativeVariableRegions` reuses `UpstreamGraphs`, `PolicyLayoutGraphs` and
+`ResultGraphs` for the encoder/gate, separate shared byte K/V-prefix preparation,
+policy/layout and final objective. Sampling stays outside capture. Graphs retain
+their existing borrowed-buffer contracts, private cotangents, attention resources
+and unfinished/retained-backward protection. A completion event orders the next
+step's producer writes after optimizer/consumer work across CUDA streams.
+Resources are synchronized before clearing.
+
+Variable work uses the scheduler fallback's authoritative
+`_packed_route_objective` and actual compiled block/pool/fusion/head methods.
+Selected and packed no-grad reward calls receive their emission counts rounded
+up to 128 **before** interval construction, so pooling/query/coarse shapes all
+share that grid. The byte horizon limits padding as before. A count of zero
+stays zero: unused pool/coarse parameters keep `grad=None`. The selected route
+retains byte-NTP gradients; detached packed rewards, route ordering,
+ceiling padding/isolation and loss denominators use the ordinary routing flow.
+This mode executes selected NTP first, then packed rewards (rather than the
+shared-provider reward-first flow). G remains configurable. Detached reward costs use ordinary allocations, not replay
+output buffers shared with NTP.
+
+There is no variable-region graph capture, `ReplayAllocation`, `PredictorCosts`,
+`ResidencyManager`, cost calibration or headroom-measurement pass in this mode.
+Only fixed signatures use existing local static-graph admission; graphs remain
+owned until runtime close. No live graph is evicted. Actual GPU allocation
+failures still propagate; this mode is not a capacity guarantee or an OOM
+recovery mechanism. It retains static pools plus ordinary downstream workspace,
+trading variable-region replay dispatch savings for less shape scheduling and
+private-pool residency. It does not claim better utilization or runtime without
+a matched measurement. Compilation is still required on first use and may
+create separate variants for execution contexts and shape guards.
+
+Training setup skips cost lookup/preparation entirely in this mode, even when
+a saved configuration contains a missing or incompatible `replay_costs` path.
+The saved configuration records the resolved mode/grid and clears that path.
+Compact logs label `backend: native-variable` and show zero variable captures.
+The standalone training measurement driver supports this mode without a cost
+artifact or continuing allocation horizon.
+
+### Removal of route deduplication
+
+Route deduplication has been removed, per the user's instruction. There is no
+CLI/config/model toggle, duplicate comparison, unique-route compaction or
+multiplicity restoration. `routing.py` now lays out every sampled reward and
+assembles costs by window and group index with native concatenation. Repeated
+masks execute independently. `executed_routes` replaces `unique_routes` in
+internal results; the existing `executed_routes_per_window` log metric remains.
+Historical saved JSON may contain `deduplicate_routes`; normalization discards
+it without restoring the retired behavior. Old dedup-on results do not describe
+the current algorithm. G1, ceiling isolation and `grad=None` remain supported.

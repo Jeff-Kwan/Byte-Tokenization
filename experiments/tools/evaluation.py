@@ -28,7 +28,7 @@ def add_valid_metrics(metrics, result, tokens, lengths):
         view = dict(result)
         costs = result['byte_costs'][row:row+1, :, :length]
         view.update(byte_costs=costs, byte_loss=costs.mean(), prediction_active=None, prediction_windows=1)
-        view.pop('unique_routes', None)
+        view.pop('executed_routes', None)
         for key in ('actions', 'probabilities', 'eligible'):
             view[key] = tuple(x[row:row+1, :, :length] for x in result[key])
         if 'ntp_loss' in view:
