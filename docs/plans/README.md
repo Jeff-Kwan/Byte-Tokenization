@@ -1,9 +1,11 @@
 # Plans
 
-Implementation, investigation and experiment plans belong here. Describe the
-intended changes, controls and completion criteria; remove or update stale plans.
-[CO_MODULATION_TRAINING_SLOWDOWN.md](CO_MODULATION_TRAINING_SLOWDOWN.md) is
-completed; its measured findings are in the linked report. There are no active plans.
+Implementation, investigation and experiment plans.
 
-Investigation results belong in [`reports/`](../reports/README.md). Temporary
-scripts and development checks belong in [`tmp/`](../../tmp/README.md).
+| Document | Scope |
+| --- | --- |
+| [REUSE_NTP_GRAPH_FOR_REWARDS.md](REUSE_NTP_GRAPH_FOR_REWARDS.md) | Shared downstream graph providers |
+| [ADAPTIVE_REPLAY_ALLOCATION.md](ADAPTIVE_REPLAY_ALLOCATION.md) | Economic replay allocation |
+| [CO_MODULATION_TRAINING_SLOWDOWN.md](CO_MODULATION_TRAINING_SLOWDOWN.md) | Learned-demand runtime investigation |
+
+Findings and completion records belong in [reports/](../reports/README.md).

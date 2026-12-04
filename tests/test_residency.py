@@ -52,7 +52,7 @@ def test_live_consumers_protect_producer_closure():
 
 def test_count_and_pressure_retirement_use_actual_compatible_service_recency():
     for pressure in (False,True):
-        mem=Memory();manager=ResidencyManager(mem)
+        mem=Memory(0 if pressure else 1000);manager=ResidencyManager(mem)
         cache=register(manager,mem,'r',{40:(object(),),20:(object(),)})
         cache.limit=2
         for k in (10,20,40):cache.describe(k,(1,k))
@@ -64,8 +64,8 @@ def test_count_and_pressure_retirement_use_actual_compatible_service_recency():
             assert manager.ensure(90)
         else:
             cache.observe(10);cache.retirement.propose(10)
-            assert not manager.finish_counts()
-            assert set(cache.entries)=={20,40} and cache.demand.recent.count(10)==1
+            assert manager.finish_counts()
+            assert set(cache.entries)=={40} and cache.demand.recent.count(10)==1
             continue
         assert list(cache.entries)==[40]
         assert cache.evictions==1
@@ -252,7 +252,9 @@ def test_local_forward_cache_limits_reclaim_once_and_keep_candidate():
 
 
 def test_pending_count_replacements_share_one_boundary_transaction():
-    mem=Memory();manager=ResidencyManager(mem)
+    # Count pressure is independent of physical shortage. Entries deliberately
+    # declare no disposable pools, so preflight cannot invent release credit.
+    mem=Memory(1000);manager=ResidencyManager(mem)
     a=register(manager,mem,'a',{'old':(object(),)})
     b=register(manager,mem,'b',{'old':(object(),)})
     owner=OwnedReplay(lambda x:x.square())
@@ -275,7 +277,7 @@ def test_pending_count_replacements_share_one_boundary_transaction():
 
 
 def test_standalone_cache_uses_shared_retirement_and_preserves_live_backward(monkeypatch):
-    mem=Memory()
+    mem=Memory(1000)
     monkeypatch.setattr('cuda_runtime.residency.CudaMemory',lambda:mem)
     owner=OwnedReplay(lambda x:x.square())
     cache=ReplayCache(1,resources=lambda entry:Resources(owner=entry))
@@ -303,6 +305,7 @@ def test_full_cache_proposal_does_not_reclaim_another_region():
         manager._registration(cache).resources=lambda entry,i=i:Resources(pools=((1,i),))
         manager.observations[cache.residency_name]=[((1,40),100)]
         manager.capture_residency[cache.residency_name]=[((1,40),100)]
+    manager.native_base_ordinary=10
     manager.native_envelope=100;manager.modes.add('fp32');manager.begin_step()
     selected.describe(20,(1,20))
     for _ in range(4):admit=selected.observe(20)
@@ -317,62 +320,197 @@ def test_full_cache_proposal_does_not_reclaim_another_region():
     assert reward.entries and manager.reclaims==0
 
 
-def test_recent_requirement_veto_preserves_admission_without_gc_and_not_mandatory():
-    mem=Memory();m=ResidencyManager(mem)
-    victim=register(m,mem,'victim',{40:(object(),)})
-    incoming=register(m,mem,'incoming',{})
-    victim.describe(40,(1,40));incoming.describe(20,(1,20))
-    victim.observe(40)
-    for _ in range(4):incoming.observe(20)
-    assert not m.ensure(90,required=False,admission=(incoming,20))
-    assert victim.entries and incoming.demand.recent.count(20)==4
-    assert mem.syncs==0 and m.reclaims==0
-    # Mandatory headroom is unchanged and may retire recent graphs.
-    assert m.ensure(90) and not victim.entries
+def test_serial_working_set_counts_overlapping_suffix_growth_once():
+    from collections import deque
+    mem=Memory(10000);m=ResidencyManager(mem)
+    c=register(m,mem,'r',{});q=register(m,mem,'q',{})
+    m.mode='fp32';m.step_clock=1
+    m.native_steps=[NativeStep({'r':(1,10),'q':(1,10)},100,
+        (('r|nograd',(1,10),80),('r|nograd',(1,10),60),
+         ('r',(1,10),40),('q',(1,10),10)))]
+    m.observations={'r|nograd':[((1,10),80),((1,20),110)],
+                    'r':[((1,10),40),((1,20),70)],
+                    'q':[((1,10),10),((1,20),30)]}
+    for cache in (c,q):m.operating[cache]=deque([('fp32',1,(1,20))])
+    # General overlapping/retained lifetimes keep their additive upper bound.
+    assert m._full_envelope()==230
+    m.by_cache[c].serial_working_set=True
+    # Three serial invocations share one growth30 allowance. Independent q's
+    # growth20 is still charged; the native peak100 is never removed.
+    assert m._full_envelope()==150
+    for cache in (c,q):m.operating[cache]=deque([('fp32',1,(1,10))])
+    # Different suffix starts for repeated identical calls must not invent
+    # growth at unchanged capacity (80 vs60 was already in the measured peak).
+    assert m._full_envelope()==100
 
 
-def test_recent_veto_checks_dependency_closure():
-    a=ReplayCache(2);b=ReplayCache(2);incoming=ReplayCache(2)
-    b.describe('consumer',(8,));incoming.describe('new',(4,))
-    b.observe('consumer')
-    for _ in range(4):incoming.observe('new')
-    assert ResidencyManager._veto_recent({(a,'producer'),(b,'consumer')},(incoming,'new'))
-    assert incoming.demand.recent.count('new')==4
+def test_no_grad_and_training_suffix_evidence_stays_separate():
+    mem=Memory(10000);m=ResidencyManager(mem);c=register(m,mem,'r',{})
+    m.begin_step()
+    with torch.no_grad():c.resolve(20,False)
+    mem.a=20;mem.p=30
+    c.resolve(20,False)
+    mem.a=30;mem.p=80  # Includes the sole full backward/optimizer.
+    m.end_step()
+    assert m._estimate(m.observations,'r|nograd',(1,20))==70
+    assert m._estimate(m.observations,'r',(1,20))==60
+    # Context fallback may use same-role evidence, never the other grad mode.
+    assert m._estimate({'r':[((1,20),300)],'r|nograd':[((1,20),10)]},
+                       'r|nograd|new_context',(1,20))==10
+    assert m._estimate({'r|nograd':[((1,20),10)]},'r',(1,20)) is None
 
 
-def test_recent_veto_only_for_strictly_larger_capacity():
-    a=ReplayCache(2);incoming=ReplayCache(2)
-    incoming.describe('new',(16,16384,4096))
-    for capacity,expected in [((16,16384,8192),True),((16,16384,4096),False),
-                              ((16,16384,2048),False),((8,16384,8192),False)]:
-        a.describe('old',capacity);a.observe('old')
-        assert ResidencyManager._veto_recent({(a,'old')},(incoming,'new'))==expected
+
+def test_no_grad_capacity_does_not_hide_unmeasured_training_backward():
+    mem=Memory(10000);m=ResidencyManager(mem);c=register(m,mem,'r',{})
+    m.observations['r|nograd']=[((1,40),20)]
+    m.modes.add('fp32');m.begin_step()
+    c.resolve(40,False)
+    assert m.measuring and not m.calibrating
+    mem.p=100;m.end_step()
+    assert m._estimate(m.observations,'r',(1,40))==90
 
 
-def test_full_cache_recent_veto_precedes_all_memory_forecasting():
-    mem=Memory();m=ResidencyManager(mem)
-    c=register(m,mem,'r',{40:(object(),)})
-    c.limit=1;c.describe(40,(1,40));c.describe(20,(1,20));c.observe(40)
-    def forbidden(*args,**kwargs):raise AssertionError('veto must precede memory approval')
-    m.allow_capture=forbidden
-    for _ in range(4):admit=c.observe(20)
-    assert c.resolve(20,admit,signature=lambda k:(),minimum=(20,),capacity=lambda k:(k,),cost=lambda k:k)==40
-    assert c.retirement.pending is None and mem.syncs==0 and mem.queries==0
-    assert c.demand.recent.count(20)==4
+
+def test_capture_fixed_work_growth_needs_comparable_evidence():
+    mem=Memory();m=ResidencyManager(mem);c=register(m,mem,'r',{})
+    m.by_cache[c].serial_working_set=True
+    m.capture_residency['r']=[((16,16384,1024),4000)]
+    assert m._estimate(m.capture_residency,'r',(16,16384,5120))==20000
+    m.capture_residency['r'].append(((16,16384,2048),4400))
+    assert m._estimate(m.capture_residency,'r',(16,16384,5120))==5600
+    assert m._estimate(m.capture_residency,'r',(16,16384,2048))==4400
+    assert m._estimate(m.capture_residency,'r',(16,16384,1536))>=4000
+    # Changed batch AND length is not evidence for the same affine curve.
+    assert m._estimate(m.capture_residency,'r',(32,32768,5120))>=20000
+    # Native suffixes retain their existing estimator; only capture cost uses
+    # the fixed-work evidence under the serial contract.
+    m.observations['r']=list(m.capture_residency['r'])
+    assert m._estimate(m.observations,'r',(16,16384,5120))==11000
 
 
-def test_known_recent_veto_is_an_early_clock_gate_and_expires():
-    m=ResidencyManager(Memory())
-    victim=register(m,m.memory,'victim',{40:(object(),)})
-    incoming=register(m,m.memory,'incoming',{})
-    victim.describe(40,(1,40));incoming.describe(20,(1,20));victim.observe(40)
-    for _ in range(4):incoming.observe(20)
-    assert m._veto_recent({(victim,40)},(incoming,20))
-    m.allow_capture=lambda *a,**k:(_ for _ in ()).throw(AssertionError('no memory approval'))
-    for _ in range(4):assert not incoming.observe(20)
-    assert incoming.demand.recent.count(20)==8  # No count reset.
-    for _ in range(64):victim.observe(10)
-    assert incoming.observe(20)
-    victim.observe(40);m._veto_recent({(victim,40)},(incoming,20))
-    victim.entries.clear()
-    assert incoming.observe(20)  # Retirement invalidates the remembered victim.
+def test_capture_fixed_work_keeps_steep_and_conflicting_measurements():
+    from cuda_runtime.estimates import fixed_work_forecast
+    assert fixed_work_forecast((21,),[((10,),100),((20,),300)])>=320
+    assert fixed_work_forecast((30,),[((10,),300),((20,),100)])==300
+    assert fixed_work_forecast((30,),[((10,),100),((20,),110)])==120
+    assert fixed_work_forecast((30,),[((10,),100),((20,),110),((30,),500)])==500
+    assert fixed_work_forecast((40,),[((10,),100),((20,),110),((30,),500)])>=890
+
+
+
+def test_retained_capture_error_budget_is_not_native_suffix_error():
+    mem=Memory();m=ResidencyManager(mem);register(m,mem,'r',{})
+    m.observations['r']=[((1,20),100)]
+    m.capture_observations['r']=[((1,20),60)]
+    m.capture_residency['r']=[((1,20),30)]
+    m._error('native','r',500);m._error('capture','r',20)
+    assert m._estimate(m.observations,'r',(1,20))==600
+    assert m._estimate(m.capture_observations,'r',(1,20))==80
+    assert m._estimate(m.capture_residency,'r',(1,20))==30
+    m._error('retained','r',5)
+    assert m._estimate(m.capture_residency,'r',(1,20))==35
+
+
+def test_exchange_preview_reuses_phase_feasible_order_without_device_calls():
+    mem=Memory(300);manager=ResidencyManager(mem)
+    a=register(manager,mem,'a',{});b=register(manager,mem,'b',{})
+    for cache,prefix,remaining in ((a,0,100),(b,20,80)):
+        cache.describe('new',(1,))
+        name=cache.residency_name
+        manager.capture_residency[name]=[((1,),100)]
+        manager.capture_observations[name]=[((1,),195)]
+        manager._capture_transients[name]=[((1,),95)]
+        manager.observations[name]=[((1,),remaining)]
+        manager._phase_prefix[name]=[((1,),prefix)]
+    manager.native_envelope=100;manager._last_phase_order=(a,b)
+    manager.prepare_inventory();before=(mem.queries,mem.syncs)
+    with manager.readonly_planning():
+        plan=manager.preview_exchange((),((a,'new'),(b,'new')),completed=True)
+        assert manager.candidate_profile(a,'new') is manager.candidate_profile(a,'new')
+    assert plan and plan.witness==((b,'new'),(a,'new'))
+    assert plan.details['order_nodes']<=64 and (mem.queries,mem.syncs)==before
+    assert manager._planning_memo is None
+
+
+def test_exchange_shared_pool_credit_requires_all_owners_and_actual_release():
+    mem=Memory(20);manager=ResidencyManager(mem)
+    pool=(9,1)
+    mem.snapshot=lambda:[dict(segment_pool_id=pool,total_size=100,allocated_size=80,address=1000)]
+    a=register(manager,mem,'a',{'old':(object(),)})
+    b=register(manager,mem,'b',{'old':(object(),)})
+    for cache in (a,b):
+        # Logical retirement intentionally leaves the physical shared pool live.
+        manager._registration(cache).release=lambda key,c=cache:c.entries.pop(key)
+        manager._registration(cache).resources=lambda entry:Resources(pools=(pool,))
+    new=register(manager,mem,'new',{});new.describe('new',(1,))
+    manager.capture_residency['new']=[((1,),80)]
+    manager.capture_observations['new']=[((1,),100)]
+    manager._capture_transients['new']=[((1,),20)]
+    manager.observations['new']=[((1,),20)]
+    manager._phase_prefix['new']=[((1,),0)]
+    manager.native_envelope=20;manager.prepare_inventory()
+    assert not manager.preview_exchange(((a,'old'),),((new,'new'),),completed=True)
+    plan=manager.preview_exchange(((a,'old'),(b,'old')),((new,'new'),),completed=True)
+    assert plan and plan.details['release_credit_bytes']==100
+    assert not manager.execute_exchange(plan)
+    assert not a.entries and not b.entries and mem.free==20
+    assert manager.events[-1]['kind']=='exchange_release_shortfall'
+
+
+def test_inventory_refresh_and_counter_rebase_have_distinct_generations():
+    mem=Memory(100);manager=ResidencyManager(mem)
+    mem.a=mem.p=160
+    mem.snapshot=lambda:[dict(segment_pool_id=(5,1),total_size=100,allocated_size=80,address=5000)]
+    mem.private_reserved=lambda:{(5,1):100}
+    mem.ordinary_allocated=lambda snapshot:mem.a-80
+    cache=register(manager,mem,'resident',{'old':(object(),)})
+    manager._registration(cache).resources=lambda entry:Resources(pools=((5,1),))
+    manager.native_base_ordinary=10;manager.prepare_inventory()
+    epoch=manager.inventory_epoch;manager.prepare_inventory()
+    assert manager.inventory_epoch==epoch and manager.inventory_observations==2
+    mem.a=110
+    assert manager.completed_inventory() and manager._prepared['available']==150
+    changed=manager.inventory_epoch
+    assert changed==epoch+1
+    assert manager.completed_inventory() and manager.inventory_epoch==changed
+    cache.entries.clear()
+    assert not manager.completed_inventory()  # Logical deletion is not release.
+
+
+def test_explicit_offline_capture_records_only_genuine_capture_evidence():
+    mem=Memory(1000);manager=ResidencyManager(mem)
+    cache=register(manager,mem,'offline',{})
+    cache.describe('key',(1,))
+    segments=[]
+    mem.snapshot=lambda:list(segments)
+    manager._registration(cache).resources=lambda entry:Resources(pools=((8,1),))
+    manager.capture_started(cache,key='key')
+    segments.append(dict(segment_pool_id=(8,1),total_size=80,allocated_size=60,address=8000))
+    cache.entries['key']=(object(),)
+    mem.a=70;mem.p=100
+    manager.capture_finished(cache)
+    assert manager.capture_residency['offline']==[((1,),80)]
+    assert manager.capture_observations['offline']==[((1,),90)]
+    assert manager._capture_transients['offline']==[((1,),30)]
+    assert manager.step_clock==manager.calibration_steps==0 and not manager.active
+    assert not manager.native_steps and not manager.observations and not manager.modes
+    assert manager.pending is None and manager.feedback_observations==1
+    cache.describe('repeat',(1,))
+    assert manager.preview_exchange((),((cache,'repeat'),),completed=True)
+
+
+def test_scalar_runtime_keeps_default_phase_names_and_full_native_forecast():
+    memory=Memory(1000);manager=ResidencyManager(memory)
+    cache=register(manager,memory,'ordinary',{})
+    cache.describe('key',(1,4))
+    manager.mode='fp32';manager.native_envelope=180
+    assert manager._phase_name(cache,cache.allocations['key'])=='ordinary'
+    manager.note_invocation(cache,key='key')
+    assert manager._phase_name(cache,cache.allocations['key'])=='ordinary'
+    assert manager._full_envelope()==180
+    assert manager.invocations==[(cache,('region',0))]
+    assert not manager.shared_caches and not manager._training_requests
+    manager.register_shared(cache)
+    manager.before(cache,'key',enabled=False,context=('ntp',0))
+    assert not manager.active and not manager.measuring  # Offline metadata is not a step.

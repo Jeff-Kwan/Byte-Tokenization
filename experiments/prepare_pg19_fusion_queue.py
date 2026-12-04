@@ -58,6 +58,8 @@ def launch(manifest):
     manifest=manifest.resolve();spec=json.loads(manifest.read_text());source=Path(spec['source'])
     session='pg19-128d-'+manifest.parent.name[-15:]
     command=['env','PYTHONSAFEPATH=1','PYTHONPATH='+str(source),'CUDA_LAUNCH_BLOCKING=0',
+             'TORCHINDUCTOR_CACHE_DIR='+str(ROOT/'cache/torchinductor'),
+             'TRITON_CACHE_DIR='+str(ROOT/'cache/triton'),
              str(ROOT/'.venv/bin/python'),'-u','-m','experiments.pg19_queue','queue','--manifest',str(manifest)]
     shell=shlex.join(command)+' > '+shlex.quote(str(manifest.parent/'queue-console.log'))+' 2>&1'
     subprocess.run(['tmux','new-session','-d','-s',session,'-c',str(ROOT),shell],check=True)

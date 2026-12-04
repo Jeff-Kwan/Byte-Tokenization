@@ -1,8 +1,7 @@
 # Training tools
 
-Reusable training and validation machinery, independent of individual launchers.
-Dataset handling and experiment queues remain one directory above. Model equations
-and CUDA adapters live in `model/`; generic replay infrastructure in `cuda_runtime/`.
+Reusable training and validation machinery. Dataset workflows and launchers live
+in [experiments/](../README.md).
 
 | Module | Responsibility |
 | --- | --- |
@@ -18,16 +17,10 @@ and CUDA adapters live in `model/`; generic replay infrastructure in `cuda_runti
 | `provenance.py` | Runtime/backend provenance and runtime.json publication |
 | `training_telemetry.py` | Capacity counters, sampled coarse-length statistics and buffered ceiling events |
 
-`sampled_coarse_sequence_lengths` reports cumulative count/min/mean/median/max
-per level across all sampled routes, before ceiling rejection or padding.
-It uses existing CPU metadata; no added GPU transfer or synchronization.
+```bash
+.venv/bin/python -m experiments.tools.experiment train --help
+.venv/bin/python -m experiments.tools.experiment evaluate --output runs/MODEL
+```
 
-Run `python -m experiments.tools.experiment --help` from the repository root.
-Imports launch no jobs. Training never automatically invokes load diagnostics.
-
-Training, profiling and load checks share `model.runtime.execution.TrainingExecution`
-and `make_training_optimizer`; the trainer is not a helper re-export module.
-Saved aliases are normalized once at loading. New run configurations contain
-resolved canonical fields, with no inheritance/composition layer.
-
-One-off training checks belong in [`tmp/`](../../tmp/README.md); these shared tools must not depend on temporary scripts.
+[Telemetry definitions](../../docs/reports/IMPLEMENTATION_REFERENCE.md#training-telemetry) ·
+[Model execution](../../model/runtime/README.md)

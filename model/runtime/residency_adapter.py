@@ -3,9 +3,6 @@ from cuda_runtime.residency import ResidencyManager
 from cuda_runtime.regions import retained_tensors
 
 
-def training_resources(entry):return entry.inventory()
-def forward_resources(entry):return entry.inventory()
-
 
 def attach_residency(runtime):
     def shared():
@@ -27,7 +24,13 @@ def attach_residency(runtime):
     register(upstream.cache,'encoder0',sequence,after=retain)
     register(upstream.preparation_cache,'preparation0',sequence,('encoder0',),retain)
     prior=('encoder0','preparation0')
-    register(runtime.selected.cache,'selected',decoder,prior)
+    downstream = getattr(runtime, 'downstream', None)
+    register(runtime.selected.cache,'selected',decoder,prior,
+             release=downstream._release if downstream is not None else None)
+    if downstream is not None:
+        manager.register_shared(downstream.cache, capture_pool_metadata=lambda key: dict(pool=downstream.lease._pool,
+            stream=downstream.lease._capture_stream),
+            capture_producer_ids=lambda key: tuple(binding[1][0] for binding in key[-1]))
     if runtime.reward:
         register(runtime.reward.cache,'reward',decoder,(*prior,'selected'),release=runtime.reward._release)
     register(runtime.result.cache,'result',group,(*prior,'selected','reward'))

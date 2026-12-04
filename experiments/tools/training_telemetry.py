@@ -70,9 +70,30 @@ class TrainingTelemetry:
 
 
 def compact_replay_stats(stats):
-    fields={'calls','hits','replays','captures','evictions','shapes','capture_ms','compatible_hits','logical_rows','physical_rows','logical_token_slots','physical_token_slots'}
+    fields={'calls','hits','replays','captures','evictions','shapes','capture_ms','compatible_hits','logical_rows','physical_rows','logical_token_slots','physical_token_slots','reward_only_captures','prepared_other_capacity'}
     regions={name:None if stats.get(name) is None else {k:v for k,v in stats[name].items() if k in fields}
              for name in ('selected','reward','upstream','layout','result')}
+    allocation = stats.get('allocation') or {}
+    native_reasons = Counter(missing_compatible_graph=0, cost_based_bypass=0)
+    for row in allocation.get('native_reasons', ()):
+        native_reasons[row['reason']] += row['calls']
+    regions['native_reasons'] = dict(native_reasons)
+    if 'role_calls' in allocation:
+        regions['role_calls'] = dict(allocation['role_calls'])
+        regions['role_native'] = dict(allocation.get('role_native', {}))
+        role_reasons = {role: Counter(missing_compatible_graph=0, cost_based_bypass=0)
+                        for role in allocation['role_calls']}
+        for row in allocation.get('role_native_reasons', ()):
+            if row['role'] not in role_reasons:
+                role_reasons[row['role']] = Counter(missing_compatible_graph=0, cost_based_bypass=0)
+            role_reasons[row['role']][row['reason']] += row['calls']
+        regions['role_native_reasons'] = {role: dict(counts) for role, counts in role_reasons.items()}
+        replays = Counter()
+        for row in allocation.get('role_served', ()):
+            replays[row['role']] += row['calls']
+        regions['role_replays'] = dict(replays)
+    if stats.get('execution_protocol') is not None:
+        regions['execution_protocol'] = stats['execution_protocol']
     return regions
 
 

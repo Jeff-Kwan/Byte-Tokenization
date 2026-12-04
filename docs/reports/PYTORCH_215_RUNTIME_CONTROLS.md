@@ -3,7 +3,8 @@
 Historical measurements and correctness outcomes moved from the runtime and
 test READMEs. This cleanup ran no new tests or benchmarks. These observations
 apply to the implementations and workloads described below, not every future
-configuration. Current usage and contracts remain in the directory READMEs.
+configuration. Current usage is in the directory READMEs; detailed contracts are
+in [the implementation reference](IMPLEMENTATION_REFERENCE.md).
 
 ## Simplification comparison
 
@@ -23,11 +24,16 @@ No full hierarchy compiler matrix, long stress or training was run for this chan
 
 Two candidates were evaluated rather than made into permanent alternatives:
 
+These are decisions from that development stage. The later fixed-batch,
+dedup-off [shared downstream implementation](SHARED_DOWNSTREAM_REPLAY.md)
+supersedes the independent-pool choice for that protocol.
+
 - Shared serial reward-style pools passed arbitrary-order replay with copied
   outputs. A single three-shape synthetic case reduced private reservation from
   42 to 22 MiB, but after keeping only the small graph, independent pools shrank
-  to 2 MiB while the shared pool retained 22 MiB. Keep independent reward pools
-  so sparse demand can release dense-regime residency without flushing all graphs.
+  to 2 MiB while the shared pool retained 22 MiB. That implementation retained
+  independent reward pools so sparse demand could release dense-regime residency
+  without flushing all graphs.
 - Native module capture passed tiny gradient/optimizer checks but reproduced
   an AccumulateGrad stream-mismatch warning. Native replay retains original
   forward outputs and thus capture-stream parameter gradient nodes. Detaching
@@ -53,6 +59,5 @@ detached returns (0.17% gate-gradient difference), while independently checking
 full byte costs; tolerances were not relaxed. All 12 PG19 presets retain exact
 seeded parameters, checkpoint keys, RNG state and optimizer groups.
 
-Later learned-policy headroom and veto measurements are in
-[the turnover investigation](REPLAY_CAPTURE_TURNOVER.md) and
-[the co-modulation runtime report](CO_MODULATION_TRAINING_RUNTIME.md).
+Later learned-policy headroom, turnover and co-modulation runtime measurements
+are collected in [the allocation investigation](ADAPTIVE_REPLAY_ALLOCATION.md).

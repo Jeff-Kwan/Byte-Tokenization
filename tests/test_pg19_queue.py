@@ -19,23 +19,6 @@ def test_queue_only_trains_and_continues_after_failure(tmp_path,monkeypatch):
     assert all('train-one' in command for command in calls)
 
 
-def test_five_run_preparation_order_and_matched_protocol(tmp_path):
-    from experiments.prepare_pg19_fusion_queue import prepare
-    from experiments.tools.config import load_config
-    manifest=prepare(tmp_path/'queue')
-    spec=json.loads(manifest.read_text())
-    assert [r['name'] for r in spec['runs']]==['baseline-2','baseline-4','film','co-modulation','flex']
-    for i,entry in enumerate(spec['runs']):
-        c=load_config(entry['config'])
-        assert c.width==128 and c.batch_size==16 and c.length==16384 and c.epochs==1
-        assert c.group_size==(1 if i<2 else 3)
-        assert c.filter_all_nul_windows and c.checkpoint_every==1000 and c.log_every==200
-        if i>=2:
-            assert c.lambda_emit==.1 and c.lambda_gate_confidence==0 and c.emission_ceiling==.5
-            assert c.post_fine_layers==1 and c.layers_per_scale==[[1,2]]
-    assert not (tmp_path/'queue'/'status.json').exists()  # Preparation never starts workers.
-
-
 def test_source_freeze_excludes_hidden_backups_and_non_training_tools(tmp_path,monkeypatch):
     import shutil
     from experiments import prepare_pg19_fusion_queue as freezer

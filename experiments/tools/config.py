@@ -26,6 +26,8 @@ def build_parser():
                           help="enable hierarchy encoder/gate and decoder region replay")
     training.add_argument("--cuda-graph-selected", action="store_true",
                           help="replay encoder, policy preparation, selected predictor and joint loss; training always uses selected-route byte NTP")
+    training.add_argument('--replay-costs', help='offline frozen hierarchy predictor costs JSON; required for hierarchy replay')
+    training.add_argument('--replay-horizon', type=int, help='remaining optimizer-step horizon for economic replay (defaults to training steps)')
     training.add_argument("--cpu-threads", type=int, help="CPU workers after seeded model initialization")
     training.add_argument("--coarse-bucket-size", type=int, default=128)
     training.add_argument("--reward-graph-cache-gib", type=float)

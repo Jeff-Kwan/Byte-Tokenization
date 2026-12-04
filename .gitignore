@@ -5,9 +5,13 @@ __pycache__/
 /runs/
 .pytest_cache/
 /.venv/
-# project-managed PyTorch runtimes (see docs/TORCH_215_RUNTIME.md)
+# Project-managed Python environments.
 /.runtime/
 
 # Temporary development scripts and checks; keep the directory guide.
 /tmp/*
 !/tmp/README.md
+
+# Reusable compiler/backend caches; keep the directory guide.
+/cache/*
+!/cache/README.md

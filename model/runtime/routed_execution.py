@@ -70,6 +70,36 @@ def ceiling_decode(model, function, rows, rejected, length, *, scores=True, pad=
     return output, cost
 
 
+def _shared_predictors(model, downstream, tokens, fine, rows, masks, rejected,
+                       prepared, ablate, route_maxima):
+    """Copy each reward before reusing storage; retain NTP storage until step end."""
+    length = tokens.shape[1]
+    rewards = []
+    with torch.no_grad():
+        for route in range(1, masks.shape[1]):
+            def reward_call(keep, route=route):
+                if keep is not None:
+                    raise RuntimeError('shared providers require fixed padded batch rows')
+                return None, downstream.reward(tokens, fine, rows, masks[:, route],
+                    ablate, prepared, emission_count=route_maxima[route])
+            _, value = ceiling_decode(model, reward_call, rows, rejected, length,
+                                      scores=False, pad=True)
+            rewards.append(value[:, 0])
+
+    def selected_call(keep):
+        if keep is not None:
+            raise RuntimeError('shared providers require fixed padded batch rows')
+        downstream.prepare_training(tokens, fine, rows, masks[:, 0], ablate,
+                                    prepared, emission_count=route_maxima[0])
+        return downstream.ntp(tokens, fine, rows, masks[:, 0], ablate,
+                              prepared, emission_count=route_maxima[0])
+
+    scores, selected_costs = ceiling_decode(model, selected_call, rows, rejected, length, pad=True)
+    with torch.no_grad():
+        costs = torch.stack((selected_costs[:, 0].detach(), *rewards), dim=1)
+    return scores, selected_costs, costs
+
+
 def routed_training(model, tokens, fine, routes, actions, run_stage, ablate, threshold, dedup,
                     *, prepared=None, precomputed_logits=None):
     """One route layout and cost restoration for native and replay execution.
@@ -80,6 +110,9 @@ def routed_training(model, tokens, fine, routes, actions, run_stage, ablate, thr
     from model.runtime.route_dedup import route_layout, restore_route_costs
     batch, length = tokens.shape
     optimized = model.optimize_routes
+    downstream = getattr(run_stage, 'downstream', None) if optimized else None
+    if downstream is not None and dedup:
+        raise ValueError('shared providers require disabled route deduplication')
     available = (torch.ones(batch, 1, length, dtype=torch.bool, device=tokens.device).expand(batch, routes, length)
                  if optimized else torch.ones(batch, routes, length, dtype=torch.bool, device=tokens.device))
     layout = getattr(run_stage, 'layout', None) if optimized and precomputed_logits is not None else None
@@ -100,6 +133,9 @@ def routed_training(model, tokens, fine, routes, actions, run_stage, ablate, thr
         if rejected is not None:
             metadata = torch.cat((metadata, rejected.to(metadata.dtype)))
         metadata = torch.cat((metadata, route_observation_payload(model, original_policy, first)))
+        if downstream is not None:
+            # Reuse the sole route metadata transfer for each real B-row call.
+            metadata = torch.cat((metadata, masks.sum(-1).amax(0)))
         if optimized and masks.is_cuda:
             # Start the sole host metadata transfer before pool preparation.
             cached = getattr(model, '_route_metadata_transfer', None)
@@ -136,25 +172,29 @@ def routed_training(model, tokens, fine, routes, actions, run_stage, ablate, thr
         return model._packed_route_objective(tokens, fine, selected_rows, selected_masks, run_stage, ablate,
             prepared=prepared, slots=selected_n, identity_rows=keep is None)
 
-    scores, selected_costs = ceiling_decode(model, selected_call, rows, rejected, length, pad=True)
-    with torch.no_grad():
-        reward_costs = None
-        if reward_count:
-            reward_rows = remaining // routes
-            reward_masks = masks.flatten(0, 1).index_select(0, remaining)
-            reward_prepared = tuple(x.detach() for x in prepared)
-            reward_replay = getattr(run_stage, 'reward', None) if optimized else None
-            def reward_call(keep):
-                rr = reward_rows if keep is None else reward_rows.index_select(0, keep)
-                rm = reward_masks if keep is None else reward_masks.index_select(0, keep)
-                if reward_replay is None:
-                    return model._packed_route_objective(tokens, fine.detach(), rr, rm, run_stage, ablate,
-                        prepared=reward_prepared, slots=reward_n)
-                return None, reward_replay(tokens, fine.detach(), rr, rm, ablate, reward_prepared,
-                    max_rows=batch * (routes - 1), emission_count=reward_n)
-            _, reward_costs = ceiling_decode(model, reward_call, reward_rows, rejected, length,
-                                             scores=False, pad=not dedup)
-        costs = restore_route_costs(selected_costs, reward_costs, first, compact, compiled=optimized)
+    if downstream is not None:
+        scores, selected_costs, costs = _shared_predictors(model, downstream, tokens, fine,
+            rows, masks, rejected, prepared, ablate, info[-routes:])
+    else:
+        scores, selected_costs = ceiling_decode(model, selected_call, rows, rejected, length, pad=True)
+        with torch.no_grad():
+            reward_costs = None
+            if reward_count:
+                reward_rows = remaining // routes
+                reward_masks = masks.flatten(0, 1).index_select(0, remaining)
+                reward_prepared = tuple(x.detach() for x in prepared)
+                reward_replay = getattr(run_stage, 'reward', None) if optimized else None
+                def reward_call(keep):
+                    rr = reward_rows if keep is None else reward_rows.index_select(0, keep)
+                    rm = reward_masks if keep is None else reward_masks.index_select(0, keep)
+                    if reward_replay is None:
+                        return model._packed_route_objective(tokens, fine.detach(), rr, rm, run_stage, ablate,
+                            prepared=reward_prepared, slots=reward_n)
+                    return None, reward_replay(tokens, fine.detach(), rr, rm, ablate, reward_prepared,
+                        max_rows=batch * (routes - 1), emission_count=reward_n)
+                _, reward_costs = ceiling_decode(model, reward_call, reward_rows, rejected, length,
+                                                 scores=False, pad=not dedup)
+            costs = restore_route_costs(selected_costs, reward_costs, first, compact, compiled=optimized)
     result_builder = getattr(run_stage, 'result', None) if optimized else None
     if result_builder is not None:
         result = result_builder(scores, selected_costs, costs, [original_policy], reward_count == 0,

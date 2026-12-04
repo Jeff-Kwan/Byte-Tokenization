@@ -32,7 +32,7 @@ def run(tier):
     else:
         # Reuse compiler artifacts across calls. Cache misses/compilation still
         # count toward the deadline; there is never a separate prewarm pass.
-        cache=ROOT/'.runtime/checks'/version('torch')
+        cache=ROOT/'cache/checks'/version('torch')
         env.setdefault('TORCHINDUCTOR_CACHE_DIR',str(cache/'inductor'))
         env.setdefault('TRITON_CACHE_DIR',str(cache/'triton'))
     command=[sys.executable,'-B','-m','pytest','-q','-s','-p','no:cacheprovider','-o','addopts=','-m',tier,'--tb=short',f'--junitxml={output}/results.xml']

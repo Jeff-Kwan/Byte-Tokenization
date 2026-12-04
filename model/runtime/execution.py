@@ -1,8 +1,16 @@
 """One execution selection and lifecycle for training, profiling and load checks."""
 
 
+def shared_pool_eligible(config):
+    """One fixed-shape predictor call per optimizer step, with shared rewards."""
+    full_chunk = (config.microbatch_size or config.batch_size) >= config.batch_size
+    fixed_windows = (config.within_book and config.drop_book_tails) or (config.epochs is None and not config.within_book)
+    return (not config.deduplicate_routes and config.cuda_graph_reward
+            and full_chunk and fixed_windows)
+
+
 class TrainingExecution:
-    def __init__(self, model, optimizer, config):
+    def __init__(self, model, optimizer, config, *, shared_downstream=None):
         self.model, self.optimizer = model, optimizer
         self.group_size = config.group_size
         self.shape = (config.microbatch_size or config.batch_size, config.length)
@@ -16,12 +24,23 @@ class TrainingExecution:
             self.compiled = compile_baseline(model, config.length)
         elif config.cuda_graph_backbone:
             from model.runtime.backbone_graph import AttentionBackboneGraphs
+            eligible = shared_pool_eligible(config)
+            shared = eligible if shared_downstream is None else shared_downstream
+            if shared and not eligible:
+                raise ValueError('shared downstream requires fixed-shape full-batch execution, dedup off and reward replay')
+            if not eligible and not config.deduplicate_routes and config.cuda_graph_reward:
+                import warnings
+                warnings.warn('Using separate predictor replay for configured microbatch/tail batching; '
+                              'shared pools require one fixed-shape forward per optimizer step. '
+                              'Batch/context/G are unchanged.', RuntimeWarning, stacklevel=2)
             self.backbone = AttentionBackboneGraphs(model, config.coarse_graph_cache,
                 selected_replay=config.cuda_graph_selected, reward_replay=config.cuda_graph_reward,
                 coarse_bucket_size=config.coarse_bucket_size, reward_cache=config.reward_graph_cache,
                 reward_cache_gib=config.reward_graph_cache_gib,
                 reward_admission_hits=config.reward_graph_admission_hits,
-                bucket_reward_rows=config.bucket_reward_rows)
+                bucket_reward_rows=config.bucket_reward_rows,
+                replay_costs=config.replay_costs, replay_horizon=config.replay_horizon or config.steps,
+                shared_downstream=shared)
 
     def __call__(self, tokens, **kwargs):
         if self.full_step:

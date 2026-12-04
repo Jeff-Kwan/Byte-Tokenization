@@ -15,7 +15,7 @@ from torch.nn import functional as F
 
 pytestmark = pytest.mark.gpu
 ANGLES = ('outputs', 'gradients', 'optimizer', 'routing', 'replay',
-          'inference', 'checkpoint', 'native_cuda')
+          'shared_provider', 'inference', 'checkpoint', 'native_cuda')
 
 
 def native_reference(model):
@@ -75,16 +75,41 @@ def workflow(tmp_path_factory):
     comparison_costs = {}
     route_objective = reference._routing_objective
     reference._routing_objective = lambda costs, policies: route_objective(comparison_costs['costs'], policies)
-    graph = AttentionBackboneGraphs(fast, 2, selected_replay=True, reward_replay=True,
-                coarse_bucket_size=32, reward_cache=2, reward_admission_hits=2,
-                reward_cache_gib=1.)
-    # Shorten admission/cooldown only in this test, so transitions don't require
-    # 64 identical optimizer steps. Production policy is checked on CPU.
-    for cache in (graph.upstream.cache, graph.upstream.preparation_cache,
-                  graph.selected.cache, graph.reward.cache, graph.layout.cache, graph.result.cache):
-        cache.demand.admission_hits = 2
-        cache.demand.cooldown = 0
     directory = tmp_path_factory.mktemp('shared-gpu')
+    from model.runtime.replay_costs import artifact_identity
+    protocol = 'reward-first-shared-training-v1'
+    def make_graph(shared):
+        # Both protocols use this same compiled model and native reference.
+        # Frozen correctness proxies are deliberately free to capture; this is
+        # not calibration or a claim about their real execution costs.
+        fast.deduplicate_routes = reference.deduplicate_routes = not shared
+        costs = directory/('shared-costs.json' if shared else 'separate-costs.json')
+        anchor = dict(capacity=(2,128,64), native_ms=1., replay_ms=.5,
+                      capture_ms=0., retire_ms=0.)
+        if shared:
+            anchor['roles'] = dict(ntp=dict(native_ms=1., replay_ms=.5),
+                                   reward=dict(native_ms=.5, replay_ms=.25))
+        values = dict(status='measured', **artifact_identity(fast),
+            scope='correctness-only frozen proxies; no timing or calibration',
+            regions={'selected': anchor} if shared else
+                {name:dict(anchor) for name in ('selected','reward')})
+        if shared:
+            values['execution_protocol'] = protocol
+        costs.write_text(json.dumps(values))
+        adapter = AttentionBackboneGraphs(fast, 2 if shared else 1,
+            selected_replay=True, reward_replay=True, coarse_bucket_size=32,
+            reward_cache=1, reward_admission_hits=2, reward_cache_gib=1.,
+            replay_costs=costs, replay_horizon=100)
+        # Only the small fixed-region tracker is shortened. The economic
+        # four-in-32 admission itself stays intact and is covered on CPU.
+        caches = [adapter.upstream.cache, adapter.upstream.preparation_cache,
+                  adapter.layout.cache, adapter.result.cache]
+        if adapter.reward is not None:
+            caches.append(adapter.reward.cache)
+        for cache in caches:
+            cache.demand.admission_hits = 2
+            cache.demand.cooldown = 0
+        return adapter
     tracker = TrainingTelemetry(directory/'ceiling.jsonl', model_name='shared')
     fast.training_observer = tracker
     optimizers = [make_optimizer(m, 1e-4, weight_decay=.1) for m in (reference, fast)]
@@ -103,75 +128,168 @@ def workflow(tmp_path_factory):
     partial = base.clone(); partial[:,2] = partial[:,1]
     larger = torch.stack([((positions + shift) % 3 == 0) for shift in range(3)])[None].expand(2,-1,-1).clone()
     mixed = base.clone(); mixed[1] = True
-    cases = [('warm', base)]*5 + [('partial', partial)]*2 + [('larger', larger)]*3 + [('revisit', base)]*2 + [('mixed', mixed), ('off', torch.zeros_like(base)), ('rejected', torch.ones_like(base))]
+    # Keep both initial predictor requests available after the paired plan is
+    # admitted; changing reward rows immediately would strand its exact opportunity.
+    cases = [('warm', base)]*7 + [('partial', partial)]*2 + [('larger', larger)]*6 + [('revisit', base)]*2 + [('mixed', mixed), ('off', torch.zeros_like(base)), ('rejected', torch.ones_like(base))]
+    # A reward-only larger bucket must be prepared as a full training graph
+    # before the NTP route needs that bucket. No second architecture is compiled.
+    reward_lead = base.clone()
+    reward_lead[:, 1:] = larger[:, 1:]
+    shared_cases = [('warm', base)]*5 + [('reward_lead', reward_lead)]*5 + \
+        [('larger', larger)]*2 + [('revisit', base)]*2 + \
+        [('mixed', mixed), ('off', torch.zeros_like(base)), ('rejected', torch.ones_like(base))]
     worst_gradient = defaultdict(float)
     worst_moment = defaultdict(float)
+    reward_copies = []
+    graph = None
     try:
-        for step, (name, masks) in enumerate(cases, 1):
-            # Matched starting state. Each optimizer then uses its OWN computed
-            # gradients, including None participation and moments from prior steps.
-            fast.load_state_dict(reference.state_dict())
-            optimizers[1].load_state_dict(copy.deepcopy(optimizers[0].state_dict()))
-            tracker.begin(step, [dict(batch_row=i, source_byte_offset=i*128) for i in range(2)])
-            outputs = {}
-            for label,model,optimizer,adapter in (('fast',fast,optimizers[1],graph),
-                                                   ('reference',reference,optimizers[0],None)):
-                optimizer.zero_grad(set_to_none=True)
-                with torch.autocast('cuda', dtype=torch.bfloat16, cache_enabled=False):
-                    result = model(tokens, 3, actions=(masks,), stage_backbone=adapter)
-                if label=='fast':comparison_costs['costs']=result['byte_costs'].detach()
-                result['loss'].backward()
-                outputs[label]=result
-            expected, actual = outputs['reference'],outputs['fast']
-            for key in ('loss', 'byte_loss', 'route_loss', 'byte_costs'):
-                close('outputs', f'{name}/{key}', actual[key], expected[key], atol=.02, rtol=.01)
-            check('routing', name+'/actions', lambda: require(torch.equal(actual['actions'][0], masks), 'sampled actions changed'))
-            active = [True, False] if name=='mixed' else [False,False] if name=='rejected' else [True,True]
-            check('routing', name+'/ceiling', lambda: require(actual['prediction_windows']==sum(active), 'incorrect active windows'))
-            if name=='partial':
-                check('routing', 'partial multiplicity', lambda: require(int(actual['unique_routes'])==4, 'expected two unique routes per window'))
-            for (pname,p),q in zip(reference.named_parameters(), fast.parameters()):
-                group = pname.split('.')[0]
-                check('gradients', name+'/'+pname+'/participation', lambda p=p,q=q: require((p.grad is None)==(q.grad is None), 'grad=None mismatch'))
-                if p.grad is not None and q.grad is not None:
-                    delta=(p.grad.float()-q.grad.float()).norm()
-                    norm=p.grad.float().norm()
-                    ratio=float(delta/norm.clamp_min(1e-8))
-                    worst_gradient[group]=max(worst_gradient[group], ratio)
-                    # Per-PARAMETER comparison, not a backbone-dominated total.
-                    check('gradients', name+'/'+pname, lambda d=float(delta),n=float(norm): require(d <= 5e-5 + .06*n, f'relative error {d/max(n,1e-8):.4g}'))
-            for optimizer in optimizers: optimizer.step()
-            for (pname,p),q in zip(reference.named_parameters(), fast.parameters()):
-                close('optimizer', name+'/'+pname, p, q, atol=2.1e-4, rtol=0.)
-                if p.grad is not None and q.grad is not None:
-                    # Moments below catch small groups; compare update error
-                    # against the step itself as well as coordinate maxima.
-                    left=optimizers[0].state[p]['exp_avg']
-                    right=optimizers[1].state[q]['exp_avg']
-                    check('optimizer', name+'/'+pname+'/direction',lambda left=left,right=right: require(float((left-right).norm()) <= 1e-6+.06*float(left.norm()), 'update direction mismatch'))
-                states=[opt.state.get(parameter,{}) for opt,parameter in zip(optimizers,(p,q))]
-                check('optimizer', name+'/'+pname+'/state', lambda: require(states[0].keys()==states[1].keys(), 'state participation mismatch'))
-                for key in states[0].keys() & states[1].keys():
-                    a,b=states[0][key],states[1][key]
-                    if key=='step': close('optimizer', pname+'/step', a,b,rtol=0.,atol=0.)
-                    else:
-                        ratio=float((a.float()-b.float()).norm()/a.float().norm().clamp_min(1e-8))
-                        worst_moment[pname.split('.')[0]]=max(worst_moment[pname.split('.')[0]],ratio)
-                        # Adam moments must agree per parameter as well.
-                        check('optimizer', name+'/'+pname+'/'+key, lambda a=a,b=b: require(float((a-b).norm()) <= 1e-6 + .12*float(a.norm()), 'moment mismatch'))
-            del expected, actual, outputs, result
-            graph.step_boundary()
-            if step in (5,10,15): print(f'GPU shared workflow: {step}/{len(cases)} steps ({name})', flush=True)
-        metrics['gradients']=dict(worst_relative_by_module=worst_gradient)
-        metrics['optimizer']=dict(worst_moment_relative_by_module=worst_moment)
-        stats=graph.stats();metrics['replay']=stats
-        for key in ('selected','reward','upstream','layout','result'):
-            check('replay',key,lambda key=key: require(stats[key]['hits']>0, f'{key} never replayed'))
-        check('replay','preparation',lambda: require(stats['upstream']['preparation_hits']>0, 'pool preparation never replayed'))
-        check('replay','dynamic capacity',lambda: require(graph.selected.captures>=2, 'second coarse capacity was never captured'))
+        for phase, phase_cases in (('separate', cases), ('shared', shared_cases)):
+            shared = phase == 'shared'
+            graph = make_graph(shared)
+            before_skips = tracker.summary()['windows_skipped']
+            if shared:
+                check('shared_provider', 'production dispatch', lambda: require(
+                    graph.shared_downstream and graph.selected is graph.downstream and graph.reward is None,
+                    'dedup-off did not select the single shared provider family'))
+                original_reward = graph.downstream.reward
+                def copied_reward(*args, **kwargs):
+                    # At most G-1 tiny B-row detached cost copies survive this
+                    # step. Never retain a provider owner or differentiable output.
+                    value = original_reward(*args, **kwargs)
+                    reward_copies.append((value, value.clone()))
+                    return value
+                graph.downstream.reward = copied_reward
+            for step, (name, masks) in enumerate(phase_cases, 1):
+                case_label = f'{phase}/{step}/{name}'
+                reward_copies.clear()
+                # Producer binding establishment can replace the policy object.
+                # Shorten only the test review interval, on its current instance.
+                graph.allocation.policy.interval = 1
+                # Matched starting state. Each optimizer then uses its OWN computed
+                # gradients, including None participation and moments from prior steps.
+                fast.load_state_dict(reference.state_dict())
+                optimizers[1].load_state_dict(copy.deepcopy(optimizers[0].state_dict()))
+                tracker.begin(step, [dict(batch_row=i, source_byte_offset=i*128) for i in range(2)])
+                outputs = {}
+                for label,model,optimizer,adapter in (('fast',fast,optimizers[1],graph),
+                                                       ('reference',reference,optimizers[0],None)):
+                    optimizer.zero_grad(set_to_none=True)
+                    with torch.autocast('cuda', dtype=torch.bfloat16, cache_enabled=False):
+                        result = model(tokens, 3, actions=(masks,), stage_backbone=adapter)
+                    if label=='fast':comparison_costs['costs']=result['byte_costs'].detach()
+                    result['loss'].backward()
+                    outputs[label]=result
+                expected, actual = outputs['reference'],outputs['fast']
+                for key in ('loss', 'byte_loss', 'route_loss', 'byte_costs'):
+                    close('outputs', f'{case_label}/{key}', actual[key], expected[key], atol=.02, rtol=.01)
+                check('routing', case_label+'/actions', lambda: require(torch.equal(actual['actions'][0], masks), 'sampled actions changed'))
+                active = [True, False] if name=='mixed' else [False,False] if name=='rejected' else [True,True]
+                check('routing', case_label+'/ceiling', lambda: require(actual['prediction_windows']==sum(active), 'incorrect active windows'))
+                if name=='partial':
+                    check('routing', 'partial multiplicity', lambda: require(int(actual['unique_routes'])==4, 'expected two unique routes per window'))
+                for (pname,p),q in zip(reference.named_parameters(), fast.parameters()):
+                    group = pname.split('.')[0]
+                    check('gradients', case_label+'/'+pname+'/participation', lambda p=p,q=q: require((p.grad is None)==(q.grad is None), 'grad=None mismatch'))
+                    if p.grad is not None and q.grad is not None:
+                        delta=(p.grad.float()-q.grad.float()).norm()
+                        norm=p.grad.float().norm()
+                        ratio=float(delta/norm.clamp_min(1e-8))
+                        worst_gradient[group]=max(worst_gradient[group], ratio)
+                        # Per-PARAMETER comparison, not a backbone-dominated total.
+                        check('gradients', case_label+'/'+pname, lambda d=float(delta),n=float(norm): require(d <= 5e-5 + .06*n, f'relative error {d/max(n,1e-8):.4g}'))
+                for optimizer in optimizers: optimizer.step()
+                for (pname,p),q in zip(reference.named_parameters(), fast.parameters()):
+                    close('optimizer', case_label+'/'+pname, p, q, atol=2.1e-4, rtol=0.)
+                    if p.grad is not None and q.grad is not None:
+                        # Moments below catch small groups; compare update error
+                        # against the step itself as well as coordinate maxima.
+                        left=optimizers[0].state[p]['exp_avg']
+                        right=optimizers[1].state[q]['exp_avg']
+                        check('optimizer', case_label+'/'+pname+'/direction',lambda left=left,right=right: require(float((left-right).norm()) <= 1e-6+.06*float(left.norm()), 'update direction mismatch'))
+                    states=[opt.state.get(parameter,{}) for opt,parameter in zip(optimizers,(p,q))]
+                    check('optimizer', case_label+'/'+pname+'/state', lambda: require(states[0].keys()==states[1].keys(), 'state participation mismatch'))
+                    for key in states[0].keys() & states[1].keys():
+                        a,b=states[0][key],states[1][key]
+                        if key=='step': close('optimizer', pname+'/step', a,b,rtol=0.,atol=0.)
+                        else:
+                            ratio=float((a.float()-b.float()).norm()/a.float().norm().clamp_min(1e-8))
+                            worst_moment[pname.split('.')[0]]=max(worst_moment[pname.split('.')[0]],ratio)
+                            # Adam moments must agree per parameter as well.
+                            check('optimizer', case_label+'/'+pname+'/'+key, lambda a=a,b=b: require(float((a-b).norm()) <= 1e-6 + .12*float(a.norm()), 'moment mismatch'))
+                del expected, actual, outputs, result
+                graph.step_boundary()
+                if shared:
+                    for copied, snapshot in reward_copies:
+                        close('shared_provider', case_label+'/reward survives NTP/backward/update',
+                              copied, snapshot, atol=0., rtol=0.)
+                        check('shared_provider', case_label+'/reward detached', lambda copied=copied:
+                              require(not copied.requires_grad and copied.grad_fn is None, 'reward retained autograd'))
+                    if reward_copies:
+                        del copied, snapshot
+                    if len(reward_copies) == 2:
+                        check('shared_provider', case_label+'/independent reward storage', lambda:
+                              require(reward_copies[0][0].untyped_storage().data_ptr() !=
+                                      reward_copies[1][0].untyped_storage().data_ptr(), 'reward copies alias'))
+                    reward_copies.clear()
+                if step in (5,10,15):
+                    print(f'GPU {phase} workflow: {step}/{len(phase_cases)} steps ({name})', flush=True)
+            stats = graph.stats()
+            metrics['replay'][phase] = stats
+            for key in ('selected','upstream','layout','result'):
+                check('replay', phase+'/'+key, lambda key=key: require(stats[key]['hits']>0, f'{key} never replayed'))
+            check('replay', phase+'/preparation', lambda: require(
+                stats['upstream']['preparation_hits']>0, 'pool preparation never replayed'))
+            check('replay', phase+'/dynamic capacity', lambda: require(
+                graph.selected.cache.captures>=2, 'second coarse capacity was never captured'))
+            check('replay', phase+'/economic decisions', lambda: require(
+                stats['allocation']['policy'].get('decisions',0)>0, 'production scheduler never reviewed demand'))
+            check('routing', phase+'/ceiling telemetry', lambda: require(
+                tracker.summary()['windows_skipped']-before_skips==3, 'expected one mixed and two rejected windows'))
+            if shared:
+                downstream = graph.downstream
+                events = list(downstream.events)
+                captures = list(downstream.capture_events)
+                calls = stats['allocation']['role_calls']
+                native = stats['allocation']['role_native']
+                for role in ('reward', 'ntp'):
+                    check('shared_provider', role+'/replay', lambda role=role: require(
+                        calls.get(role,0)>native.get(role,0), f'{role} never used the provider'))
+                check('shared_provider', 'roles counted once', lambda: require(
+                    calls.get('reward',0)==2*calls.get('ntp',0), 'G3 did not execute two rewards then NTP'))
+                steps = {event['step'] for event in events}
+                for step in steps:
+                    order = [event['kind'] for event in events if event['step']==step
+                             and event['kind'] in ('reward','ntp')]
+                    check('shared_provider', f'step{step}/order', lambda order=order: require(
+                        order==['reward','reward','ntp'], f'incorrect shared execution order {order}'))
+                check('shared_provider', 'both buckets captured', lambda: require(
+                    {32,64} <= {event['slots'] for event in captures}, 'missing full-training bucket transition'))
+                check('shared_provider', 'reward-motivated full capture', lambda: require(
+                    any(event['slots']==64 and event['ntp_requested_slots']==32 and
+                        event['creation_context']=='full_training_preparation' for event in captures),
+                    'larger reward demand did not create its provider at training preparation'))
+                for key, entry in downstream.graphs.items():
+                    check('shared_provider', f'capacity{key[1]}/full forward+backward', lambda entry=entry: require(
+                        len(entry.owner.graphs)==2 and entry.owner.module is entry.module,
+                        'a shared provider contains only a forward graph'))
+                pools = [{tuple(pool) for graph in entry.owner.graphs for pool in graph.pools()}
+                         for entry in downstream.graphs.values()]
+                check('shared_provider', 'one shared physical pool', lambda: require(
+                    len(pools)>=2 and bool(set.intersection(*pools)), 'bucket providers do not share their pool'))
+                check('shared_provider', 'small bucket revisited', lambda: require(
+                    any(event['kind']=='ntp' and event['replay'] and event['requested']==32
+                        and event['step']>=12 for event in events), 'smaller NTP request was not replayed after the transition'))
+            else:
+                check('replay', 'separate/reward', lambda: require(stats['reward']['hits']>0, 'reward never replayed'))
+                for key in ('selected','reward'):
+                    check('replay', key+'/retirement', lambda key=key: require(
+                        stats[key]['evictions']>0, 'safe replacement never exercised'))
+            graph.clear()
+            graph = None
+        metrics['gradients'] = dict(worst_relative_by_module=worst_gradient)
+        metrics['optimizer'] = dict(worst_moment_relative_by_module=worst_moment)
         for block in [*fast.stages[0],*fast.stages[1],*fast.post]:
             check('replay','compiled actual block',lambda block=block: require(bool(block._compiled_forward.variants), 'production compiler unused'))
-        check('routing','ceiling telemetry',lambda: require(tracker.summary()['windows_skipped']==3, 'expected one mixed and two rejected windows'))
         # Inference uses only the native oracle: avoids compiling a second grad
         # mode. Validate alignment, causality and partial-window padding together.
         reference.eval()
@@ -192,7 +310,9 @@ def workflow(tmp_path_factory):
         native_cuda_controls(check, close, require, metrics)
         torch.cuda.synchronize()
     finally:
-        tracker.flush();graph.clear()
+        tracker.flush()
+        if graph is not None:
+            graph.clear()
     (directory/'report.json').write_text(json.dumps(dict(metrics=metrics,errors=errors),indent=2,default=str)+'\n')
     print('GPU per-module report:',directory/'report.json',flush=True)
     print(json.dumps(dict(gradient_relative=worst_gradient,moment_relative=worst_moment)),flush=True)

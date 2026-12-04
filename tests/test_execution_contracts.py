@@ -1,5 +1,7 @@
 """Generic replay contracts without architecture or objective dependencies."""
 import gc
+from types import SimpleNamespace
+from model.runtime.execution import shared_pool_eligible
 import weakref
 import pytest
 import torch
@@ -99,35 +101,49 @@ def test_parameter_only_grad_query_releases_replay_use():
     torch.autograd.grad(z.sum(),w);owner(x)
 
 
-def test_capture_journal_is_scoped_and_restores_hooks(tmp_path,monkeypatch):
-    import json
-    from collections import OrderedDict
-    from types import SimpleNamespace
-    from torch.cuda import graphs
-    from torch.utils.hooks import RemovableHandle
-    from diagnostics.capture_journal import capture_lifetime_journal
-    import cuda_runtime.capture as capture
-    registries={}
-    for event in ('capture_start','capture_end','instantiate','replay_start','replay_end','destroy'):
-        registry=OrderedDict();registries[event]=registry
-        def register(callback, registry=registry):
-            handle=RemovableHandle(registry);registry[handle.id]=callback
-            return handle
-        monkeypatch.setattr(graphs,'register_graph_'+event+'_hook',register)
-    monkeypatch.setattr(torch.cuda,'current_stream',lambda:SimpleNamespace(cuda_stream=7))
-    class Graph:
-        def pool(self):return (1,2)
-    graph=Graph();ref=weakref.ref(graph)
-    path=tmp_path/'journal.jsonl'
-    with pytest.raises(ValueError),capture_lifetime_journal(path):
-        for event,registry in registries.items():
-            for callback in list(registry.values()):callback({11,12} if event=='destroy' else graph)
-        del graph;gc.collect()
-        assert ref() is None  # Installed callbacks do not keep graphs alive.
-        assert capture._JOURNAL is not None
-        raise ValueError('end scope')
-    assert capture._JOURNAL is None and not any(registries.values())
-    rows=[json.loads(line) for line in path.read_text().splitlines()]
-    assert [row['event'] for row in rows]==['journal_start','capture_begin','capture_end','instantiate','replay_start','replay_end','destroy','journal_end']
-    assert rows[-2]['graph_ids']==[11,12]
-    assert 'not GPU completion' in rows[0]['replay_end']
+def test_capture_staging_preserves_gapped_masks_and_expanded_values():
+    from cuda_runtime.capture import staging_sample
+    gapped = torch.arange(3 * 5 * 7).reshape(3, 5, 7)[:, 2]
+    sample = staging_sample(gapped)
+    assert sample.shape == gapped.shape and sample.stride() == gapped.stride()
+    sample.copy_(gapped)
+    assert torch.equal(sample, gapped)
+    expanded = torch.ones(1, 7).expand(3, 7)
+    sample = staging_sample(expanded)
+    sample.copy_(expanded)
+    assert torch.equal(sample, expanded)
+
+
+@pytest.mark.parametrize('changes,expected', [
+    ({}, True), ({'microbatch_size': 4}, False),
+    ({'epochs': 1, 'drop_book_tails': False}, False),
+    ({'epochs': None, 'drop_book_tails': False}, False),
+    ({'epochs': None, 'drop_book_tails': False, 'within_book': False}, True),
+    ({'epochs': 1, 'drop_book_tails': True, 'within_book': False}, False),
+    ({'deduplicate_routes': True}, False), ({'cuda_graph_reward': False}, False),
+])
+def test_shared_selection_preserves_configured_batching(changes, expected):
+    values = dict(batch_size=16, microbatch_size=None, epochs=1, drop_book_tails=True,
+                  within_book=True, deduplicate_routes=False, cuda_graph_reward=True)
+    values.update(changes)
+    config = SimpleNamespace(**values)
+    assert shared_pool_eligible(config) is expected
+    assert vars(config) == values
+
+
+def test_shared_encode_orders_lease_before_upstream_writes():
+    from model.runtime.backbone_graph import AttentionBackboneGraphs
+    events = []
+    lease = SimpleNamespace(idle=lambda: events.append('idle'),handoff=lambda: events.append('handoff'))
+    runtime = SimpleNamespace(shared_downstream=True,downstream=SimpleNamespace(lease=lease),
+        model=SimpleNamespace(training=True),residency=SimpleNamespace(begin_chunk=lambda: events.append('begin')),
+        upstream=lambda tokens: events.append('producer'))
+    AttentionBackboneGraphs.encode(runtime,SimpleNamespace(is_cuda=True))
+    assert events == ['idle','handoff','begin','producer']
+    events.clear()
+    def blocked():
+        raise RuntimeError('live NTP lease')
+    lease.idle = blocked
+    with pytest.raises(RuntimeError,match='live NTP'):
+        AttentionBackboneGraphs.encode(runtime,SimpleNamespace(is_cuda=True))
+    assert events == []

@@ -8,7 +8,8 @@
 
 - Keep the repository clean and remove temporary files when finished.
 - Keep datasets and run artifacts out of Git.
-- Keep results in /docs/reports, not READMEs.
+- Keep results in /docs/reports, not READMEs. READMEs should be minimal with navigation and functional descriptions only.
+- Do experimental coding and development tests in /tmp. Do not introduce bloat to the main repository.
 
 ## Experimental Methodology
 

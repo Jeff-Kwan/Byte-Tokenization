@@ -4,7 +4,6 @@ from typing import NamedTuple
 import torch
 from cuda_runtime.cache import ReplayCache
 from cuda_runtime.regions import ForwardEntry
-from model.runtime.residency_adapter import forward_resources
 
 
 class PolicyLayoutResult(NamedTuple):
@@ -28,8 +27,8 @@ class PolicyLayoutGraphs:
     def __init__(self, model, max_shapes=2):
         self.model, self.max_shapes = model, max_shapes
         self.graphs = {}
-        self.cache=ReplayCache(max_shapes,admission_hits=2,entries=self.graphs,resources=forward_resources)
-        self.demand=self.cache.demand;self.retirement=self.cache.retirement
+        self.cache=ReplayCache(max_shapes,admission_hits=2,entries=self.graphs,resources=ForwardEntry.inventory)
+        self.demand=self.cache.demand
 
     def __call__(self, native_logits, available, known=None, threshold=None, deduplicate=True):
         from model.runtime.route_dedup import route_layout
@@ -84,9 +83,6 @@ class PolicyLayoutGraphs:
 
     @property
     def hits(self):return self.cache.hits
-
-    def step_boundary(self):
-        self.cache.finish()
 
     def stats(self):
         return self.cache.stats()

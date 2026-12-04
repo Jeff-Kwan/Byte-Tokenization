@@ -1,7 +1,7 @@
 # Configurations
 
-Saved input presets, not run results. Load training settings through
-`experiments.tools.config`; a run's saved configuration is authoritative.
+Saved input presets. Load with `experiments.tools.config.load_config`; a run's
+saved `config.json` contains its resolved settings.
 
 | Files | Purpose |
 | --- | --- |
@@ -18,18 +18,7 @@ Saved input presets, not run results. Load training settings through
 | `pg19-comparison-256d-*.json`, `pg19-comparison-128-256-128-*.json` | Ten-run baseline/fusion comparison presets |
 | `hg38-hyenadna.json` | Pinned upstream hg38 source/data provenance and preparation settings |
 
-Presets reproduce named settings rather than defining every future experiment's
-defaults. Keep datasets, checkpoints and generated reports outside this directory.
+[Training and queue usage](../experiments/README.md) ·
+[Replay-cost preparation](../profiling/README.md)
 
-Older saved width/mixer/per-scale aliases are translated once at load into
-canonical two-scale settings. Presets and new run configs use the canonical fields;
-there is one adaptive replay policy rather than a selectable historical policy.
-
-Put disposable configuration drafts and conversion scripts in [`tmp/`](../tmp/README.md); only maintained presets belong here.
-
-The ten-run wide comparison queue is prepared with
-`python -m experiments.prepare_pg19_fusion_queue --wide --output runs/pg19-16k/NAME`.
-Order: 256D then 128-256-128; each has [2], [4], FiLM, bilinear co-modulation, Flex.
-Hierarchy settings: G3, dedup on, emission penalty 0.1, no confidence penalty.
-The [2] ablations retain only the two outer SWA layers (256D or 128D respectively).
-Preparation never launches without `--launch`; no automatic load checks run.
+Keep configuration drafts in `tmp/`, datasets in `data/`, and run artifacts in `runs/`.
