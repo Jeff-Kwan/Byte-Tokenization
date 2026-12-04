@@ -50,7 +50,7 @@ def prepare(output, runs=None):
     manifest.write_text(json.dumps(dict(source=str(source),runs=entries),indent=2)+'\n')
     (output/'source-manifest.json').write_text(json.dumps(dict(
         git_head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
-        files=hashes,controls='Fresh random initialization; B16/T16384; hierarchy G3, baseline G1; one epoch; corrected bias/norm decay; NUL filter; ceiling0.5; asynchronous lightweight logging.'),indent=2)+'\n')
+        files=hashes,controls='Fresh random initialization; B16/T16384; hierarchy G2, baseline G1; one epoch; corrected bias/norm decay; NUL filter; ceiling0.5; asynchronous lightweight logging.'),indent=2)+'\n')
     return manifest
 
 

@@ -10,12 +10,9 @@
   "cuda_graph_selected": false,
   "cpu_threads": 1,
   "coarse_bucket_size": 1024,
-  "reward_graph_cache_gib": 16.0,
-  "reward_graph_cache": 16,
   "reward_graph_admission_hits": 4,
   "bucket_reward_rows": true,
   "cuda_graph_reward": false,
-  "coarse_graph_cache": 4,
   "fused_regions": false,
   "retain_checkpoint_steps": [],
   "retain_checkpoint_every": null,
@@ -80,5 +77,5 @@
   ],
   "pinned_input": true,
   "optimize_routes": true,
-  "deduplicate_routes": true
+  "deduplicate_routes": false
 }

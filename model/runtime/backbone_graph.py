@@ -15,7 +15,7 @@ class RewardGraphs:
     storage; autocast casts execute inside each replay so optimizer updates apply.
     """
 
-    def __init__(self, model, max_shapes, coarse_bucket_size=128, bucket_rows=False, cache_gib=None,
+    def __init__(self, model, max_shapes=None, coarse_bucket_size=128, bucket_rows=False, cache_gib=None,
                  admission_hits=None):
         if admission_hits is not None and (type(admission_hits) is not int or not 1<=admission_hits<=32):
             raise ValueError('reward admission hits must be a positive integer between 1 and 32')
@@ -111,7 +111,7 @@ class RewardGraphs:
         request_key=key
         self.cache.describe(key,(target_rows,tokens.size(1),slots),semantic=(ablate,bool(borrowed),slots==0))
         admit = self.cache.observe(key)
-        eligible=(self.max_shapes>0 and self.model.training and fine.is_cuda
+        eligible=((self.max_shapes is None or self.max_shapes>0) and self.model.training and fine.is_cuda
                   and torch.is_autocast_enabled('cuda')
                   and torch.get_autocast_dtype('cuda')==torch.bfloat16 and self.cache.replay_allowed)
         # Memory refusals back off on the request clock independently of
@@ -156,7 +156,7 @@ class RewardGraphs:
                 self._copy_inputs(static, actual, count, served_rows, contract))
             return output[:count]
 
-        if (not self.max_shapes or not self.model.training or not fine.is_cuda
+        if (self.max_shapes == 0 or not self.model.training or not fine.is_cuda
                 or not torch.is_autocast_enabled("cuda")
                 or torch.get_autocast_dtype("cuda") != torch.bfloat16):
             return ordinary()
@@ -165,7 +165,7 @@ class RewardGraphs:
             return ordinary()
         was_cached = key in self.graphs
         if key not in self.graphs and capture_admit and self.cache.allow_capture(key):
-            if len(self.graphs) >= self.max_shapes:
+            if self.max_shapes is not None and len(self.graphs) >= self.max_shapes:
                 serving=self.cache.serving_key(request_key,signature=self._signature,
                     minimum=(count,slots),capacity=self._capacity,cost=self._cost)
                 if serving is not None:return replay(serving,hit=True)
@@ -240,7 +240,7 @@ class AttentionBackboneGraphs:
     and replacement remain adaptive.
     """
 
-    def __init__(self, model, max_shapes=2, *, reward_replay=False,
+    def __init__(self, model, max_shapes=None, *, reward_replay=False,
                  coarse_bucket_size=128, reward_cache=None, bucket_reward_rows=False, reward_cache_gib=None,
                  selected_replay=False, reward_admission_hits=None, replay_costs=None, replay_horizon=None, shared_downstream=None):
         if reward_admission_hits is not None and (type(reward_admission_hits) is not int or not 1<=reward_admission_hits<=32):
@@ -249,7 +249,7 @@ class AttentionBackboneGraphs:
             raise ValueError('stage-only replay is retired; use hierarchy selected-region replay or static baseline replay')
         if not model.optimize_routes:
             raise ValueError('hierarchy region replay requires single-route NTP and optimized routes')
-        if max_shapes<0:raise ValueError('max_shapes must be nonnegative')
+        if max_shapes is not None and max_shapes<0:raise ValueError('max_shapes must be nonnegative or None')
         self.max_shapes=max_shapes
         if len(model.gates) != 1:
             raise ValueError('hierarchy replay supports exactly one emission gate')

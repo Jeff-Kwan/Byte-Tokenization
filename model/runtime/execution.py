@@ -33,10 +33,9 @@ class TrainingExecution:
                 warnings.warn('Using separate predictor replay for configured microbatch/tail batching; '
                               'shared pools require one fixed-shape forward per optimizer step. '
                               'Batch/context/G are unchanged.', RuntimeWarning, stacklevel=2)
-            self.backbone = AttentionBackboneGraphs(model, config.coarse_graph_cache,
+            self.backbone = AttentionBackboneGraphs(model,
                 selected_replay=config.cuda_graph_selected, reward_replay=config.cuda_graph_reward,
-                coarse_bucket_size=config.coarse_bucket_size, reward_cache=config.reward_graph_cache,
-                reward_cache_gib=config.reward_graph_cache_gib,
+                coarse_bucket_size=config.coarse_bucket_size,
                 reward_admission_hits=config.reward_graph_admission_hits,
                 bucket_reward_rows=config.bucket_reward_rows,
                 replay_costs=config.replay_costs, replay_horizon=config.replay_horizon or config.steps,

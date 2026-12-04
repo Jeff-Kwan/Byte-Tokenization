@@ -9,7 +9,7 @@ from tests.test_residency import Memory
 
 def fixture(native=1., replay=2.):
     manager = ResidencyManager(Memory(free=10000))
-    cache = ReplayCache(4)
+    cache = ReplayCache()
     manager.register(cache, 'predictor', lambda key: cache.allocations[key].capacity,
                      lambda key: cache.entries.pop(key))
     cache.describe('shape', (1, 4, 2))
@@ -20,6 +20,33 @@ def fixture(native=1., replay=2.):
     runtime = ReplayAllocation(manager, (cache,), costs, horizon=1000)
     runtime.policy.begin_step(0)
     return manager, cache, runtime, entry
+
+
+def test_memory_managed_allocation_can_add_beyond_four_resident_graphs():
+    manager, cache, runtime, _ = fixture(native=5., replay=1.)
+    for i in range(5):
+        key = f'resident-{i}'
+        cache.describe(key, (1, 4, i+1))
+        cache.entries[key] = object()
+    cache.describe('larger', (1, 4, 8))
+    manager.native_envelope = 20
+    manager.capture_residency['predictor'] = [((1, 4, 8), 80)]
+    manager.capture_observations['predictor'] = [((1, 4, 8), 100)]
+    manager._capture_transients['predictor'] = [((1, 4, 8), 20)]
+    manager.observations['predictor'] = [((1, 4, 8), 20)]
+    manager._phase_prefix['predictor'] = [((1, 4, 8), 0)]
+    manager.prepare_inventory()
+    incumbent = runtime._tokens()
+    plan = runtime._preview(incumbent | {(cache, 'larger')})
+    assert cache.limit is None and plan and not plan.victims
+    assert manager.execute_exchange(plan)
+    assert len(cache.entries) == 6 and cache.evictions == 0
+    # No count cap does not imply bypassing capture/backward headroom.
+    manager.memory.free = 20
+    manager.prepare_inventory()
+    refused = runtime._preview(incumbent | {(cache, 'larger')})
+    assert not refused and refused.reason == 'capture_headroom'
+    assert len(cache.entries) == 6 and cache.evictions == 0
 
 
 def test_explicit_native_keeps_exact_resident_visible_and_accounted():

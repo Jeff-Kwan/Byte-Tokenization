@@ -21,6 +21,8 @@ Model-specific adapters for [cuda_runtime/](../../cuda_runtime/README.md).
 Use `TrainingExecution(model, optimizer, config)` with `finish_step()` after each
 optimizer update and `close()` when finished. Hierarchy replay requires compatible
 offline `replay_costs`; `replay_horizon` sets its training horizon.
+Training cache admission uses shared residency/headroom, with no graph-count or
+per-region GiB quota.
 
 [Cost preparation](../../profiling/README.md) ·
 [Adapter contracts and shared-provider behavior](../../docs/reports/IMPLEMENTATION_REFERENCE.md#model-execution-adapters) ·

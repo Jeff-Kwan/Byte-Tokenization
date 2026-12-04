@@ -40,3 +40,18 @@ seed, without replication-based uncertainty estimates.
 - Hierarchy FiLM [1,2]+[1]: [validation](../../runs/pg19-16k/shared-256d-queue-20261204-111626/01-film/evaluation.json), [training summary](../../runs/pg19-16k/shared-256d-queue-20261204-111626/01-film/training-summary.json), [configuration](../../runs/pg19-16k/shared-256d-queue-20261204-111626/01-film/config.json).
 - Hierarchy bilinear [1,2]+[1]: [validation](../../runs/pg19-16k/shared-256d-queue-20261204-111626/02-bilinear/evaluation.json), [training summary](../../runs/pg19-16k/shared-256d-queue-20261204-111626/02-bilinear/training-summary.json), [configuration](../../runs/pg19-16k/shared-256d-queue-20261204-111626/02-bilinear/config.json).
 - Hierarchy Flex [1,2]+[1]: [validation](../../runs/pg19-16k/shared-256d-queue-20261204-111626/03-flex/evaluation.json), [training summary](../../runs/pg19-16k/shared-256d-queue-20261204-111626/03-flex/training-summary.json), [configuration](../../runs/pg19-16k/shared-256d-queue-20261204-111626/03-flex/config.json).
+
+## G2 follow-up and training default
+
+The matched bilinear G2 run completed all 42,792 steps: validation NLL
+1.03123065, PPL 2.80451508, deterministic emission 19.8374%, training
+time 3,185.959 seconds (74.452 ms/step). Its G3 comparison above used
+3,815.472 seconds; G2 reduced training time by 16.5%. This is one seed,
+so the small PPL difference is not a statistical improvement claim.
+
+Following the user's decision, future hierarchy presets and CLI/model defaults
+use G2 with deduplication off. Explicit overrides remain available; baselines
+retain G1. Historical saved configurations and results are unchanged.
+
+[Raw G2 validation](../../runs/pg19-16k/bilinear-256d-g2-20261204-145717/01-bilinear-g2/evaluation.json) ·
+[Training summary](../../runs/pg19-16k/bilinear-256d-g2-20261204-145717/01-bilinear-g2/training-summary.json)

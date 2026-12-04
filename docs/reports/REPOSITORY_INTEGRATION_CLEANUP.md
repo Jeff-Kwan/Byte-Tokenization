@@ -113,5 +113,37 @@ Evidence: [CPU summary](../../runs/checks/20261204T143142.850794Z-cpu/report.jso
 [GPU summary](../../runs/checks/20261204T143158.992484Z-gpu/report.json),
 [GPU log](../../runs/checks/20261204T143158.992484Z-gpu/check.log),
 [per-module results](../../runs/checks/20261204T143158.992484Z-gpu/workflow-report.json).
-No code changed after this verification; subsequent edits only record these
-results. No further test run is needed for those documentation edits.
+At that checkpoint, subsequent edits only recorded these results. The follow-up
+below changes admission defaults and has its own focused verification.
+
+## Follow-up: remove implicit replay quotas
+
+The shared provider inherited `coarse_graph_cache=4`, so a fifth graph required
+replacement even with available physical memory. Separate reward replay also
+inherited a graph-count quota and a fixed 16 GiB cache budget. These were local
+quotas in addition to the shared residency manager, not measured hardware limits.
+
+Training now supplies no count or per-region byte quota. Encoder, pooling
+preparation, layout and result replay also default to memory-managed residency.
+The three quota CLI options and maintained preset fields are removed; loading
+historical JSON discards those fields. Existing explicit replay flags control
+whether replay is enabled. Lower-level explicitly bounded diagnostic controls
+retain their tested quota/retirement APIs; normal training does not use them.
+
+Four-in-32 economic admission, payback estimates, bounded host search/history,
+memory-refusal backoff, compatible replay, shared accounting, capture transients,
+complete-step headroom and protected dependency retirement are preserved. No
+lifetime training capture cap was found. The four-capture offline preparation
+allowance limits that command's measurement work, not training residency.
+
+Focused CPU verification: **100 passed in 8.74 seconds**, covering allocation,
+residency, queue/config loading, policy layout, shared pools, replay costs,
+execution contracts and replay policy. New controls cover a proposed seventh
+graph without forced retirement, physical-headroom rejection despite no count
+cap, stable-region admission beyond six graphs, and historical quota fields not
+reaching the training adapter.
+
+CUDA was explicitly hidden during these checks. No GPU check, performance test,
+training restart or modification of the running job's frozen source was made.
+Its existing four-graph cap therefore remains until that job ends. GPU behavior
+with the new memory-managed defaults remains to be verified; no speedup is claimed.

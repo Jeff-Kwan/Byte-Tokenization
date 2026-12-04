@@ -109,7 +109,7 @@ class AttentionHierarchy(RoutedByteModel):
         self.optimize_routes = False
         self.readout = nn.Linear(dim, 256, bias=False)
 
-    def forward(self, tokens, group_size=3, *, actions=None, ablate_coarse=False, stage_backbone=None,
+    def forward(self, tokens, group_size=2, *, actions=None, ablate_coarse=False, stage_backbone=None,
                 threshold="auto", deduplicate=None, valid_lengths=None):
         """Run one scale or a hierarchy.
 

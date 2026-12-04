@@ -10,12 +10,9 @@
   "cuda_graph_selected": true,
   "cpu_threads": 1,
   "coarse_bucket_size": 1024,
-  "reward_graph_cache_gib": 16.0,
-  "reward_graph_cache": 16,
   "reward_graph_admission_hits": 4,
   "bucket_reward_rows": true,
   "cuda_graph_reward": true,
-  "coarse_graph_cache": 4,
   "fused_regions": true,
   "retain_checkpoint_steps": [],
   "retain_checkpoint_every": null,
@@ -49,7 +46,7 @@
   "eval_split": "validation",
   "length": 16384,
   "microbatch_size": null,
-  "group_size": 3,
+  "group_size": 2,
   "steps": 1000,
   "epochs": 1,
   "cosine_schedule_steps": null,
@@ -72,5 +69,5 @@
   "filter_all_nul_windows": true,
   "pinned_input": true,
   "optimize_routes": true,
-  "deduplicate_routes": true
+  "deduplicate_routes": false
 }

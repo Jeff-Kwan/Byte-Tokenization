@@ -275,8 +275,18 @@ Temporary replay experiments and checks belong in [`tmp/`](../../tmp/README.md);
 `TrainingExecution` constructs the single production `ReplayAllocation` through
 `AttentionBackboneGraphs`. The selected NTP and reward predictors participate in
 lean economic allocation; encoder, preparation, layout and result regions retain
-their fixed-region admission and safe count lifecycle. Replay decisions, demand,
+their fixed-region admission and safe memory-pressure lifecycle. Replay decisions, demand,
 payback and physical feasibility live in `cuda_runtime`, not these adapters.
+
+Training imposes no per-region graph-count limit or reward-cache GiB quota.
+The former `coarse_graph_cache`, `reward_graph_cache`, and
+`reward_graph_cache_gib` saved fields are ignored when loading historical configs;
+maintained presets and CLI no longer offer them. Shared accounting, capture
+transients, remaining-step headroom and economics determine admission and safe
+retirement. Lower-level explicit quotas remain available to scoped diagnostic
+controls, with their existing retirement and refusal behavior; training supplies
+none. Scheduler search/history bounds limit host bookkeeping, not resident graphs,
+and the offline calibration capture allowance does not constrain training.
 
 Configure hierarchy replay with `--replay-costs PATH` (saved JSON `replay_costs`),
 pointing to protocol-compatible offline anchors. `--replay-horizon STEPS` (JSON

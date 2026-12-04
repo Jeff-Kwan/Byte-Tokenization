@@ -1,1 +1,0 @@
-1. Design (or port from existing algorithms) a more robust scheduling (admission, eviction) method against memory requirements, adversarial loops, and also able to downsize for padding efficiency.

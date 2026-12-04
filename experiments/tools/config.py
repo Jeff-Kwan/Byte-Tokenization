@@ -30,15 +30,11 @@ def build_parser():
     training.add_argument('--replay-horizon', type=int, help='remaining optimizer-step horizon for economic replay (defaults to training steps)')
     training.add_argument("--cpu-threads", type=int, help="CPU workers after seeded model initialization")
     training.add_argument("--coarse-bucket-size", type=int, default=128)
-    training.add_argument("--reward-graph-cache-gib", type=float)
-    training.add_argument("--reward-graph-cache", type=int)
     training.add_argument("--reward-graph-admission-hits", type=int,
                           help="recent occurrences before reward capture; omitted preserves existing admission policy")
     training.add_argument("--bucket-reward-rows", action="store_true")
     training.add_argument("--cuda-graph-reward", action="store_true",
                           help="forward-only replay of packed no-grad rewards for single-route NTP")
-    training.add_argument("--coarse-graph-cache", type=int,
-                          help="maximum cached coarse-stage shapes (default 2 with replay; 0 disables coarse replay)")
     training.add_argument("--deduplicate-routes", action="store_true",
                           help="execute each unique sampled boundary mask once per window")
     training.add_argument("--pinned-input", action="store_true",
@@ -99,7 +95,7 @@ def build_parser():
     training.add_argument("--length", type=int, default=8192)
     training.add_argument("--microbatch-size", type=int,
                           help="windows per forward/backward (default full batch); all trajectories stay together, one optimizer update per batch")
-    training.add_argument("--group-size", type=int, default=3)
+    training.add_argument("--group-size", type=int, default=2)
     duration = training.add_mutually_exclusive_group()
     duration.add_argument("--steps", type=int, default=1000)
     duration.add_argument("--epochs", type=int, help="shuffle nonoverlapping windows once per epoch")
@@ -139,6 +135,10 @@ def normalize_config(config):
     policy = values.pop('reward_cache_policy', 'bucket')
     if policy != 'bucket':
         raise ValueError('only adaptive bucket replay is supported')
+    # Historical configs remain loadable, but retired training quotas must not
+    # override shared residency/headroom planning. Replay has explicit flags.
+    for field in ('coarse_graph_cache', 'reward_graph_cache', 'reward_graph_cache_gib'):
+        values.pop(field, None)
     unknown = set(values) - set(defaults)
     if unknown:
         raise ValueError(f'unknown configuration fields: {sorted(unknown)}')
@@ -169,8 +169,6 @@ def normalize_config(config):
                 raise ValueError('one emission weight is required for the two-scale hierarchy')
             result.lambda_emit = result.lambda_emit_levels[0]
         del result.scale_widths, result.stage_mixers, result.lambda_emit_levels
-        if result.coarse_graph_cache is None:
-            result.coarse_graph_cache = 2 if result.cuda_graph_backbone else 0
         validate_training(result)
         if not result.output:
             raise ValueError('output directory is required')
@@ -211,8 +209,6 @@ def validate_training(config):
         raise ValueError('hierarchy replay requires selected-region replay')
     if config.cuda_graph_selected and not (config.cuda_graph_backbone and config.optimize_routes and hierarchy):
         raise ValueError('selected replay requires an optimized hierarchy and backbone replay')
-    if config.coarse_graph_cache < 0:
-        raise ValueError('coarse graph cache must be nonnegative')
     if any(n<1 for n in config.retain_checkpoint_steps) or (config.retain_checkpoint_every is not None and config.retain_checkpoint_every<1):
         raise ValueError('retained checkpoint steps and interval must be positive')
     if config.cpu_threads is not None and config.cpu_threads < 1:

@@ -24,7 +24,7 @@ class PolicyLayoutGraphs:
     original shared stride. One forward/backward must finish before the next
     call can reuse these output buffers. The bounded cache replaces only at the completed-step boundary.
     """
-    def __init__(self, model, max_shapes=2):
+    def __init__(self, model, max_shapes=None):
         self.model, self.max_shapes = model, max_shapes
         self.graphs = {}
         self.cache=ReplayCache(max_shapes,admission_hits=2,entries=self.graphs,resources=ForwardEntry.inventory)
@@ -67,7 +67,7 @@ class PolicyLayoutGraphs:
 
             seen=self.cache.observe(key)
             self.cache.resolve(key,seen,enabled=enabled)
-            if enabled and key not in self.graphs and seen and len(self.graphs) < self.max_shapes and self.cache.allow_capture(key):
+            if enabled and key not in self.graphs and seen and (self.max_shapes is None or len(self.graphs) < self.max_shapes) and self.cache.allow_capture(key):
                 began=self.cache.captured()
                 static = tuple(x.clone() for x in inputs)
                 self.graphs[key] = ForwardEntry.capture(operation, inputs, static=static)

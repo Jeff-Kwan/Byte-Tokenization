@@ -15,7 +15,7 @@ class Replacement:
         self.pending = request
 
     def needed(self, cache):
-        if (self.pending is None or cache.limit < 1 or self.pending in cache.entries
+        if (self.pending is None or cache.limit is None or cache.limit < 1 or self.pending in cache.entries
                 or len(cache.entries) < cache.limit or self.pending not in cache.demand.recent):
             self.pending = None
             return False
@@ -23,7 +23,8 @@ class Replacement:
 
 
 class ReplayCache:
-    def __init__(self, limit, *, admission_hits=4, training=True, entries=None,resources=None):
+    """Physical-memory-managed by default; explicit quotas are for scoped controls."""
+    def __init__(self, limit=None, *, admission_hits=4, training=True, entries=None,resources=None):
         self.limit=limit;self.entries={} if entries is None else entries
         self.demand=Demand(admission_hits=admission_hits)
         self.retirement=Replacement() if training else None
@@ -65,9 +66,9 @@ class ReplayCache:
             manager.before(self,request,enabled=enabled,serving=serving)
             if serving is not None:manager.proposals.add((self,serving))
         try:
-            candidate=enabled and admit and request not in self.entries and self.limit>0
+            candidate=enabled and admit and request not in self.entries and (self.limit is None or self.limit>0)
             if candidate:
-                full=self.retirement is not None and len(self.entries)>=self.limit
+                full=self.retirement is not None and self.limit is not None and len(self.entries)>=self.limit
                 # A deferred count replacement cannot capture on this call.
                 # Preview feasibility without reclaiming another region's graphs.
                 if full:

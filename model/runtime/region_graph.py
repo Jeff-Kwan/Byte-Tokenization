@@ -45,7 +45,7 @@ class UpstreamGraphs:
     Pooling must stay separate: on all-off routes its unused projections have
     grad=None, not zero gradients, preserving AdamW participation.
     """
-    def __init__(self, model, max_shapes=1):
+    def __init__(self, model, max_shapes=None):
         self.model, self.max_shapes = model, max_shapes
         self.encoder_region=EncoderGateRegion(model)
         self.preparation_region=PreparationRegion(model.pooling[0])
@@ -69,7 +69,7 @@ class UpstreamGraphs:
         self.cache.describe(key,tuple(tokens.shape),semantic=(False,tuple(x.requires_grad for x in inputs)))
         seen=self.cache.observe(key);eligible=self._eligible(tokens) and self.cache.replay_allowed
         self.cache.resolve(key,seen,enabled=eligible)
-        if eligible and key not in self.graphs and seen and len(self.graphs)<self.max_shapes and self.cache.allow_capture(key):
+        if eligible and key not in self.graphs and seen and (self.max_shapes is None or len(self.graphs)<self.max_shapes) and self.cache.allow_capture(key):
             began=self.cache.captured()
             resources=attention_resources([self.model.stages[0]],tokens.size(1),tokens.device)
             self.graphs[key]=TrainingEntry(capture_region(self.encoder_region,inputs),tuple(resources),self.encoder_region)
@@ -88,7 +88,7 @@ class UpstreamGraphs:
         self.preparation_cache.describe(key,(fine.size(0),fine.size(-2)),semantic=(bool(borrowed),fine.requires_grad))
         seen=self.preparation_cache.observe(key);eligible=self._eligible(fine) and self.preparation_cache.replay_allowed
         self.preparation_cache.resolve(key,seen,enabled=eligible)
-        if eligible and key not in self.preparation_graphs and seen and len(self.preparation_graphs)<self.max_shapes and self.preparation_cache.allow_capture(key):
+        if eligible and key not in self.preparation_graphs and seen and (self.max_shapes is None or len(self.preparation_graphs)<self.max_shapes) and self.preparation_cache.allow_capture(key):
             began=self.preparation_cache.captured()
             self.preparation_graphs[key]=TrainingEntry(capture_region(self.preparation_region,(fine,),borrowed),module=self.preparation_region)
             self.preparation_cache.capture_finished(began)
@@ -147,7 +147,7 @@ class ResultGraphs:
     or logit-gradient probes. Finish backward before the next forward reuses
     graph buffers.
     """
-    def __init__(self, model, max_shapes=2):
+    def __init__(self, model, max_shapes=None):
         self.model, self.max_shapes = model, max_shapes
         self.graphs = {}
         self.cache=ReplayCache(max_shapes,entries=self.graphs,resources=TrainingEntry.inventory)
@@ -174,7 +174,7 @@ class ResultGraphs:
                     and torch.is_autocast_enabled('cuda')
                     and torch.get_autocast_dtype('cuda') == torch.bfloat16 and self.cache.replay_allowed)
         self.cache.resolve(key,seen,enabled=eligible)
-        if eligible and key is not None and key not in self.graphs and seen and len(self.graphs) < self.max_shapes and self.cache.allow_capture(key):
+        if eligible and key is not None and key not in self.graphs and seen and (self.max_shapes is None or len(self.graphs) < self.max_shapes) and self.cache.allow_capture(key):
             began=self.cache.captured()
             region = ResultRegion(self.model, tuple(sharing), skip_routing,use_active)
             self.graphs[key] = TrainingEntry(capture_region(region, inputs), module=region)
@@ -266,7 +266,7 @@ class SelectedGraphs:
         key=self.cache.resolve(key,seen,enabled=eligible,signature=signature,
             minimum=(slots,),capacity=lambda k:(k[1],),cost=lambda k:k[1])
         was_cached = key in self.graphs
-        if eligible and key is not None and key not in self.graphs and seen and len(self.graphs) < self.max_shapes and self.cache.allow_capture(key):
+        if eligible and key is not None and key not in self.graphs and seen and (self.max_shapes is None or len(self.graphs) < self.max_shapes) and self.cache.allow_capture(key):
             capture_started=self.cache.captured()
             # Packed predictor rounds its internal coarse sequence to 128.
             # Retain the buffers actually read by the graph, including sub-128 fixtures.

@@ -32,3 +32,35 @@ def test_source_freeze_excludes_hidden_backups_and_non_training_tools(tmp_path,m
     manifest=freezer.prepare(tmp_path/'queue')
     frozen=json.loads((manifest.parent/'source-manifest.json').read_text())
     assert set(frozen['files'])=={'model/current.py'}
+
+
+def test_training_defaults_and_presets_use_g2_without_dedup():
+    from pathlib import Path
+    from experiments.tools.config import build_parser, load_config
+    config = build_parser().parse_args(['train', '--output', 'unused'])
+    assert config.group_size == 2 and not config.deduplicate_routes
+    for path in (Path(__file__).resolve().parents[1] / 'configs').glob('pg19*.json'):
+        config = load_config(path)
+        hierarchy = any(len(depths) > 1 for depths in config.layers_per_scale)
+        assert config.group_size == (2 if hierarchy else 1), path
+        assert not config.deduplicate_routes, path
+
+
+def test_training_replay_has_no_implicit_or_saved_cache_quota(monkeypatch):
+    from experiments.tools.config import normalize_config
+    from model.runtime.execution import TrainingExecution
+    from model.runtime import backbone_graph
+    config = normalize_config(dict(output='unused', coarse_graph_cache=4,
+        reward_graph_cache=16, reward_graph_cache_gib=16.,
+        layers_per_scale=[[1, 2]], cuda_graph_backbone=True,
+        cuda_graph_selected=True, cuda_graph_reward=True, optimize_routes=True))
+    for field in ('coarse_graph_cache', 'reward_graph_cache', 'reward_graph_cache_gib'):
+        assert not hasattr(config, field)
+    captured = {}
+    def adapter(model, *args, **kwargs):
+        captured.update(kwargs)
+        assert not args
+        return object()
+    monkeypatch.setattr(backbone_graph, 'AttentionBackboneGraphs', adapter)
+    TrainingExecution(object(), None, config)
+    assert not {'max_shapes', 'reward_cache', 'reward_cache_gib'} & captured.keys()

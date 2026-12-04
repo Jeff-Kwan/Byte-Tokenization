@@ -2,6 +2,7 @@
 
 Saved input presets. Load with `experiments.tools.config.load_config`; a run's
 saved `config.json` contains its resolved settings.
+Hierarchy training defaults to G2 with route deduplication off; baselines use G1.
 
 | Files | Purpose |
 | --- | --- |

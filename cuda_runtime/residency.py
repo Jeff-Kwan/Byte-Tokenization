@@ -498,7 +498,7 @@ class ResidencyManager:
             if any(c in self.optional_fixed for c,k in closure):return False
             if any(getattr(self._resource_owner(*entries[t]),'in_use',False) for t in closure):return False
             return not reserve or not closure & (self.current|self.proposals)
-        if len(cache.entries)>=cache.limit:
+        if cache.limit is not None and len(cache.entries)>=cache.limit:
             for old in cache.demand.eviction_order(cache.entries):
                 closure=self._closure((cache,old),entries)
                 if eligible(closure):
@@ -626,7 +626,7 @@ class ResidencyManager:
             for cache,key in additions:cache.retirement.blocked+=1
             return False
         for cache,key in additions:
-            if len(cache.entries)<cache.limit:cache.retirement.pending=None
+            if cache.limit is None or len(cache.entries)<cache.limit:cache.retirement.pending=None
         return bool(selected)
 
     def trim(self,cache,*,limit=None,byte_budget=None,footprint=lambda:0,incoming=0,keep=()):
@@ -640,7 +640,7 @@ class ResidencyManager:
         limit=cache.limit if limit is None else limit
         keep=set(keep)
         def excessive():
-            return len(cache.entries)>limit or (byte_budget is not None and footprint()+incoming>byte_budget)
+            return (limit is not None and len(cache.entries)>limit) or (byte_budget is not None and footprint()+incoming>byte_budget)
         if not excessive():return True
         if set(cache.entries)<=keep:return False
         self._quiesce();entries=self._entries()

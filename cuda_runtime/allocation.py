@@ -211,7 +211,7 @@ class ReplayAllocation:
             return None
         for cache in self.dynamic:
             members = {(c,k) for c,k in target if c is cache}
-            if len(members) > cache.limit:
+            if cache.limit is not None and len(members) > cache.limit:
                 return None
             if any(key not in cache.allocations for _,key in members):
                 return None

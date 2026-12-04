@@ -38,6 +38,26 @@ def test_global_pressure_reclaims_below_local_caps_and_not_on_hits():
     c.resolve('hit',False);c.accessed('hit');m.end_step()
     assert mem.queries==n
 
+
+def test_uncapped_cache_admits_without_count_retirement_when_memory_is_available():
+    mem=Memory(10000);manager=ResidencyManager(mem);cache=ReplayCache()
+    cache.entries.update({i:(object(),) for i in range(6)})
+    manager.register(cache,'fixed',lambda key:(1,key),lambda key:cache.entries.pop(key),
+                     resources=lambda entry:Resources())
+    manager.modes.add('fp32');manager.native_envelope=20
+    manager.observations['fixed']=[((1,7),20)]
+    manager.capture_residency['fixed']=[((1,7),80)]
+    manager.capture_observations['fixed']=[((1,7),100)]
+    manager._capture_transients['fixed']=[((1,7),20)]
+    manager._phase_prefix['fixed']=[((1,7),0)]
+    manager.begin_step()
+    cache.describe(7,(1,7))
+    for _ in range(4):admit=cache.observe(7)
+    assert cache.resolve(7,admit)==7 and cache.allow_capture(7)
+    assert len(cache.entries)==6 and cache.evictions==0
+    assert not cache.finish() and mem.syncs==0
+    manager.end_step()
+
 def test_live_consumers_protect_producer_closure():
     mem=Memory();m=ResidencyManager(mem)
     p=OwnedReplay(lambda x:x.square());q=OwnedReplay(lambda x:x.square());q.producers=(p,)
