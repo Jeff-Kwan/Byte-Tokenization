@@ -5,7 +5,7 @@ Model adapters live in [model/runtime/](../model/runtime/README.md).
 
 | Module | Responsibility |
 | --- | --- |
-| `compile.py` | Compile actual module methods with isolated execution contexts |
+| `compile.py` | Compile actual methods with context isolation and native mutation guards |
 | `capture.py` | Differentiable/forward-only capture, captured entries and retained resources |
 | `lifetime.py` | Backward completion, ownership and overwrite protection |
 | `staging.py` | Producer-buffer publication, validated borrowing and binding identity |

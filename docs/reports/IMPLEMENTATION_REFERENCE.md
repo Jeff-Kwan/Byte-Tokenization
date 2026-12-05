@@ -57,6 +57,11 @@ The model is the single source of mathematical computation. `CompiledMethod`
 compiles actual module methods; the CUDA runtime does not reconstruct attention,
 pooling, fusion or objectives. The generic runtime must not import model code.
 Architecture parameter names and identities are unchanged by execution selection.
+Parameter geometry is marked static inside the traced method entrypoint. Warmed
+Python dispatch keeps execution/input-context keys but does not walk parameters,
+construct parameter metadata signatures or call mark_static. Native Dynamo guards
+handle parameter/module mutations and retracing; activation axes remain dynamic.
+No model freezing, manual mutation cache or alternate compiler wrapper is used.
 
 Model adapters supply capture callables, input signatures and strong references to
 prepared resources. They prepare attention masks and RoPE tables before capture
@@ -132,8 +137,8 @@ None into zero. Sampling remains outside replay and consumes the original full
 random tensor once per real forward. Fixed capture warmup does not sample.
 
 The selected byte-NTP route runs before the packed no-grad rewards. Variable
-pooling, coarse layers, fusion, byte decoder and logits/CE invoke their actual
-compiled methods. The existing host metadata read provides emission counts and
+pooling, coarse layers, fusion, byte decoder and logits/CE invoke the actual
+model methods inside one combined downstream compilation region. The existing host metadata read provides emission counts and
 ceiling decisions. Native calls round positive coarse demand upward to the
 128-token grid before pooling and interval construction, bounded by the byte
 horizon. Zero stays zero, keeping unused pooling/coarse gradients None. Group
@@ -341,9 +346,14 @@ report; documentation edits alone do not trigger repeat tests.
 `--latent-ntp dense|low_rank` enables an independent selected-route auxiliary
 objective; `none` is the default and creates no predictor parameters. The weight
 `--lambda-latent-ntp` defaults to 0.1. Low rank requires an even coarse width.
-For normalized pooling outputs z and final coarse states c, predict z[j+1] from
-c[j]. Targets detach after the existing pooling RMSNorm; the coarse-input branch
-remains differentiable. The dense predictor is RMSNorm(D) → bias-free Linear(D,D).
+The target selector `--latent-ntp-target next|residual` defaults to `next`,
+including when loading older saved configs. For normalized pooling outputs z
+and final coarse states c, the predictor reads c[j]. `next` regresses z[j+1];
+`residual` regresses z[j+1] - z[j]. Both z terms detach after the existing pooling
+RMSNorm, and residual subtraction runs in FP32. These are coarse-input states
+from pooling, not the final coarse-backbone output. The coarse-input/predictor
+branch remains differentiable. Target selection adds no parameters or checkpoint
+keys and works with either predictor type. The dense predictor is RMSNorm(D) → bias-free Linear(D,D).
 The low-rank predictor is RMSNorm(D) → bias-free Linear(D,D/2) → Linear(D/2,D),
 without an intermediate activation. Predictor RMSNorm uses eps=1e-5 and affine
 weights, as elsewhere in the model.
@@ -369,3 +379,32 @@ is pair-weighted. Validation, byte NLL/PPL, sampled actions, REINFORCE rewards,
 emission penalties and confidence penalties keep their existing definitions.
 Enabled checkpoints require their saved predictor configuration; disabled models
 retain their prior parameter keys and initialization RNG consumption.
+
+## Combined native downstream compilation
+
+The native adapter compiles one downstream region that calls the model's actual
+packed-route objective: pooling, coarse backbone, fusion, post-decoder and byte
+head/CE. It does not duplicate their equations. Masks/RoPE resources are prepared
+outside compilation. A cached empty capacity tensor supplies the aligned symbolic
+coarse length; its values are never read. Already aligned pooled sequences avoid
+an unnecessary zero-padding copy. Zero capacity still skips pooling/coarse work;
+zero/one actual patch keeps the latent predictor unused.
+
+FiLM and co-modulation expose their own prepare_fine/forward_prepared methods.
+Fine normalization/projection is shared once across selected and detached reward
+routes, and cleared at the existing step boundary. Other fusion modules keep
+their ordinary model methods inside the combined region. The caller explicitly
+identifies G2's padded identity reward rows; G>2 retains window-major gathers.
+No row-value GPU read, sampling change, objective correction or new synchronization
+is added. Existing fixed-region ownership and completion events are unchanged.
+
+Flex pooling materializes only small sparse integer metadata across attention
+heads (at least two), preserving a nonzero head stride under Inductor. The
+PyTorch 2.15 sparse template's batch/head addressing can otherwise make windows
+read window zero's block list when a generated singleton-head axis has zero
+stride. Q/K/V retain their actual heads and views. Flex fusion uses the same
+physical metadata layout rule when compiled with the downstream region.
+
+This layout issue was confined to the temporary combined-compilation experiment;
+no previously completed production learned results were implicated. The fixed
+candidate passed trained-checkpoint verification before production integration.

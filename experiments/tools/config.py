@@ -65,6 +65,8 @@ def build_parser():
     training.add_argument("--lambda-gate-confidence", type=float, default=0., help="weight of mean squared policy-logit excess above the bound")
     training.add_argument("--gate-confidence-bound", type=float, default=4., help="absolute policy-logit bound for confidence penalty")
     training.add_argument("--latent-ntp", choices=['none', 'dense', 'low_rank'], default='none')
+    training.add_argument("--latent-ntp-target", choices=['next', 'residual'], default='next',
+                          help="predict the next normalized pooled patch or its change from the current patch")
     training.add_argument("--lambda-latent-ntp", type=float, default=.1)
     training.add_argument("--lambda-emit", type=float, default=0., help="weight of per-window squared mean emission probability")
     training.add_argument("--emission-ceiling", type=lambda x: None if x.lower() == 'none' else float(x), default=.5,
@@ -174,6 +176,8 @@ def pg19_config():
 
 
 def validate_training(config):
+    if config.latent_ntp_target not in ('next', 'residual'):
+        raise ValueError('latent NTP target must be next or residual')
     if not math.isfinite(config.lambda_latent_ntp) or config.lambda_latent_ntp < 0:
         raise ValueError('latent NTP weight must be finite and nonnegative')
     if config.latent_ntp != 'none':

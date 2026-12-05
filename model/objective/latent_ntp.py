@@ -5,8 +5,11 @@ from torch.nn import functional as F
 
 
 class LatentNTP(nn.Module):
-    def __init__(self, width, kind):
+    def __init__(self, width, kind, target="next"):
         super().__init__()
+        if target not in ('next', 'residual'):
+            raise ValueError('latent NTP target must be next or residual')
+        self.target = target
         self.use_compile = False
         self.norm = nn.RMSNorm(width, eps=1e-5)
         if kind == 'dense':
@@ -28,7 +31,10 @@ class LatentNTP(nn.Module):
     def _forward(self, coarse, pooled, counts):
         # Per-window sums/counts allow ceiling masking without changing byte costs.
         prediction = self.project(self.norm(coarse[:, :-1]))
-        error = F.smooth_l1_loss(prediction.float(), pooled[:, 1:].detach().float(),
+        target = pooled[:, 1:].detach().float()
+        if self.target == 'residual':
+            target = target - pooled[:, :-1].detach().float()
+        error = F.smooth_l1_loss(prediction.float(), target,
                                  beta=1., reduction='none').mean(-1)
         valid = torch.arange(error.size(1), device=error.device)[None] < (counts - 1)[:, None]
         sums = error.masked_fill(~valid, 0).sum(-1)

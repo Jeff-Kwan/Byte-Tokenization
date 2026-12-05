@@ -14,7 +14,7 @@ artifacts live in [cache/checks/](../cache/README.md).
 | --- | --- |
 | `test_routing`, `test_emit_penalty`, `test_policy_graph`, `test_emission_ceiling` | Credit assignment, window penalties, RNG, layout and ceiling masking |
 | `test_mean_query_pool`, `test_fusion_authority`, `test_global_attention`, `test_output_head` | Independent model equations, causality and gradients |
-| `test_latent_ntp` | Next-patch alignment, target detachment, masking and native participation |
+| `test_latent_ntp` | Next-patch/residual targets, detachment, masking and native participation |
 | `test_execution_contracts`, `test_backend_lifetime` | Exact fixed-cache admission, borrowing, overwrite/retained-backward protection and backend ownership |
 | `test_optimizer`, `test_training_telemetry` | Decay, unused gradients and lightweight counters |
 | `test_input_windows`, `test_book_windows`, `test_pg19_queue` | Data filtering, saved-config migration, presets, source freezing and queue continuation |

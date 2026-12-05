@@ -165,7 +165,7 @@ def test_native_variable_bucket_gradients_optimizer_and_rng(group):
     from tests.attention_reference import cpu_attention
     torch.manual_seed(97)
     native = cpu_attention(AttentionHierarchy((1,1), dim=8, heads=2, window=16,
-        post_depth=1, lambda_emit=.1, lambda_gate_confidence=.1, emission_ceiling=.5))
+        post_depth=1, scale_integration='co-modulation', lambda_emit=.1, lambda_gate_confidence=.1, emission_ceiling=.5))
     native.optimize_routes = True
     reference = copy.deepcopy(native)
     runtime = NativeVariableRegions(native)
@@ -174,7 +174,7 @@ def test_native_variable_bucket_gradients_optimizer_and_rng(group):
     requests = []
     original = native._packed_route_objective
     def packed(*args, **kwargs):
-        requests.append(kwargs['slots'])
+        requests.append((kwargs['slots'],torch.is_grad_enabled(),kwargs['identity_rows']))
         return original(*args, **kwargs)
     native._packed_route_objective = packed
     for count, rejected in ((0,False),(32,False),(129,False),(32,False),(32,True)):
@@ -203,7 +203,9 @@ def test_native_variable_bucket_gradients_optimizer_and_rng(group):
                 if key in optimizers[0].state[p]:
                     torch.testing.assert_close(optimizers[0].state[p][key],optimizers[1].state[q][key],atol=2e-6,rtol=3e-4)
         runtime.step_boundary()
-    assert {0,128,256} <= set(requests)
+    assert {0,128,256} <= {slots for slots,_,_ in requests}
+    assert all(identity for _,grad,identity in requests if grad)
+    assert all(identity == (group == 2) for _,grad,identity in requests if not grad)
     # Native policy/layout must consume precisely the same sampling RNG.
     state = torch.get_rng_state()
     actual = native(tokens,group,stage_backbone=runtime)

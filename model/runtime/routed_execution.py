@@ -163,7 +163,7 @@ def routed_training(model, tokens, fine, routes, actions, run_stage, ablate, thr
                     return model._packed_route_objective(tokens, fine.detach(), rr, rm, run_stage, ablate,
                         prepared=reward_prepared, slots=reward_n, latent=False)
                 return None, reward_predict(tokens, fine.detach(), rr, rm, ablate, reward_prepared,
-                    emission_count=reward_n)
+                    emission_count=reward_n, identity_rows=routes == 2 and keep is None)
             _, reward_costs = ceiling_decode(model, reward_call, reward_rows, rejected, length,
                                              scores=False, pad=True)
         costs = restore_route_costs(selected_costs, reward_costs)

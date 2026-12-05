@@ -1,7 +1,11 @@
 # Native execution optimizations
 
-Status: planning only. The first proposed change is the experimentally verified
-`CompiledMethod` bookkeeping reduction. It has not been adopted in production.
+Status: the reviewed CPU-side `CompiledMethod` bookkeeping reduction is now
+implemented in production. The verified combined native downstream compilation
+and shared fine-fusion preparation are now integrated too, including the sparse
+metadata layout correction. Evidence is retained in runs/profiling; temporary
+prototype implementations are retired after integration. The specification below
+records the CPU change; current GPU contracts are in the implementation reference.
 
 ## Motivation
 
@@ -31,8 +35,9 @@ tradeoff and raw-evidence locations. In particular:
 
 ## First change: eliminate repeated CompiledMethod bookkeeping
 
-Proposed production location: `cuda_runtime/compile.py`. Reference candidate:
-`tmp/compiled_method_candidate.py`.
+Production location: `cuda_runtime/compile.py`. The reviewed temporary CPU
+candidate has been removed after integration; its verification and performance
+evidence remain under `runs/profiling/native-route-optimization/`.
 
 1. Move parameter static-dimension marking into the traced method entrypoint,
    immediately before calling the actual model method. Dynamo executes this
@@ -91,9 +96,9 @@ guard construction without weakening mutation guards or making parameter geometr
 dynamic. Do not silently restore per-step traversal as a supposed optimization.
 
 The current evidence does not establish a universal gain across architectures or
-explain every historical utilization fluctuation. Retain temporary candidate and
-raw verification evidence until this work is explicitly closed.
+explain every historical utilization fluctuation. Retain the raw verification/performance evidence. Candidate implementations and
+monkeypatch install hooks are removed after production integration.
 
-Further pooling/layout, launch-fragmentation and backward optimizations are not
-specified here yet. The trace motivates those future investigations; they are
-outside this first implementation item.
+The combined GPU region and sparse-layout correction are implemented as described
+in the current reference. Remaining launch-fragmentation/backward investigations
+are separate from this integration; no new performance sweep is required.

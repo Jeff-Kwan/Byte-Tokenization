@@ -64,8 +64,13 @@ class SlotCrossAttentionFusion(nn.Module):
         starts = torch.arange(nq, device=skip.device) * block
         low = patch[:, starts, 0] * self.slots_per_patch // block
         high = (patch[:, (starts + block - 1).clamp_max(t-1), 0] * self.slots_per_patch + self.slots_per_patch - 1) // block
-        counts = (high-low+1).to(torch.int32)[:, None]
-        indices = (low[..., None] + torch.arange(self.slots_per_patch + 1, device=skip.device)).clamp_max(nk-1).to(torch.int32)[:, None]
+        # Preserve nonzero sparse-head stride under whole-route compilation,
+        # just as pooling does; Q/K/V keep their actual head count and views.
+        sparse_heads = max(2, heads)
+        counts = (high-low+1).to(torch.int32)[:, None].expand(-1, sparse_heads, -1).contiguous()
+        indices = ((low[..., None] + torch.arange(self.slots_per_patch + 1, device=skip.device))
+                   .clamp_max(nk-1).to(torch.int32)[:, None]
+                   .expand(-1, sparse_heads, -1, -1).contiguous())
         return fine, q, k, v, patch, counts, indices
 
     def finish(self, attended, fine, ablate=False):

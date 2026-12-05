@@ -55,7 +55,7 @@ def models(config, device):
             routing_decay=config.routing_decay,
             scale_integration=config.scale_integration,
             post_depth=config.post_fine_layers, latent_ntp=config.latent_ntp,
-            lambda_latent_ntp=config.lambda_latent_ntp, **extra).to(device)
+            lambda_latent_ntp=config.lambda_latent_ntp, latent_ntp_target=config.latent_ntp_target, **extra).to(device)
         if config.scale_integration in ("film", "co-modulation", "slot-flex") and getattr(model, "merge", None) is not None:
             model.merge.use_compile = bool(config.compile)
         if hasattr(model, 'latent_predictor'):

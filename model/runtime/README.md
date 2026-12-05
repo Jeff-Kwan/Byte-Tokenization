@@ -5,7 +5,7 @@ Model-specific adapters for [cuda_runtime/](../../cuda_runtime/README.md).
 | Module | Responsibility |
 | --- | --- |
 | `execution.py` | Shared training/profiling execution selection and lifecycle |
-| `native_variable.py` | Compiled native predictors on a 128-token grid and fixed-region replay |
+| `native_variable.py` | Combined native downstream compilation, shared fine preparation and fixed-region replay |
 | `routed_execution.py` | Route metadata, selected NTP, packed rewards and ceiling padding |
 | `fixed_regions.py` | Separate encoder/gate, pooling preparation, policy/layout and joint-loss replay regions |
 | `baseline.py` | Whole-baseline compilation and fixed forward/backward/AdamW replay |

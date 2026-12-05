@@ -65,7 +65,7 @@ class AttentionHierarchy(RoutedByteModel):
                  coarse_dim=None, emission_ceiling=None,
                  lambda_emit=0., lambda_gate_confidence=0., gate_confidence_bound=4.,
                  scale_integration=None, post_depth=0, coarse_mixer="swa",
-                 latent_ntp="none", lambda_latent_ntp=.1):
+                 latent_ntp="none", lambda_latent_ntp=.1, latent_ntp_target="next"):
         super().__init__()
         if emission_ceiling is not None and (not math.isfinite(emission_ceiling) or not 0 < emission_ceiling <= 1):
             raise ValueError("emission ceiling must be in (0,1] or None")
@@ -110,6 +110,8 @@ class AttentionHierarchy(RoutedByteModel):
         self.pool_norms = nn.ModuleList(nn.RMSNorm(scale_dims[i+1], eps=1e-5) for i in range(len(self.gates)))
         self.optimize_routes = False
         self.readout = nn.Linear(dim, 256, bias=False)
+        if latent_ntp_target not in ('next', 'residual'):
+            raise ValueError('latent NTP target must be next or residual')
         if latent_ntp not in ('none', 'dense', 'low_rank'):
             raise ValueError('unknown latent NTP predictor')
         if not math.isfinite(lambda_latent_ntp) or lambda_latent_ntp < 0:
@@ -119,7 +121,7 @@ class AttentionHierarchy(RoutedByteModel):
         self.lambda_latent_ntp = lambda_latent_ntp
         if latent_ntp != 'none':
             from model.objective.latent_ntp import LatentNTP
-            self.latent_predictor = LatentNTP(self.coarse_dim, latent_ntp)
+            self.latent_predictor = LatentNTP(self.coarse_dim, latent_ntp, target=latent_ntp_target)
 
     def forward(self, tokens, group_size=2, *, actions=None, ablate_coarse=False, stage_backbone=None,
                 threshold="auto", valid_lengths=None):
@@ -205,7 +207,7 @@ class AttentionHierarchy(RoutedByteModel):
             fused = self.post(fused.flatten(0, 1)).unflatten(0, (batch, routes))
         return self._result(fused, tokens, [policy])
 
-    def _packed_route_objective(self, tokens, fine, rows, masks, run_stage, ablate, *, slots=None, prepared=None, identity_rows=False, latent=None):
+    def _packed_route_objective(self, tokens, fine, rows, masks, run_stage, ablate, *, slots=None, prepared=None, identity_rows=False, latent=None, fine_prepared=None, aligned=False):
         """Byte objective, plus optional per-window latent sums/counts on the NTP route."""
         n = int(masks.sum(-1).max()) if slots is None else slots
         latent = (self.training and torch.is_grad_enabled()) if latent is None else latent
@@ -218,14 +220,22 @@ class AttentionHierarchy(RoutedByteModel):
             pooled = (pool(fine, ends, rows=pool_rows) if prepared is None else
                       pool.forward_prepared(prepared, ends, rows=pool_rows))
             pooled = self.pool_norms[0](pooled)
-            padded = self.coarse_slots(n, fine.size(2))
-            sequence = F.pad(pooled[:, 0], (0, 0, 0, padded - n))
+            # Native execution supplies an already aligned capacity. Avoid a
+            # redundant full pooled-state copy from padding by zero in that path.
+            sequence = pooled[:, 0]
+            if not aligned:
+                padded = self.coarse_slots(n, fine.size(2))
+                sequence = F.pad(sequence, (0, 0, 0, padded - n))
             coarse = run_stage(1, sequence)[:, None, :n]
             if latent and n >= 2:
                 latent_stats = self.latent_predictor(coarse[:, 0], pooled[:, 0], masks.sum(-1))
         else:
             coarse = fine.new_empty(rows.numel(), 1, 0, self.coarse_dim)
-        fused = self.merge(fine if identity_rows else fine.index_select(0, rows), coarse, masks[:, None], ablate)
+        if fine_prepared is None:
+            fused = self.merge(fine if identity_rows else fine.index_select(0, rows), coarse, masks[:, None], ablate)
+        else:
+            shared = fine_prepared if identity_rows else fine_prepared.index_select(0, rows)
+            fused = self.merge.forward_prepared(shared, coarse, masks[:, None], ablate)
         if self.post is not None:
             fused = self.post(fused[:, 0])[:, None]
         objective = getattr(self, "_packed_byte_objective", self._byte_objective)

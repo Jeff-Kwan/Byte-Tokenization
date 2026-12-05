@@ -147,8 +147,13 @@ class FlexMeanQueryAttentionPool(MeanQueryAttentionPool):
         first=torch.arange((n+qb-1)//qb,device=q.device)*qb
         low=bounds[:,first]//kb
         high=(bounds[:,(first+qb).clamp_max(n)]+kb-1)//kb
-        count=(high-low).to(torch.int32)[:,None].contiguous()
-        indices=(low[...,None]+torch.arange(nk,device=q.device)).clamp_max(nk-1).to(torch.int32)[:,None].contiguous()
+        # Inductor may assign zero head stride to singleton sparse metadata.
+        # Flex's batch/head addressing requires materialized head strides, even
+        # for one actual Q/K/V head. Only these small integer tensors are copied.
+        sparse_heads=max(2,h)
+        count=(high-low).to(torch.int32)[:,None].expand(-1,sparse_heads,-1).contiguous()
+        indices=((low[...,None]+torch.arange(nk,device=q.device)).clamp_max(nk-1)
+                 .to(torch.int32)[:,None].expand(-1,sparse_heads,-1,-1).contiguous())
         def mask(batch,head,qi,ki):
             count=bounds.shape[1]-1
             at=qi.clamp_max(count-1)

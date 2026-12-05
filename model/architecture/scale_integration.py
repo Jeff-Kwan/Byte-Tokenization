@@ -24,14 +24,26 @@ class FiLMFusion(nn.Module):
         self.modulation = nn.Linear(dim if coarse_dim is None else coarse_dim, 2 * dim, bias=False)
         self.use_compile = False
         self._compiled_fuse = CompiledMethod('_fuse')
+        self._compiled_prepare = CompiledMethod('_prepare_fine')
+
+    def _prepare_fine(self, skip):
+        return self.skip_norm(skip)
+
+    def prepare_fine(self, skip):
+        if self.use_compile and skip.is_cuda and not torch.compiler.is_compiling():
+            return self._compiled_prepare(self, skip)
+        return self._prepare_fine(skip)
 
     def _fuse(self, skip, coarse, closed, ablate=False):
+        return self.forward_prepared(self._prepare_fine(skip), coarse, closed, ablate)
+
+    def forward_prepared(self, fine, coarse, closed, ablate=False):
         # Coarse projection runs once per patch, before alignment to fine time.
         parameters = align_completed(self.modulation(self.coarse_norm(coarse)), closed)
         if ablate:
             parameters = torch.zeros_like(parameters)
         scale, shift = parameters.chunk(2, dim=-1)
-        return self.skip_norm(skip) * (1 + scale) + shift
+        return fine * (1 + scale) + shift
 
     def forward(self, skip, coarse, closed, ablate=False):
         if self.use_compile and skip.is_cuda and not torch.compiler.is_compiling():
@@ -51,14 +63,26 @@ class CoModulationFusion(nn.Module):
         self.fine_project = nn.Linear(dim, 2 * dim, bias=False)
         self.use_compile = False
         self._compiled_fuse = CompiledMethod('_fuse')
+        self._compiled_prepare = CompiledMethod('_prepare_fine')
+
+    def _prepare_fine(self, skip):
+        return self.fine_project(self.skip_norm(skip))
+
+    def prepare_fine(self, skip):
+        if self.use_compile and skip.is_cuda and not torch.compiler.is_compiling():
+            return self._compiled_prepare(self, skip)
+        return self._prepare_fine(skip)
 
     def _fuse(self, skip, coarse, closed, ablate=False):
+        return self.forward_prepared(self._prepare_fine(skip), coarse, closed, ablate)
+
+    def forward_prepared(self, fine, coarse, closed, ablate=False):
         parameters = align_completed(self.coarse_project(self.coarse_norm(coarse)), closed)
         if ablate:
             parameters = torch.zeros_like(parameters)
         u1, u2 = parameters.chunk(2, dim=-1)
         # Fine projection precedes broadcast to routes in the elementwise merge.
-        v1, v2 = self.fine_project(self.skip_norm(skip)).chunk(2, dim=-1)
+        v1, v2 = fine.chunk(2, dim=-1)
         return (1 + u1) * v1 + (1 + v2) * u2
 
     def forward(self, skip, coarse, closed, ablate=False):

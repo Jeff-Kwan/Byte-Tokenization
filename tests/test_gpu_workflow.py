@@ -37,7 +37,7 @@ def native_reference(model):
     model.__dict__.pop('_byte_objective_compiler',None)
     model.pooling[0].compile_preparation=False
     model.pooling[0]._attention=model.pooling[0]._segmented_attention
-    model.merge.backend='native'
+    if hasattr(model.merge,'backend'):model.merge.backend='native'
     model.optimize_routes=False
     return model
 
@@ -51,7 +51,7 @@ def workflow(tmp_path_factory):
     from experiments.tools.training_telemetry import TrainingTelemetry
     from model.runtime.execution import TrainingExecution
     torch.manual_seed(321)
-    config=load_config(Path('configs/pg19-128d-fusion-flex.json'))
+    config=load_config(Path('configs/pg19-128d-fusion-co-modulation.json'))
     config.width=config.coarse_width=32
     config.head_dim=16
     config.length=384
@@ -59,6 +59,7 @@ def workflow(tmp_path_factory):
     config.attention_window=32
     config.lambda_gate_confidence=.1
     config.latent_ntp='dense'
+    config.latent_ntp_target='residual'
     config.lambda_latent_ntp=.1
     config=normalize_config(config)
     fast=next(iter(models(config,'cuda').values()))
@@ -154,7 +155,8 @@ def workflow(tmp_path_factory):
         check('routing','ceiling telemetry',lambda:require(tracker.summary()['windows_skipped']==3,'expected one mixed and two fully rejected windows'))
         metrics['gradients']=dict(worst_relative_by_module=dict(worst_gradient))
         metrics['native_capacities']={k:sorted(v) for k,v in capacities.items()}
-        for block in [*fast.stages[0],*fast.stages[1],*fast.post]:
+        check('replay','whole downstream compiled',lambda:require(bool(adapter.region.compiler.variants),'downstream compiler unused'))
+        for block in fast.stages[0]:
             check('replay','actual block compiled',lambda block=block:require(bool(block._compiled_forward.variants),'production compiler unused'))
         # Evaluation deliberately uses the same native reference, avoiding a
         # second inference compiler context and another model/architecture.

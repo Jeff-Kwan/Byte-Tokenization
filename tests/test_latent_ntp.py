@@ -11,14 +11,17 @@ from experiments.tools.metrics import Metrics
 from tests.attention_reference import cpu_attention
 
 @pytest.mark.parametrize('kind',['dense','low_rank'])
-def test_formula_target_detach_and_pair_masks(kind):
+@pytest.mark.parametrize('target',['next','residual'])
+def test_formula_target_detach_and_pair_masks(kind,target):
     torch.manual_seed(41)
-    head=LatentNTP(8,kind)
+    head=LatentNTP(8,kind,target=target)
     c=torch.randn(3,5,8,requires_grad=True);z=torch.randn_like(c,requires_grad=True)
     counts=torch.tensor([4,2,0]); stats=head(c,z,counts)
     predictions=head.project(head.norm(c[:,:-1]))
-    expected=torch.cat((F.smooth_l1_loss(predictions[0,:3].float(),z[0,1:4].detach(),reduction='none').flatten(),
-                        F.smooth_l1_loss(predictions[1,:1].float(),z[1,1:2].detach(),reduction='none').flatten())).mean()
+    expected_targets=z.detach()[:,1:]
+    if target=='residual':expected_targets=expected_targets-z.detach()[:,:-1]
+    expected=torch.cat((F.smooth_l1_loss(predictions[0,:3].float(),expected_targets[0,:3],reduction='none').flatten(),
+                        F.smooth_l1_loss(predictions[1,:1].float(),expected_targets[1,:1],reduction='none').flatten())).mean()
     torch.testing.assert_close(latent_loss(stats),expected)
     assert stats[:,1].tolist()==[3,1,0]
     latent_loss(stats).backward()
@@ -27,14 +30,14 @@ def test_formula_target_detach_and_pair_masks(kind):
     assert all(p.grad is not None for p in head.parameters())
     assert latent_loss(head(c.detach(),z.detach(),torch.zeros(3,dtype=torch.long))).item()==0
 
-def model(kind='none'):
+def model(kind='none',target='next'):
     return cpu_attention(AttentionHierarchy((1,1),dim=8,heads=1,window=8,
-        pooling_factory=MeanPool,post_depth=1,latent_ntp=kind,lambda_latent_ntp=.1))
+        pooling_factory=MeanPool,post_depth=1,latent_ntp=kind,lambda_latent_ntp=.1,latent_ntp_target=target))
 
 @pytest.mark.parametrize('kind',['dense','low_rank'])
 def test_pipeline_rewards_gradients_optimizer_and_checkpoint(kind):
     torch.manual_seed(7);base=model();original=copy.deepcopy(base)
-    fast=model(kind);fast.load_state_dict(base.state_dict(),strict=False)
+    fast=model(kind,target='residual');fast.load_state_dict(base.state_dict(),strict=False)
     tokens=torch.randint(0,256,(2,16));actions=torch.zeros(2,2,16,dtype=torch.bool)
     actions[:,:,3::4]=True;actions[1,:,7::8]=False
     a=original(tokens,actions=(actions,));b=fast(tokens,actions=(actions,))
@@ -46,7 +49,7 @@ def test_pipeline_rewards_gradients_optimizer_and_checkpoint(kind):
     assert all(p.grad is not None for p in fast.latent_predictor.parameters())
     assert fast.pool_norms[0].weight.grad.abs().sum()>0
     opt=torch.optim.AdamW(fast.parameters(),lr=1e-3);opt.step()
-    loaded=model(kind);loaded.load_state_dict(fast.state_dict())
+    loaded=model(kind,target='residual');loaded.load_state_dict(fast.state_dict())
     metrics=Metrics(None,details=False);metrics.add(b,tokens);got=metrics.summary()
     assert got['latent_ntp_pairs']==4 and got['latent_ntp_loss']==pytest.approx(b['latent_ntp_loss'].item())
     fast.eval()
@@ -103,3 +106,23 @@ def test_single_patch_predictor_none_grad_across_adapters():
         result['loss'].backward()
         assert result['latent_ntp_pairs'].item()==0
         assert all(p.grad is None for p in m.latent_predictor.parameters())
+
+
+def test_residual_target_config_factory_and_legacy_default(tmp_path):
+    import json
+    from experiments.tools.config import normalize_config, load_config
+    from experiments.tools.model_factory import models
+    base=dict(output='unused',layers_per_scale=[[1,1]],width=8,head_dim=8,
+              latent_ntp='dense',pooling='mean',compile=False,fused_regions=False)
+    old=normalize_config(base)
+    assert old.latent_ntp_target=='next'
+    config=normalize_config(dict(base,latent_ntp_target='residual'))
+    path=tmp_path/'config.json';path.write_text(json.dumps(vars(config)))
+    restored=load_config(path)
+    instance=next(iter(models(restored,'cpu').values()))
+    assert instance.latent_predictor.target=='residual'
+    direct=LatentNTP(8,'dense')
+    instance.latent_predictor.load_state_dict(direct.state_dict())
+    assert instance.latent_predictor.state_dict().keys()==direct.state_dict().keys()
+    with pytest.raises(ValueError,match='target'):
+        normalize_config(dict(base,latent_ntp_target='invalid'))

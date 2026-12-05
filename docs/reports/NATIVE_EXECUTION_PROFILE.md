@@ -1,7 +1,9 @@
 # Native execution: focused profiling and CompiledMethod evidence
 
 These results motivate [the native optimization plan](../plans/NATIVE_OPTIMIZATIONS.md).
-Production was not changed by this investigation.
+The accepted CPU and GPU optimizations are now integrated in production.
+Historical baseline/candidate measurements below retain their original meaning;
+the final section records the combined downstream integration and its checks.
 
 ## Focused steady-state profile
 
@@ -103,15 +105,17 @@ fragmentation, with clean matched timing as the acceptance measure.
 
 Evidence: `native-steady-idle/report.json`, `cuda-only.json`,
 `cuda-only-normalized.json`, `idle-attribution.json`; historical training.jsonl;
-and earlier untraced/direct-wait controls. `profile_native_idle.py` is the directly
-invoked scratch probe. All results and development files remain in tmp.
+and earlier untraced/direct-wait controls. The historical scratch probes are retired after integration. Their raw results
+are preserved in `runs/profiling/native-route-optimization/`; maintained profiling
+uses the tools in `profiling/` and `diagnostics/`.
 
 
-## Temporary CompiledMethod candidate
+## CompiledMethod candidate and production adoption
 
 ## Implementation
 
-Production code is unchanged. `compiled_method_candidate.py` removes the Python
+At measurement time production was unchanged. The accepted candidate, now
+landed as the sole production `CompiledMethod`, removes the Python
 parameter traversal, static marking and parameter-signature construction from
 every call. Instead, the traced entrypoint marks parameter dimensions static.
 Dynamo caches and checks module/parameter metadata through its native guards.
@@ -173,12 +177,14 @@ The later speedup was 1.4–3.1%, smaller than the main-window 6.6%. This is one
 matched pair, not a significance claim. Results do not establish another model’s
 gain or eliminate all native dispatch overhead. Setup/compile behavior for large
 future architectures and a broad changing-emission workload was not stress-tested.
-Candidate remains in tmp; production adoption is a separate action.
+The accepted CPU algorithm is now production. Its temporary implementation and
+install/check branches were removed; relevant evidence remains. No new performance comparison was run for the CPU
+production-wiring check.
 
 ## Files
 
-- `compiled_method_candidate.py`: candidate implementation.
-- `run_compiled_metadata_profile.py`: temporary child-process installer.
+- `cuda_runtime/compile.py`: the sole current implementation; no tmp dependency.
+- CPU-only candidate implementation/installers are retired.
 - `compiled-metadata-cpu.json`, `compiled-metadata-cuda.json`: correctness outcomes.
 - `metadata-baseline-clean/`, `metadata-candidate-clean/`: raw timing, loss,
   routing, CPU, GPU and memory evidence plus preserved source files.
@@ -187,10 +193,147 @@ Candidate remains in tmp; production adoption is a separate action.
 
 ## Evidence locations
 
-All temporary paths above are relative to the repository `tmp/` directory.
-The full focused trace is in `tmp/native-steady-idle/`, including raw and
-thread-normalized CUDA-only traces, attribution JSON and the completed LR0 report.
-The benchmark pair is in `tmp/metadata-baseline-clean/` and
-`tmp/metadata-candidate-clean/`. The correctness outcomes and candidate hashes
-are in `tmp/compiled-metadata-*.json`. These artifacts are ignored by Git and
-remain available for this ongoing investigation.
+Historical bare artifact names above now live in
+`runs/profiling/native-route-optimization/`. Its `native-steady-idle/` directory
+contains the focused trace; `metadata-baseline-clean/` and
+`metadata-candidate-clean/` contain the matched benchmark pair.
+`compiled-metadata-*.json` retains the initial numerical/performance controls;
+`cpu-candidate-review-20261205.json` records the fresh ten-contract CPU review
+(9.93 s). These ignored evidence files were not rewritten or deleted during
+CPU integration. Later GPU integration is recorded below; raw evidence remains
+unchanged.
+
+
+## Production integration verification
+
+The accepted CPU candidate's traced entrypoint and dispatch body were ported
+verbatim in AST terms into cuda_runtime/compile.py. The existing public class,
+initializer, argument-key contract, dynamic/fullgraph/backend options and isolated
+callable variants remain. There is no production wrapper/subclass, installer or
+import from tmp. Parameter static marking runs at trace time; native Dynamo
+mutation guards replace repeated Python parameter metadata construction.
+
+Reused the fresh ten-contract CPU review (9.93 s) and the existing candidate CUDA
+and performance evidence above. One narrow production-wiring control passed in
+5.64 s using a single tiny CPU model with the eager compiler backend:
+
+- Outputs/input/parameter gradients matched at rows 4→6→8→4. The first activation
+  shape deliberately coincided with the 4D parameter geometry. Native guards
+  produced two traced graphs behind one dispatch context, then reused them.
+- An optimizer-style in-place parameter update reused the warmed graph.
+- Warmed calls performed no Python parameters/named_parameters/mark_static work.
+- At that CPU-only stage, shared GPU scratch commands imported successfully and
+  retained the GPU installer; the GPU candidate source hash was unchanged.
+
+CPU-only candidate code, CPU installers and the scratch CPU command were removed
+at that stage. The later GPU candidate corrected its sparse-metadata layout bug,
+passed verification and is integrated as recorded below. Raw intermediate
+failures remain preserved as superseded evidence, not outstanding failures.
+
+[Production-wiring evidence](../../runs/checks/compiled-method-production-20261205T093841Z/report.json)
+records accepted/production/GPU source hashes and the checks above. No broad test
+suite, new performance benchmark or training was launched. Existing cold-start
+tradeoffs and architecture-coverage limitations remain; integration alone is not
+a new numerical/performance measurement across all models.
+
+
+## Combined GPU optimization: production integration
+
+The accepted implementation now compiles the authoritative downstream route
+method as one region: interval/pool layout, pooling attention, coarse blocks,
+fusion, fine decoder and byte head/loss. Resource preparation stays outside that
+region. FiLM and co-modulation expose their own fine-side preparation method;
+selected and detached reward routes reuse its result. The explicit G2 identity
+row path avoids redundant gathers; larger G still uses the required row mapping.
+Already aligned pooled tensors avoid padding-by-zero copies. No dimensions,
+checkpoint paths or particular fusion equations are reconstructed in the runtime.
+Fixed-region replay, ownership, zero-capacity paths, configurable G, ceiling
+padding, RNG consumption, latent targets and grad=None participation remain.
+
+### Sparse attention layout correction
+
+An intermediate prototype incorrectly produced singleton-head sparse metadata
+with zero head stride under Inductor. FlexAttention then addressed other windows'
+block lists as window zero's list. Pool-output RMS error was 0.30556; correcting
+the small integer metadata layout reduced it to 1.45e-5. The production pooling
+and slot-fusion methods materialize sparse metadata across heads (minimum two
+physical metadata heads); the actual attention heads and large Q/K/V views remain
+unchanged. This is a backend-layout correctness fix, not a change to attention
+math. The defective version was temporary and was not used for learned production
+results. Intermediate failing artifacts remain as historical evidence.
+
+### Correctness and measured performance
+
+The completed candidate campaign used the trained 128–256–128 bilinear checkpoint,
+B16/T16384/G2, no dedup, native 128-token alignment and full forward/backward/AdamW
+at LR0. Learned, sparse/ceiling-padded and all-off cases passed forward-loss,
+parameter-gradient, unused-gradient, optimizer-participation and supplied-action
+RNG checks. Detached Monte Carlo returns were held common only for gradient
+comparisons; timed execution used the unchanged objective. Later captured-fine
+output gradients and eager pre-gate gradients are different autograd cuts, so
+those particular raw fine-gradient comparisons are not used as equivalence
+claims; full encoder/gate parameter gradients cover those cases.
+
+| Clean timing window | Mean step | GPU utilization | Peak allocated / reserved |
+| --- | ---: | ---: | ---: |
+| Saved production reference, primary | 61.058 ms | 86.15% | 6.362 / 9.330 GiB |
+| CPU optimization only, primary | 58.749 ms | 89.28% | 6.362 / 9.229 GiB |
+| Combined optimization, 800 primary steps | 52.508 ms | 96.68% | 6.152 / 8.785 GiB |
+| Combined, 200 final steps | 54.471 ms | 91.11% | 6.015 / 8.787 GiB |
+| Combined, 200 late steps | 52.825 ms | 92.63% | 6.015 / 8.787 GiB |
+
+After 200 warmup steps, primary step time fell about 14% against saved original
+production, and 10.6% against the already-integrated CPU optimization. All timed
+windows had zero new captures. Checkpoint/data identities and recorded routing
+counts/rejections matched; maximum per-step NLL difference was 7.43e-5. Weights
+remained unchanged and losses finite. Warmup took 21.20 seconds; the complete
+successful diagnostic invocation took 428.93 seconds including correctness,
+compilation, trace and host profiling. These are candidate measurements reused
+for integration, not a newly repeated benchmark or a universal utilization claim.
+
+Native kernel events fell from 376 to 302 per step; seven graph launches remained.
+Main-thread CPU excluding metadata busy-wait fell from about 33.40 to 18.88 ms.
+The intrusive trace itself stretched to 133.6 ms/step: its apparent idle time
+must not be treated as clean steady-state CPU latency. Corrected postprocessing
+includes driver/Triton launches and backward-worker attribution. Kernel sums were
+attention 18.93 ms, GEMM 13.88, normalization 6.47 and copy/index 3.31 (49.29 ms total).
+
+Full-size learned-checkpoint evidence covers bilinear G2, not a fresh fusion or
+architecture matrix. FiLM, slot-flex and configurable-G behavior retain focused
+CPU and independent source-audit coverage. Production integration reuses this
+campaign and adds one narrow compiled hierarchy workflow; no benchmark sweep.
+
+Raw evidence: [accepted candidate](../../runs/profiling/native-route-optimization/gpu-fixed-verified-v3/report.json),
+[correctness](../../runs/profiling/native-route-optimization/gpu-fixed-verified-v3/correctness.json)
+and [pool localization/fix](../../runs/profiling/native-route-optimization/pool-fixed.json).
+The temporary candidate, installers, check drivers and duplicate profiler are
+retired; raw numerical, trace and performance evidence stays in ignored runs/.
+
+
+### Final production-wiring verification
+
+Focused CPU controls: 38 passed in 10.40 seconds. The existing single-model GPU
+workflow passed all nine reporting angles in 365.80 seconds including compilation
+(353.38 seconds inside pytest), with no failures or skips. It reused one compiled
+G2 bilinear hierarchy with dense residual latent NTP across 13 warm/replay,
+128→256→128 capacity, one-patch, all-off, mixed-ceiling and all-rejected cases.
+The downstream compiler was explicitly exercised. Outputs/losses, parameter
+participation, optimizer states, fixed-region replay, checkpoint/RNG, inference
+and native borrowed-buffer/baseline controls passed. Worst parameter-gradient
+relative error by module was 2.28% (pooling), 1.48% (stages), 1.01% (fusion),
+0.315% (latent predictor) and 0.00534% (gate). Optimizer participation/finite-state
+checks passed; BF16 bitwise optimizer equality was not required.
+
+An independent read-only subagent audited shared preparation/detachment, arbitrary
+G row mapping, zero/one-patch paths, ceiling padding, sparse metadata, resource
+ownership and parameter registration; it found no actionable issue. No additional
+benchmark, fusion matrix or full-capacity stress campaign was run. Existing
+full-size candidate evidence is reused above. One current unblocked warning is
+PyTorch's deprecated create_block_mask(_compile=True) interface; it remains
+functional and is not part of this optimization change.
+
+[Production GPU report](../../runs/checks/20261205T100035.104710Z-gpu/report.json),
+[per-module results](../../runs/checks/20261205T100035.104710Z-gpu/workflow.json) and
+[focused CPU log](../../runs/checks/20261205T100035.104710Z-gpu/focused-cpu.log)
+are retained. Superseded candidate source/installers and temporary checks were
+removed; unrelated ongoing research scratch was left intact.

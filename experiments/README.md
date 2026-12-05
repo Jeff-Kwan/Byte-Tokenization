@@ -36,5 +36,6 @@ normalization; newly saved configs contain only supported fields.
 [Diagnostics and profiling](../diagnostics/README.md)
 
 For optional next-patch regression, set `latent_ntp` to `dense` or `low_rank`
-and `lambda_latent_ntp` to its weight (default 0.1). This requires a hierarchy;
+and `lambda_latent_ntp` to its weight (default 0.1). Set `latent_ntp_target` to
+`next` (default) or `residual` for the regression target. This requires a hierarchy;
 validation remains byte prediction only. See the [method reference](../docs/reports/IMPLEMENTATION_REFERENCE.md#optional-coarse-latent-ntp).
