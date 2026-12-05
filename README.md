@@ -59,7 +59,8 @@ Keep `TORCH_CUBLAS_WORKSPACE_CACHE` unset or zero.
 
 Use saved configs for model/training settings. Current PG19 hierarchy presets use
 an adjustable 50% per-window emission ceiling (`--emission-ceiling`, `none` to
-remove it); rejected windows retain gate-penalty training. Training filters
+remove it). `--emission-ceiling-mode skip|truncate` selects window skipping
+or retaining each route's earliest budgeted emissions. Training filters
 all-NUL windows. [Protocol, ceiling behavior and rationale](docs/reports/IMPLEMENTATION_REFERENCE.md#environment-and-training-protocol).
 
 Temporary scripts belong in `tmp/`; datasets and generated artifacts stay out of

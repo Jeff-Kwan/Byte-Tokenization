@@ -21,10 +21,11 @@ def record_capacity(model, region, rows, slots):
         observer.capacity(region, rows, slots)
 
 
-def route_observation_payload(model, policy, first):
+def route_observation_payload(model, policy, execution_masks):
     if getattr(model, 'training_observer', None) is None:
         return policy[1].new_empty(0, dtype=torch.int64)
-    return torch.cat((policy[1].sum(-1).flatten(),policy[2].sum(-1).flatten(),first.flatten()))
+    return torch.cat((policy[1].sum(-1).flatten(),policy[2].sum(-1).flatten(),
+                      execution_masks.sum(-1).flatten()))
 
 
 def observe_route_metadata(model, policy, info, offset, rejected_flags):
@@ -40,7 +41,8 @@ def observe_route_metadata(model, policy, info, offset, rejected_flags):
 def ceiling_policy(model, policy):
     """Preserve sampled actions for penalties; mask downstream execution only."""
     logits, actions, eligible = policy
-    execution, rejected = ceiling_masks(actions, eligible, model.emission_ceiling)
+    execution, rejected = ceiling_masks(actions, eligible, model.emission_ceiling,
+                                       mode=model.emission_ceiling_mode)
     return (logits, execution, eligible), rejected
 
 
@@ -109,7 +111,7 @@ def routed_training(model, tokens, fine, routes, actions, run_stage, ablate, thr
     with torch.no_grad():
         if rejected is not None:
             metadata = torch.cat((metadata, rejected.to(metadata.dtype)))
-        metadata = torch.cat((metadata, route_observation_payload(model, original_policy, first)))
+        metadata = torch.cat((metadata, route_observation_payload(model, original_policy, masks)))
         if optimized and masks.is_cuda:
             # Start the sole host metadata transfer before pool preparation.
             cached = getattr(model, '_route_metadata_transfer', None)

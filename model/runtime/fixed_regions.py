@@ -219,6 +219,7 @@ class PolicyLayoutGraphs:
         enabled = self.model.training and torch.is_grad_enabled() and native_logits.is_cuda
         ceiling=(getattr(self.model,'emission_ceiling',None)
                  if self.model.training and torch.is_grad_enabled() else None)
+        ceiling_mode=getattr(self.model,'emission_ceiling_mode','skip')
         mode = 'known' if known is not None else ('sampled' if threshold is None else 'threshold')
         # Use precisely the original rand_like shape/strides, dtype and RNG
         # consumption. Repeated capture warmups use this same tensor.
@@ -228,7 +229,7 @@ class PolicyLayoutGraphs:
                       known if mode == 'known' else native_logits.new_empty(0))
             inputs = (native_logits.detach(), available, source)
             key = (tuple((x.device, x.dtype, x.shape, x.stride()) for x in inputs),
-                   mode, threshold,ceiling)
+                   mode, threshold,ceiling,ceiling_mode)
 
             def operation(native, valid, samples):
                 expanded = native.float().expand_as(valid)
@@ -241,7 +242,7 @@ class PolicyLayoutGraphs:
                 else:
                     masks = probability >= threshold
                 masks = masks & valid
-                execution_masks,rejected=ceiling_masks(masks,valid,ceiling)
+                execution_masks,rejected=ceiling_masks(masks,valid,ceiling,mode=ceiling_mode)
                 first, compact, metadata = route_layout(execution_masks)
                 return masks, first, compact, metadata,execution_masks,rejected
 

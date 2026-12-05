@@ -1,3 +1,4 @@
-1. Investigate remaining host submission overhead and GPU utilization in native hierarchy training.
-2. What if low rank predict the residual instead of next coarse token?
-3. Investigate larger model training instability
+1. Investigate larger model training instability, snapshots?
+2. softplus gate logit penalty
+3. merge rightmost token instead of skipping ceiling hits? (confidence gate penalty also gets skipped with ceiling hit)
+4. Intermittent slowdowns during training

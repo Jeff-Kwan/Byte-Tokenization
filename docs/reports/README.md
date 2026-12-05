@@ -11,6 +11,7 @@ may summarize and link to that evidence.
 | [NATIVE_EXECUTION_PROFILE.md](NATIVE_EXECUTION_PROFILE.md) | Native dispatch bottlenecks, integrated compiler optimizations and verification |
 | [NATIVE_EXECUTION_CLEANUP.md](NATIVE_EXECUTION_CLEANUP.md) | Native-only hierarchy execution, fixed replay cleanup and verification |
 | [LATENT_NTP_IMPLEMENTATION.md](LATENT_NTP_IMPLEMENTATION.md) | Optional next-patch regression implementation and focused verification |
+| [PG19_LATENT_TARGET_COMPARISON.md](PG19_LATENT_TARGET_COMPARISON.md) | 256D full-state/residual latent objectives, controls and training telemetry |
 | [LATENT_NTP_ANALYSIS.md](LATENT_NTP_ANALYSIS.md) | Matched patch-age, gate confidence and boundary analyses |
 | [LEAN_REPLAY_PRODUCTION.md](LEAN_REPLAY_PRODUCTION.md) | Historical scheduler integration and learned-checkpoint verification |
 | [ADAPTIVE_REPLAY_ALLOCATION.md](ADAPTIVE_REPLAY_ALLOCATION.md) | Historical scheduling conclusions and CPU/GPU evidence |

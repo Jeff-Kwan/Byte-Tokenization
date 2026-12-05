@@ -48,11 +48,13 @@ def test_policy_layout_preserves_cpu_masks_rng_and_logit_gradients(monkeypatch):
     exercise('cpu')
 
 
+@pytest.mark.parametrize('ceiling_mode',['skip','truncate'])
 @pytest.mark.parametrize('mode',['sampled','known','threshold'])
-def test_ceiling_and_layout_keep_original_actions_and_single_layout(monkeypatch,mode):
+def test_ceiling_and_layout_keep_original_actions_and_single_layout(monkeypatch,mode,ceiling_mode):
     class Model:
         training=True
         emission_ceiling=.5
+    Model.emission_ceiling_mode=ceiling_mode
     native=torch.tensor([[[-5.,-5.,-5.,-5.,-5.,-5.,-5.,-5.]],
                          [[5.,5.,5.,5.,5.,5.,5.,5.]]],requires_grad=True)
     available=torch.ones(2,1,8,dtype=torch.bool).expand(2,3,8)
@@ -71,8 +73,16 @@ def test_ceiling_and_layout_keep_original_actions_and_single_layout(monkeypatch,
     assert torch.equal(torch.get_rng_state(),after)
     assert len(calls)==1
     assert torch.equal(out.policy[1],expected)
-    assert out.rejected.tolist()==[False,True]
-    execution=expected.clone();execution[1]=False
+    execution=expected.clone()
+    if ceiling_mode=='skip':
+        assert out.rejected.tolist()==[False,True]
+        execution[1]=False
+    else:
+        assert out.rejected is None
+        execution.zero_()
+        for b in range(expected.size(0)):
+            for g in range(expected.size(1)):
+                execution[b,g,expected[b,g].nonzero().flatten()[:4]]=True
     assert torch.equal(out.execution_masks,execution) and torch.equal(calls[0],execution)
     for actual,reference in zip((out.first,out.compact,out.metadata),original(execution)):
         torch.testing.assert_close(actual,reference)

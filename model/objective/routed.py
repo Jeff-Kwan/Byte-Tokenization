@@ -59,10 +59,14 @@ def sample_emission_actions(probability, samples):
     return samples < probability
 
 
-def ceiling_masks(actions,eligible,ceiling,rejected=None):
+@torch.no_grad()
+def ceiling_masks(actions,eligible,ceiling,rejected=None, *, mode='skip'):
     """Pure tensor execution ceiling; preserve original samples for the loss."""
     if ceiling is None:return actions,rejected
-    over=(actions.sum(-1)>(eligible.sum(-1)*ceiling).floor()).any(1)
+    budget=(eligible.sum(-1)*ceiling).floor()
+    if mode == 'truncate':
+        return actions & (actions.cumsum(-1) <= budget[...,None]),None
+    over=(actions.sum(-1)>budget).any(1)
     rejected=over if rejected is None else rejected|over
     return actions & ~rejected[:,None,None],rejected
 
@@ -145,13 +149,16 @@ class RoutedByteModel(nn.Module):
                    for policy in policies)
 
     def _emission_penalty(self, policies):
-        """Independent per-level rates; empty eligible windows contribute zero."""
+        """Per-window probability/softplus penalties, including rejected windows."""
         terms = []
         for logits, _, eligible in policies:
-            probability = self.policy_probability(logits)
-            rate = (probability * eligible).sum((-2, -1)) / eligible.sum((-2, -1)).clamp_min(1)
-            penalty = rate.square().mean()
-            terms.append(self.lambda_emit * penalty)
+            count = eligible.sum((-2, -1)).clamp_min(1)
+            if self.lambda_emit:
+                rate = (self.policy_probability(logits) * eligible).sum((-2, -1)) / count
+                terms.append(self.lambda_emit * rate.square().mean())
+            if self.lambda_gate_softplus:
+                mean = F.softplus(logits).masked_fill(~eligible, 0).sum((-2, -1)) / count
+                terms.append(self.lambda_gate_softplus * mean.pow(self.gate_softplus_power).mean())
         return sum(terms)
 
     def _loss_terms(self, costs, policies, byte_loss=None, *, skip_routing=False, prediction_active=None):
@@ -172,7 +179,7 @@ class RoutedByteModel(nn.Module):
                 route = self._routing_objective(costs, policies if prediction_active is None else
                                   [(z, a, e & prediction_active[:, None, None]) for z, a, e in policies])
             total = total + self.lambda_route * route
-            if self.lambda_emit:
+            if self.lambda_emit or self.lambda_gate_softplus:
                 total = total + self._emission_penalty(policies)
             if getattr(self, "lambda_gate_confidence", 0.):
                 excess = sum(((logits.abs() - self.gate_confidence_bound).relu().square() * eligible).sum()

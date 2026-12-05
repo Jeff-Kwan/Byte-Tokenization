@@ -15,7 +15,7 @@ in [experiments/](../README.md).
 | `scoring.py` | Precision and inference-policy dispatch |
 | `metrics.py` | Detached loss and emission summaries |
 | `provenance.py` | Runtime/backend provenance and runtime.json publication |
-| `training_telemetry.py` | Capacity counters, sampled coarse-length statistics and buffered ceiling events |
+| `training_telemetry.py` | Capacity counters, sampled/executed coarse counts and buffered ceiling events |
 
 ```bash
 .venv/bin/python -m experiments.tools.experiment train --help

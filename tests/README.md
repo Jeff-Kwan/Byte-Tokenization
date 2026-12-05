@@ -12,7 +12,7 @@ artifacts live in [cache/checks/](../cache/README.md).
 
 | Files | Contracts |
 | --- | --- |
-| `test_routing`, `test_emit_penalty`, `test_policy_graph`, `test_emission_ceiling` | Credit assignment, window penalties, RNG, layout and ceiling masking |
+| `test_routing`, `test_emit_penalty`, `test_policy_graph`, `test_emission_ceiling` | Credit assignment, window penalties, RNG, layout and skip/truncate budgets |
 | `test_mean_query_pool`, `test_fusion_authority`, `test_global_attention`, `test_output_head` | Independent model equations, causality and gradients |
 | `test_latent_ntp` | Next-patch/residual targets, detachment, masking and native participation |
 | `test_execution_contracts`, `test_backend_lifetime` | Exact fixed-cache admission, borrowing, overwrite/retained-backward protection and backend ownership |

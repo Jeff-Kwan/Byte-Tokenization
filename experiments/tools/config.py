@@ -64,6 +64,9 @@ def build_parser():
                                "relative to the coarse stage and readout; requires --gate-lr-multiplier 1")
     training.add_argument("--lambda-gate-confidence", type=float, default=0., help="weight of mean squared policy-logit excess above the bound")
     training.add_argument("--gate-confidence-bound", type=float, default=4., help="absolute policy-logit bound for confidence penalty")
+    training.add_argument("--lambda-gate-softplus", type=float, default=0.,
+                          help="weight of per-window mean softplus(logits) raised to gate-softplus-power")
+    training.add_argument("--gate-softplus-power", type=float, default=1., help="softplus penalty exponent k (at least 1)")
     training.add_argument("--latent-ntp", choices=['none', 'dense', 'low_rank'], default='none')
     training.add_argument("--latent-ntp-target", choices=['next', 'residual'], default='next',
                           help="predict the next normalized pooled patch or its change from the current patch")
@@ -71,6 +74,8 @@ def build_parser():
     training.add_argument("--lambda-emit", type=float, default=0., help="weight of per-window squared mean emission probability")
     training.add_argument("--emission-ceiling", type=lambda x: None if x.lower() == 'none' else float(x), default=.5,
                           help="training per-window sampled emission ceiling; 'none' disables")
+    training.add_argument("--emission-ceiling-mode", choices=['skip', 'truncate'], default='skip',
+                          help="skip over-budget window groups or keep each route's earliest budgeted emissions")
     training.add_argument("--filter-all-nul-windows", action=argparse.BooleanOptionalAction, default=True,
                           help="exclude all-NUL tiled within-book training windows")
     training.add_argument("--lambda-emit-levels", type=float, nargs="+", default=None,
@@ -176,6 +181,12 @@ def pg19_config():
 
 
 def validate_training(config):
+    if config.emission_ceiling_mode not in ('skip', 'truncate'):
+        raise ValueError('emission ceiling mode must be skip or truncate')
+    if not math.isfinite(config.lambda_gate_softplus) or config.lambda_gate_softplus < 0:
+        raise ValueError('softplus penalty weight must be finite and nonnegative')
+    if not math.isfinite(config.gate_softplus_power) or config.gate_softplus_power < 1:
+        raise ValueError('softplus penalty exponent must be finite and at least 1')
     if config.latent_ntp_target not in ('next', 'residual'):
         raise ValueError('latent NTP target must be next or residual')
     if not math.isfinite(config.lambda_latent_ntp) or config.lambda_latent_ntp < 0:

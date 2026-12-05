@@ -62,14 +62,18 @@ class AttentionHierarchy(RoutedByteModel):
     def __init__(self, depths=(2,), dim=64, heads=2, window=128, mlp_ratio=4, *,
                  pooling_factory=FlexMeanQueryAttentionPool,
                  init_emit_prob=.5, routing_decay=.95, lambda_byte=1., lambda_route=1.,
-                 coarse_dim=None, emission_ceiling=None,
+                 coarse_dim=None, emission_ceiling=None, emission_ceiling_mode='skip',
                  lambda_emit=0., lambda_gate_confidence=0., gate_confidence_bound=4.,
+                 lambda_gate_softplus=0., gate_softplus_power=1.,
                  scale_integration=None, post_depth=0, coarse_mixer="swa",
                  latent_ntp="none", lambda_latent_ntp=.1, latent_ntp_target="next"):
         super().__init__()
         if emission_ceiling is not None and (not math.isfinite(emission_ceiling) or not 0 < emission_ceiling <= 1):
             raise ValueError("emission ceiling must be in (0,1] or None")
         self.emission_ceiling = emission_ceiling
+        if emission_ceiling_mode not in ('skip', 'truncate'):
+            raise ValueError('emission ceiling mode must be skip or truncate')
+        self.emission_ceiling_mode = emission_ceiling_mode
         if not depths or len(depths) > 2 or any(type(n) is not int or n < 1 for n in depths):
             raise ValueError("supply one or two positive scale depths")
         if type(post_depth) is not int or post_depth < 0:
@@ -81,8 +85,12 @@ class AttentionHierarchy(RoutedByteModel):
         if not math.isfinite(gate_confidence_bound) or gate_confidence_bound < 0:
             raise ValueError("gate confidence bound must be finite and nonnegative")
         if any(not math.isfinite(w) or w < 0 for w in
-               (lambda_byte, lambda_route, lambda_emit, lambda_gate_confidence)):
+               (lambda_byte, lambda_route, lambda_emit, lambda_gate_confidence, lambda_gate_softplus)):
             raise ValueError("loss weights must be finite and nonnegative")
+        if not math.isfinite(gate_softplus_power) or gate_softplus_power < 1:
+            raise ValueError('softplus penalty exponent must be finite and at least 1')
+        self.lambda_gate_softplus = lambda_gate_softplus
+        self.gate_softplus_power = gate_softplus_power
         self.lambda_gate_confidence = lambda_gate_confidence
         self.gate_confidence_bound = gate_confidence_bound
         self.lambda_byte, self.lambda_route, self.lambda_emit = lambda_byte, lambda_route, lambda_emit

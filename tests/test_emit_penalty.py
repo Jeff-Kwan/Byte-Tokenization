@@ -9,6 +9,7 @@ def objective(logits, eligible):
     model.lambda_byte = 1.
     model.lambda_route = 0.
     model.lambda_emit = .1
+    model.lambda_gate_softplus = 0.
     actions = torch.zeros_like(eligible)
     costs = torch.zeros_like(eligible, dtype=logits.dtype)
     return model._result(None, None, [(logits, actions, eligible)],
@@ -86,3 +87,59 @@ def test_confidence_penalty_and_gradient():
     expected = .1 * z[..., :5].sigmoid().mean().square() + (z[..., :5].abs()-4).relu().square().mean()
     torch.testing.assert_close(result['loss'], expected)
     torch.testing.assert_close(torch.autograd.grad(result['loss'], z)[0], torch.autograd.grad(expected, z)[0])
+
+
+@pytest.mark.parametrize('power', [1., 2., 3.])
+def test_softplus_penalty_values_gradients_masking_and_replay_region(power):
+    from model.runtime.fixed_regions import ResultRegion
+    m = AttentionHierarchy((1, 1), dim=8, lambda_route=0., lambda_emit=.2,
+        lambda_gate_softplus=.3, gate_softplus_power=power,
+        lambda_gate_confidence=.1, gate_confidence_bound=4.)
+    z = torch.tensor([[[-1000., -2., 1., 8.]], [[-6., 0., 4., 1000.]],
+                      [[0., 1., 2., 3.]]], dtype=torch.float64, requires_grad=True)
+    eligible = torch.ones(3, 2, 4, dtype=torch.bool)
+    eligible[0, :, -1] = False
+    eligible[1, :, 1:] = False
+    eligible[2] = False
+    active = torch.tensor([False, True, True])
+    actions = torch.zeros_like(eligible)
+    costs = torch.zeros_like(actions, dtype=z.dtype)
+    selected = costs[:, :1].clone().requires_grad_()
+    # Independent window oracle: groups share the same gate predictions. The
+    # rejected first window still receives both emission-suppression penalties.
+    means = torch.stack((torch.nn.functional.softplus(z[0,0,:3]).mean(),
+                         torch.nn.functional.softplus(z[1,0,:1]).mean(), z[2].sum()*0))
+    rates = torch.stack((z[0,0,:3].sigmoid().mean(), z[1,0,:1].sigmoid().mean(), z[2].sum()*0))
+    expected = (.3*means.pow(power).mean() + .2*rates.square().mean()
+                + .1*(z[1,0,0].abs()-4).relu().square()*2/eligible.sum())
+    region = ResultRegion(m, ((True,False),), True)
+    actual = region(selected, costs, active, z, actions, eligible)
+    torch.testing.assert_close(actual, expected)
+    gradient = torch.autograd.grad(actual, z, retain_graph=True)[0]
+    torch.testing.assert_close(gradient, torch.autograd.grad(expected, z)[0])
+    assert torch.isfinite(gradient).all()
+    assert torch.count_nonzero(gradient[2]) == 0
+    assert gradient[0,0,-1] == 0
+    # Stable softplus on extreme logits; G does not change window weighting.
+    m.lambda_emit = m.lambda_gate_confidence = 0.
+    all_eligible = torch.ones_like(z, dtype=torch.bool)
+    only = m._emission_penalty([(z, None, all_eligible)])
+    repeated = m._emission_penalty([(z.expand(-1,5,-1), None, all_eligible.expand(-1,5,-1))])
+    torch.testing.assert_close(only, repeated)
+    assert torch.isfinite(only)
+
+
+def test_softplus_config_defaults_selection_and_validation():
+    from experiments.tools.config import normalize_config
+    from experiments.tools.model_factory import models
+    base = dict(output='unused', layers_per_scale=[[1,1]], width=8, head_dim=4)
+    old = normalize_config(base)
+    assert old.lambda_gate_softplus == 0. and old.gate_softplus_power == 1.
+    configured = normalize_config(dict(base,lambda_emit=0.,lambda_gate_softplus=.1,gate_softplus_power=2.))
+    model = next(iter(models(configured, 'cpu').values()))
+    assert model.lambda_emit == 0. and model.lambda_gate_softplus == .1 and model.gate_softplus_power == 2.
+    assert model.state_dict().keys() == next(iter(models(old,'cpu').values())).state_dict().keys()
+    for key,value in [('lambda_gate_softplus',-1.),('lambda_gate_softplus',float('nan')),
+                      ('gate_softplus_power',0.),('gate_softplus_power',float('inf'))]:
+        with pytest.raises(ValueError,match='softplus'):
+            normalize_config(dict(base,**{key:value}))

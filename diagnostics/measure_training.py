@@ -133,12 +133,12 @@ def execute(args):
     memory=[];last=None
 
     class Observer(TrainingTelemetry):
-        def observe(self, level, counts, eligible, first, rejected, ceiling):
-            super().observe(level,counts,eligible,first,rejected,ceiling)
+        def observe(self, level, counts, eligible, executed, rejected, ceiling):
+            super().observe(level,counts,eligible,executed,rejected,ceiling)
             if phase!='warmup':
                 # Already-host routing metadata, no new GPU read/transfer.
                 route_rows.append(dict(step=counter,phase=phase,level=level,counts=counts,
-                                       eligible=eligible,rejected=rejected))
+                                       eligible=eligible,executed=executed,rejected=rejected))
     route_rows=[]
     with ExitStack() as stack:
         meter=stack.enter_context(TrainingProfiler('cuda',started_at=started,setup_memory=args.setup_memory))
@@ -168,7 +168,7 @@ def execute(args):
             execution=TrainingExecution(model,optimizer,config)
         stack.callback(execution.close)
         graph=execution.backbone
-        observer=Observer(output/'ceiling_events.jsonl',model_name=name)
+        observer=Observer(output/'ceiling_events.jsonl',model_name=name,ceiling_mode=config.emission_ceiling_mode)
         model.training_observer=observer
         stack.callback(observer.flush)
         report.update(model=name,parameters=sum(p.numel() for p in model.parameters()),

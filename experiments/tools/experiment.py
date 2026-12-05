@@ -109,7 +109,7 @@ def _train(config, out, device, resources):
     tail_counts = {n: 0 for n in instances}
     from experiments.tools.training_telemetry import TrainingTelemetry, compact_replay_stats, buffered_telemetry
     book_boundaries=(np.load(Path(config.data)/'train_offsets.npy').tolist() if config.within_book else [])
-    telemetry={n:TrainingTelemetry(out/'ceiling_events.jsonl',model_name=n,book_offsets=book_boundaries,levels=len(m.gates))
+    telemetry={n:TrainingTelemetry(out/'ceiling_events.jsonl',model_name=n,book_offsets=book_boundaries,levels=len(m.gates),ceiling_mode=m.emission_ceiling_mode)
                for n,m in instances.items() if getattr(m,'gates',())}
     for n,tracker in telemetry.items():instances[n].training_observer=tracker
     from cuda_runtime.utilization import NvmlSampler, window_average

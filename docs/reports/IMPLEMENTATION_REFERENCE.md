@@ -33,21 +33,73 @@ large compiler/stress checks are not routine training requirements.
 
 ### Compute ceiling and data filtering
 
-Current PG19 hierarchy presets use a 50% sampled emission ceiling. If any route
-exceeds the ceiling, only that window's trajectory group skips downstream
-prediction and REINFORCE; its per-window probability-squared penalty still trains
-the gate and encoder. Selected NTP keeps the full batch using zero-emission dummy
-rows with zero prediction loss. Reward rows use the same padding. An entirely
-rejected batch skips prediction.
-Other windows continue. Validation evaluates every window.
-This is a practical compute failsafe, recommended above the normal compression
-operating point. Adjust `--emission-ceiling`, or set it to `none` at the risk of
-spurious dense routes exhausting VRAM. It does not guarantee that any arbitrary batch/model fits in memory.
+Current PG19 hierarchy presets use a 50% sampled emission ceiling. Choose
+`--emission-ceiling-mode skip|truncate` (default `skip`, including old configs).
+The ceiling is training-only in both modes; validation/inference score every
+window using uncapped boundaries.
+
+- **skip:** if any route exceeds `floor(X * eligible_positions)`, only that
+  window's trajectory group skips downstream prediction and REINFORCE; its
+  emission-suppression penalties remain. Selected and reward work preserve batch
+  size using zero-emission dummy rows and masked losses. Entirely rejected batches
+  skip prediction. Other windows continue.
+- **truncate:** independently retain each trajectory's first K sampled emissions,
+  where `K = floor(X * eligible_positions)`. No window is rejected. Removing the
+  rightmost boundaries requires one cumulative count and boolean mask, not a
+  recursive merge loop. K counts emitted coarse tokens, excluding the unfinished
+  suffix; there is no forced final emission. K=0 still trains byte NTP using no
+  coarse tokens.
+
+Both modes preserve original sampled actions and full B/G/T RNG consumption.
+In truncation mode, pooling, coarse/fusion work, selected NTP, no-grad reward
+routes and optional latent targets use executed capped boundaries. Detached
+per-byte costs and advantages come from those executions. REINFORCE scores the
+original eligible action log-probabilities, including actions removed by the cap;
+regularizers likewise keep their original eligibility. The merging mask has no
+policy gradient. No deduplication, early stopping of sampling or budget sharing
+between routes is introduced.
+
+This is a practical compute failsafe. Adjust `--emission-ceiling`, or set it to
+`none` to disable either mode. The normal recommendation is a ceiling above the
+compression operating point. Skipping removes prediction exposure; truncation
+can leave a long suffix conditioned on the last retained coarse token. Neither
+mode guarantees that an arbitrary batch/model fits in memory. Positive executed
+coarse lengths still round up to the existing native 128-token alignment.
 
 Within-book training filters entirely NUL windows; mixed corruption remains.
 Filtering records exclusions without changing corpus bytes or validation.
 Use training data for fitting and held-out validation for model selection. Keep
 all datasets and generated results out of Git.
+
+### Truncation verification
+
+Focused CPU verification passed 64 unique controls across budget transforms,
+reference/native losses and gradients, raw-action policy scoring, detached
+returns, regularizers, latent targets, telemetry and config compatibility. A tiny
+exact enumeration confirms the expected REINFORCE gradient equals the expected
+capped-execution cost gradient. An initial test-oracle-only `.prod` API typo was
+corrected; its focused rerun passed. CPU check invocations totalled 23.48 seconds.
+
+The existing single-model GPU workflow passed all nine reporting angles across
+17 cases in 204.66 seconds including compilation (192.86 seconds inside pytest).
+It covers original-action preservation, capped positive and zero capacities,
+full-window NTP/rewards, BF16 gradient and optimizer participation, latent masks,
+fixed replay, checkpoint and inference behavior. BF16 checks use the existing
+per-parameter norm criterion `delta <= 1e-4 + 0.08 * reference_norm`, with exact
+grad=None participation. The raw report's `worst_relative_by_module` is the
+largest individual parameter ratio, not an aggregate module norm: pooling records
+5937 for a near-zero reference gradient while passing the absolute tolerance.
+That ill-conditioned ratio is not a 5937-fold error in total pooling gradients;
+no bitwise BF16 optimizer-equivalence claim is made. The new policy/layout transform
+was actually captured and replayed; a completed-boundary test-only cache clear
+avoids running 64 extra model steps solely to expire admission cooldown. No
+production replay cooldown was changed.
+
+GPU verification began only after the existing training queue and validation
+finished. No new training, benchmark sweep or full-capacity stress run was
+launched. This is functional verification, not a memory guarantee for arbitrary
+architectures. [Raw CPU/GPU records](../../runs/checks/ceiling-truncate-20261205/)
+include per-module gradients and sampled/executed ceiling events.
 
 ## CUDA runtime contracts
 
@@ -146,7 +198,8 @@ size remains configurable (default G2); masks are never deduplicated.
 
 Ceiling-rejected rows remain padded in selected and reward work, with prediction
 losses and policy credit masked as before. Entirely rejected groups skip prediction
-and retain the existing gate-probability penalty behavior. Byte costs remain
+and retain the existing emission-penalty behavior in skip mode. Truncate mode
+executes every window with capped boundaries instead. Byte costs remain
 separate from optional latent-loss statistics and diagnostic logits.
 
 Baselines retain actual-method compilation and eligible fixed-shape complete-step
@@ -257,8 +310,13 @@ the rolling checkpoint every 1,000 steps unless explicitly configured otherwise.
 Metrics retain byte NLL, emission frequency/mean p, latent loss/pair count, step
 wall time, NVML utilization, allocator VRAM, fixed-region captures/hits/time,
 native call counts, actual/padded token volume and cumulative ceiling skips.
-Sparse ceiling events preserve recoverable source-window identities and sampled
-route counts; they are buffered, not flushed each step.
+Sparse ceiling events preserve recoverable source-window identities, action
+(`skip` or `truncate`), sampled and executed route counts; they are buffered, not
+flushed each step. `windows_skipped` counts only actual skips; truncation reports
+`windows_capped`, `capped_percent` and `emissions_removed` separately. Sampled
+emission statistics remain raw policy statistics. Actual coarse-token volumes use
+executed counts. The existing metadata payload replaces its unused representative
+IDs with executed counts, retaining one host transfer without a new fence.
 
 VRAM readings use host allocator counters at existing log boundaries. No new GPU
 synchronization, snapshots or probability-array transfers are introduced. Current
@@ -379,6 +437,35 @@ is pair-weighted. Validation, byte NLL/PPL, sampled actions, REINFORCE rewards,
 emission penalties and confidence penalties keep their existing definitions.
 Enabled checkpoints require their saved predictor configuration; disabled models
 retain their prior parameter keys and initialization RNG consumption.
+
+## Softplus gate penalty
+
+An independent optional emission penalty is available with
+`--lambda-gate-softplus WEIGHT` (default 0, disabled) and
+`--gate-softplus-power K` (default 1; finite K >= 1). Its unweighted value is
+`mean_batch(mean_eligible(softplus(z)) ** K)`, using raw emission logits z.
+Sequence/group eligible entries are averaged within each window before raising
+to K; windows have equal weight. Shared logits repeated over G do not change the
+penalty. Empty eligible windows contribute connected zero, including gradients.
+Softplus uses PyTorch's numerically stable implementation.
+
+For K=1, the per-logit derivative is sigmoid(z) times the window normalization
+and penalty weight. Unlike a sigmoid-probability penalty, it retains positive
+suppression pressure on very large positive logits. This is a differentiable
+regularizer; REINFORCE rewards and sampling are unchanged.
+
+Set `lambda_emit=0` to replace the existing probability-squared penalty, or keep
+it nonzero to combine them. `lambda_gate_confidence` independently enables the
+existing confidence penalty. The softplus penalty shares the probability
+penalty's eligibility/ceiling semantics: it remains active on ceiling-rejected
+windows; confidence remains masked there. The existing G1 evaluation behavior is
+unchanged. No parameters or checkpoint keys are added; old configurations default
+to a zero softplus weight. Configure penalties before constructing execution.
+
+Focused verification: 19 CPU objective/config/ceiling controls passed in 5.64 s.
+A six-call CUDA ResultGraphs check passed loss and logit/selected-cost gradients
+under BF16 autocast, including one capture and three replays (4.80 s). No full
+hierarchy compile or training run was launched. [Raw check record](../../runs/checks/softplus-gate-20261205/report.json).
 
 ## Combined native downstream compilation
 
