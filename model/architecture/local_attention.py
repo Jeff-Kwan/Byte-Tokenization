@@ -31,7 +31,7 @@ class LocalAttention(nn.Module):
         self.heads, self.window = heads, window
         self.qkv = nn.Linear(dim, 3 * dim, bias=False)
         self.out = nn.Linear(dim, dim, bias=False)
-        from model.runtime.compiled_attention import CompiledAttention
+        from model.runtime.compilation import CompiledAttention
         self.attention = CompiledAttention()
         self.block_mask = None
         self.mask_shape = None

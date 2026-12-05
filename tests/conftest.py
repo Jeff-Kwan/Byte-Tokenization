@@ -18,13 +18,13 @@ def cpu_never_initializes_cuda_or_compiles(request, monkeypatch):
     if request.node.get_closest_marker('cpu') is None:
         return
     # CPU controls exercise routing arithmetic through the exact undecorated
-    # functions. The shared GPU workflow covers the compiled wrappers.
+    # functions. The native GPU workflow covers the compiled wrappers.
     import model.runtime.routing as routing
     for name in ('route_layout',):
         fn = getattr(routing, name)
         monkeypatch.setattr(routing, name, getattr(fn, '_torchdynamo_orig_callable', fn))
     def forbidden(*args, **kwargs):
-        pytest.fail('CPU control attempted CUDA initialization or compilation; use the shared GPU workflow')
+        pytest.fail('CPU control attempted CUDA initialization or compilation; use the native GPU workflow')
     # PyTorch2.15's CPU AdamW health check otherwise asks the available CUDA
     # accelerator for its current stream, even with exclusively CPU parameters.
     monkeypatch.setattr(torch.accelerator, 'is_available', lambda: False)

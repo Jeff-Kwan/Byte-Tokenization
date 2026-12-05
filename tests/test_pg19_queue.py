@@ -46,32 +46,25 @@ def test_training_defaults_and_presets_use_g2_without_dedup():
         assert not hasattr(config, 'deduplicate_routes'), path
 
 
-def test_training_replay_has_no_implicit_or_saved_cache_quota(monkeypatch):
+def test_old_execution_fields_are_ignored_and_not_serialized():
     from experiments.tools.config import normalize_config
-    from model.runtime.execution import TrainingExecution
-    from model.runtime import backbone_graph
-    config = normalize_config(dict(output='unused', coarse_graph_cache=4,
-        reward_graph_cache=16, reward_graph_cache_gib=16.,
-        layers_per_scale=[[1, 2]], cuda_graph_backbone=True,
-        cuda_graph_selected=True, cuda_graph_reward=True, optimize_routes=True))
-    for field in ('coarse_graph_cache', 'reward_graph_cache', 'reward_graph_cache_gib'):
-        assert not hasattr(config, field)
-    captured = {}
-    def adapter(model, *args, **kwargs):
-        captured.update(kwargs)
-        assert not args
-        return object()
-    monkeypatch.setattr(backbone_graph, 'AttentionBackboneGraphs', adapter)
-    TrainingExecution(object(), None, config)
-    assert not {'max_shapes', 'reward_cache', 'reward_cache_gib'} & captured.keys()
+    old=dict(native_variable_regions=False,cuda_graph_backbone=True,
+        cuda_graph_selected=True,cuda_graph_reward=True,coarse_bucket_size=1024,
+        reward_graph_admission_hits=7,bucket_reward_rows=True,replay_costs='old.json',
+        replay_horizon=100,coarse_graph_cache=4,reward_graph_cache=16,
+        reward_graph_cache_gib=16.,detailed_replay_logging=True)
+    config=normalize_config(dict(output='unused',layers_per_scale=[[1,2]],**old))
+    assert not set(old)&vars(config).keys()
+    assert config.group_size==2
+    with __import__('pytest').raises(ValueError,match='unknown'):
+        normalize_config(dict(output='unused',not_a_setting=True))
 
 
 def test_next_study_queue_settings(tmp_path):
     from pathlib import Path
     from experiments.prepare_pg19_fusion_queue import NEXT_RUNS, prepare
     from experiments.tools.config import load_config
-    costs = tmp_path / 'costs'
-    manifest = prepare(tmp_path / 'queue', NEXT_RUNS, replay_costs_dir=costs)
+    manifest = prepare(tmp_path / 'queue', NEXT_RUNS)
     runs = json.loads(manifest.read_text())['runs']
     assert len(runs) == 8
     configs = [load_config(r['config']) for r in runs]
@@ -79,8 +72,6 @@ def test_next_study_queue_settings(tmp_path):
         assert config.batch_size == 16 and config.length == 16384
         assert config.epochs == 1 and not hasattr(config, 'deduplicate_routes')
         assert config.group_size == (2 if run['hierarchy'] else 1)
-        if run['hierarchy']:
-            assert config.replay_costs == str(costs / (run['name'] + '.json'))
     assert configs[0].lambda_gate_confidence == .1
     assert all(c.lambda_gate_confidence == 0 for c in configs[1:])
     assert [c.scale_integration for c in configs[1:4]] == ['film', 'co-modulation', 'slot-flex']
@@ -90,7 +81,6 @@ def test_next_study_queue_settings(tmp_path):
     assert configs[6].layer_widths == [256] * 8
     assert configs[6].layer_mixers == ['swa'] * 2 + ['global-rope'] * 4 + ['swa'] * 2
     assert configs[7].layers_per_scale == [[2, 4]] and configs[7].post_fine_layers == 2
-    assert not costs.exists()  # Preparation never runs calibration.
 
 
 def test_old_dedup_setting_is_discarded_not_reenabled():

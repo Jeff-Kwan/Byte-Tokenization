@@ -3,30 +3,17 @@ import pytest
 from experiments.tools.training_telemetry import TrainingTelemetry,compact_replay_stats,buffered_telemetry
 
 
-@pytest.mark.parametrize('shared', [False, True])
-def test_compact_native_reasons_aggregate_contexts_without_double_counting(shared):
-    rows = [dict(reason='missing_compatible_graph', calls=5, role='ntp'),
-            dict(reason='cost_based_bypass', calls=3, role='ntp'),
-            dict(reason='missing_compatible_graph', calls=2, role='reward'),
-            dict(reason='cost_based_bypass', calls=4, role='reward'),
-            dict(reason='disabled', calls=1, role='reward')]
-    allocation = dict(native_reasons=[{k:v for k,v in row.items() if k != 'role'} for row in rows])
-    if shared:
-        allocation.update(role_calls=dict(ntp=8, reward=7), role_native=dict(ntp=8, reward=7),
-                          role_native_reasons=rows)
-    stats = dict(allocation=allocation, selected={'captures': 2, 'shapes': 1}, reward=None)
-    before = json.dumps(stats)
-    compact = compact_replay_stats(stats)
-    assert compact['selected'] == stats['selected'] and compact['reward'] is None
-    assert compact['native_reasons'] == dict(missing_compatible_graph=7, cost_based_bypass=7, disabled=1)
-    if shared:
-        assert compact['role_native_reasons'] == dict(
-            ntp=dict(missing_compatible_graph=5, cost_based_bypass=3),
-            reward=dict(missing_compatible_graph=2, cost_based_bypass=4, disabled=1))
-    else:
-        assert 'role_native_reasons' not in compact
-    assert json.dumps(stats) == before
-    assert compact_replay_stats({})['native_reasons'] == dict(missing_compatible_graph=0, cost_based_bypass=0)
+def test_compact_replay_stats_report_only_real_fixed_regions():
+    stats=dict(backend='native-variable',execution_protocol='selected-then-packed-rewards',
+        upstream=dict(calls=5,hits=3,captures=1,shapes=1,extra='omit'),
+        preparation=dict(calls=5,hits=3,captures=1),layout=dict(calls=5,hits=3),
+        result=dict(calls=5,hits=1),native_calls=dict(selected=5,reward=5),
+        capacities=dict(selected=[0,128,256],reward=[0,128,256]))
+    before=json.dumps(stats);compact=compact_replay_stats(stats)
+    assert compact['upstream']['captures']==1 and 'extra' not in compact['upstream']
+    assert compact['preparation']['hits']==3
+    assert not {'selected','reward','native_reasons','allocation'}&compact.keys()
+    assert json.dumps(stats)==before
 
 
 def test_actual_sampled_lengths_include_rejected_and_duplicate_routes(tmp_path):

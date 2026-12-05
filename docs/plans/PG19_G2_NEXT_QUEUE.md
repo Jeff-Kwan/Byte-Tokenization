@@ -1,9 +1,11 @@
-# Prepared PG19 G2 queue
+# Historical PG19 G2 queue
 
-Prepared only: no training, calibration, preflight or GPU checks were run.
+This queue completed training and validation on 2026-12-05. Its frozen source
+and configs preserve the execution settings used then; do not relaunch the
+existing manifest/output directories.
 Use existing PG19 one-epoch settings: B16/T16384, seed 5678, LR 1e-3 cosine
 to 1e-4, AdamW decay 0.1, checkpoint every 1,000 steps, logs every 200 plus
-first/final. Hierarchies use G2, all sampled routes execute, shared reward-first providers,
+first/final. Hierarchies use G2, all sampled routes execute, native-variable execution,
 per-window mean-p-squared penalty 0.1, a 50% emission ceiling and mean-query
 Flex pooling. Confidence penalty is zero except the first run (0.1, K=4).
 Fresh initialization for each run; full deterministic threshold-0.5 validation.
@@ -23,28 +25,23 @@ All attention uses four heads; SWA window 512. Channel changes occur inside
 pooling/fusion for hierarchy models, and normalized projections for baseline [4].
 Baselines use G1 and no routing penalties.
 
-## Artifacts and launch
+## Historical artifacts
 
-Prepared manifest: [`manifest.json`](../../runs/pg19-16k/prepared-g2-auto-costs-20261204-163844/manifest.json).
-Source and configs are frozen there. The first run reuses the measured D256
-bilinear shared-provider cost artifact: confidence penalty does not change
-predictor architecture or per-provider batch work. G changes invocation count,
-not the fixed-B provider contract. Setup still validates artifact identity.
-The three expansion hierarchies and eight-layer hierarchy need their own
-matching offline artifacts. Paths are assigned in their prepared configs, but
-files are intentionally absent; no measurements were authorized or performed.
-With automatic cost setup, a future authorized launch will check the shared cache
-and calibrate missing/incompatible artifacts before each training run. Runtime rejects incompatible
-artifacts; failed workers do not prevent subsequent queue entries from running.
+Prepared manifest: [`manifest.json`](../../runs/pg19-16k/prepared-g2-native-20261204-173453/manifest.json).
+Source and configs are frozen there from the code used for that run. All five
+hierarchy entries use `native_variable_regions: true`, 128-token alignment and
+`replay_costs: null`. Encoder/gate, shared pooling preparation, policy layout and
+joint loss retain static replay. Pooling/coarse/fusion/decoder/head and rewards
+use compiled native execution: selected NTP first, then packed no-grad rewards.
+No allocation scheduler or replay-cost calibration is used.
 
-After separate authorization and artifact preparation, launch this frozen queue:
+The three baseline entries retain whole-model compilation and static whole-step
+replay, with no scheduler or cost calibration. No architecture, objective, B/T/G,
+seed, learning-rate schedule or duration is changed.
 
-```bash
-.venv/bin/python -m experiments.prepare_pg19_fusion_queue \
-  --manifest runs/pg19-16k/prepared-g2-auto-costs-20261204-163844/manifest.json --launch
-```
-
-To regenerate without launching, use `--next-study --output DIRECTORY
---replay-costs-dir DIRECTORY/replay-costs`. The baseline [8] mixer pattern follows
-the matching hierarchy's two fine encoder and two fine decoder blocks; no
-capacity or performance guarantee is inferred from configuration checks.
+For a newly prepared equivalent queue, use `--next-study --output DIRECTORY`.
+Native variable execution is now the default; the retired native-mode and replay
+cost fields in the saved configs are migration inputs, not new setup options.
+The baseline [8] mixer pattern follows the matching hierarchy's two fine encoder
+and two fine decoder blocks. This document records the experiment specification;
+configuration does not itself guarantee capacity or performance.

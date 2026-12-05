@@ -1,5 +1,9 @@
 # Lean replay allocation: production integration
 
+> Historical implementation: variable-shape replay allocation, shared providers
+> and cost calibration have been retired. Measurements below retain their original
+> execution context. See [the current reference](IMPLEMENTATION_REFERENCE.md).
+
 ## Status
 
 The accepted lean scheduler is now the sole economic scheduler in `cuda_runtime`.

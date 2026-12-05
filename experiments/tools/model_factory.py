@@ -54,9 +54,12 @@ def models(config, device):
             pooling_factory=POOLING_METHODS[config.pooling],
             routing_decay=config.routing_decay,
             scale_integration=config.scale_integration,
-            post_depth=config.post_fine_layers,**extra).to(device)
+            post_depth=config.post_fine_layers, latent_ntp=config.latent_ntp,
+            lambda_latent_ntp=config.lambda_latent_ntp, **extra).to(device)
         if config.scale_integration in ("film", "co-modulation", "slot-flex") and getattr(model, "merge", None) is not None:
             model.merge.use_compile = bool(config.compile)
+        if hasattr(model, 'latent_predictor'):
+            model.latent_predictor.use_compile = bool(config.compile)
         if config.group_size == 1 and config.lambda_route == 0:
             for gate in model.gates:gate.requires_grad_(False)
         # Reserve the input horizon once: compressed sequences cannot exceed it.
@@ -68,7 +71,7 @@ def models(config, device):
         # Execution choices remain separate from the model's learning objective.
         model.optimize_routes = config.optimize_routes
         if config.fused_regions:
-            from model.runtime.fused_regions import enable_fused_regions
+            from model.runtime.compilation import enable_fused_regions
             enable_fused_regions(model)
         if compile_objective:
             model.compile_byte_objective()

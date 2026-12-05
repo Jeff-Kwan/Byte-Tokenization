@@ -10,7 +10,7 @@ import sys
 import time
 import torch
 from cuda_runtime import memory_metrics
-from cuda_runtime.accounting import private_pool_reserved
+from cuda_runtime.memory_metrics import private_pool_reserved
 
 
 def compiler_snapshot():
@@ -38,7 +38,7 @@ class SetupMeasurements:
         self.device=device;self.started_at=started_at;self.memory_details=memory_details
         self.active=False;self.report=None;self.stages={};self.stack=[]
         self.events=[];self.handles=[];self.capturing={};self.capture_count=0;self.capture_seconds=0.
-        self.original_empty=None;self.ready_seconds=None;self.ready_step=None
+        self.original_empty=None
 
     def memory(self):
         return dict(allocated_bytes=torch.cuda.memory_allocated(self.device),
@@ -95,23 +95,17 @@ class SetupMeasurements:
             row['peak_reserved_bytes']=max(row['peak_reserved_bytes'],memory_metrics.max_memory_reserved(self.device))
             self.stack.pop()
 
-    def ready(self,step):
-        if self.ready_seconds is None:
-            torch.cuda.synchronize(self.device)
-            self.ready_seconds=time.perf_counter()-self.started_at;self.ready_step=step
-
     def finish(self,warmup_started,warmup_steps):
         ended=time.perf_counter()
         self.report=dict(total_seconds=ended-self.started_at,
             pre_warmup_seconds=warmup_started-self.started_at,warmup_seconds=ended-warmup_started,
-            replay_ready_seconds=self.ready_seconds,replay_ready_step=self.ready_step,
             warmup_steps=warmup_steps,compiler=compiler_delta(self.compile_before,compiler_snapshot()),
             native_capture_count=self.capture_count,native_capture_record_seconds=self.capture_seconds,
             peak_allocated_bytes=memory_metrics.max_memory_allocated(self.device),
             peak_reserved_bytes=memory_metrics.max_memory_reserved(self.device),**self.memory(),
             private_graph_reserved_bytes=sum(private_pool_reserved(self.device).values()),
             stages=self.stages,events=self.events,
-            interpretation='Setup ends after requested warmup; replay readiness is caller-defined. Stages are inclusive host times and cumulative device peaks, not exclusive/additive component costs. Native count includes temporary captures, not just resident replay entries.')
+            interpretation='Setup ends after the requested warmup. Stages are inclusive host times and cumulative device peaks, not exclusive/additive component costs. Native count includes temporary captures, not just resident replay entries.')
         self.close();return self.report
 
     def close(self):

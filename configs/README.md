@@ -2,7 +2,8 @@
 
 Saved input presets. Load with `experiments.tools.config.load_config`; a run's
 saved `config.json` contains its resolved settings.
-Hierarchy training defaults to G2 and executes every sampled route; baselines use G1.
+Hierarchy training uses compiled native variable regions with fixed-region replay,
+defaults to G2 and executes every sampled route; baselines use G1.
 
 | Files | Purpose |
 | --- | --- |
@@ -23,6 +24,6 @@ Hierarchy training defaults to G2 and executes every sampled route; baselines us
 | `hg38-hyenadna.json` | Pinned upstream hg38 source/data provenance and preparation settings |
 
 [Training and queue usage](../experiments/README.md) ·
-[Replay-cost preparation](../diagnostics/README.md)
+[Runtime usage](../model/runtime/README.md)
 
 Keep configuration drafts in `tmp/`, datasets in `data/`, and run artifacts in `runs/`.

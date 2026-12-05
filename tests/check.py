@@ -1,4 +1,4 @@
-"""Bounded controls: CPU <60s; one shared GPU workflow <600s, compilation included."""
+"""Bounded controls: CPU <60s; one native GPU workflow <600s, compilation included."""
 import argparse
 from datetime import datetime, timezone
 import fcntl

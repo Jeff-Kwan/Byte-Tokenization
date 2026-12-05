@@ -1,5 +1,9 @@
 # Shared-pool variable-emission probe
 
+> Historical implementation: variable-shape replay allocation, shared providers
+> and cost calibration have been retired. Measurements below retain their original
+> execution context. See [the current reference](IMPLEMENTATION_REFERENCE.md).
+
 > Historical, superseded implementation evidence. The old measurements below
 > are preserved for reference. Current production integration, fixes, numerical
 > checks and physical pool reuse are documented in

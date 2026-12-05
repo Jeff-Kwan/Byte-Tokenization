@@ -40,13 +40,11 @@ NEXT_RUNS=(
     ('256d-bilinear-2-4-post2', 'pg19-256d-bilinear-2-4-post2.json'),
 )
 
-def prepare(output, runs=None, *, replay_costs_dir=None):
+def prepare(output, runs=None):
     output=output.resolve();output.mkdir(parents=True,exist_ok=False)
     source=output/'source';source.mkdir();hashes={}
-    for directory in ('cuda_runtime','model','experiments','diagnostics'):
+    for directory in ('cuda_runtime','model','experiments'):
         for path in (ROOT/directory).rglob('*.py'):
-            if directory == 'diagnostics' and path.relative_to(ROOT/directory).as_posix() not in ('__init__.py', 'replay_costs.py', 'setup.py'):
-                continue
             if any(part.startswith('.') or part == '__pycache__' for part in path.relative_to(ROOT).parts):
                 continue
             relative=path.relative_to(ROOT);dest=source/relative
@@ -57,13 +55,12 @@ def prepare(output, runs=None, *, replay_costs_dir=None):
         c=json.loads((ROOT/'configs'/preset).read_text())
         c['filter_all_nul_windows']=True
         c['output']=str(output/f'{index:02d}-{name}')
-        if replay_costs_dir is not None and len(c['layers_per_scale'][0])>1:
-            c['replay_costs']=str(replay_costs_dir.resolve()/f'{name}.json')
         config=configs/f'{index:02d}-{name}.json';config.write_text(json.dumps(c,indent=2)+'\n')
         entries.append(dict(name=name,config=str(config),output=c['output'],hierarchy=len(c['layers_per_scale'][0])>1))
     manifest=output/'manifest.json'
     manifest.write_text(json.dumps(dict(source=str(source),runs=entries),indent=2)+'\n')
     (output/'source-manifest.json').write_text(json.dumps(dict(
+        hierarchy_execution="native-variable",
         git_head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
         files=hashes,controls='Fresh random initialization; B16/T16384; hierarchy G2, baseline G1; one epoch; corrected bias/norm decay; NUL filter; ceiling0.5; asynchronous lightweight logging.'),indent=2)+'\n')
     return manifest
@@ -75,7 +72,6 @@ def launch(manifest):
     command=['env','PYTHONSAFEPATH=1','PYTHONPATH='+str(source),'CUDA_LAUNCH_BLOCKING=0',
              'TORCHINDUCTOR_CACHE_DIR='+str(ROOT/'cache/torchinductor'),
              'TRITON_CACHE_DIR='+str(ROOT/'cache/triton'),
-             'BYTE_REPLAY_COST_CACHE='+str(ROOT/'cache/replay-costs'),
              str(ROOT/'.venv/bin/python'),'-u','-m','experiments.pg19_queue','queue','--manifest',str(manifest)]
     shell=shlex.join(command)+' > '+shlex.quote(str(manifest.parent/'queue-console.log'))+' 2>&1'
     subprocess.run(['tmux','new-session','-d','-s',session,'-c',str(ROOT),shell],check=True)
@@ -89,11 +85,10 @@ def main():
     selection=p.add_mutually_exclusive_group()
     selection.add_argument('--wide',action='store_true',help='prepare the ten 256D/128-256-128 baseline and fusion runs')
     selection.add_argument('--next-study',action='store_true',help='prepare the eight G2 confidence, expansion and depth-comparison runs')
-    p.add_argument('--replay-costs-dir',type=Path,help='artifact directory; hierarchy files are named RUN-NAME.json; training resolves missing costs automatically')
     p.add_argument('--launch',action='store_true',help='explicitly start serial training in tmux')
     args=p.parse_args()
-    if args.manifest and args.output:p.error('choose --manifest or --output')
-    manifest=args.manifest or prepare(args.output or ROOT/'runs/pg19-16k'/('comparison128-queue-'+datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')), NEXT_RUNS if args.next_study else WIDE_RUNS if args.wide else None, replay_costs_dir=args.replay_costs_dir)
+    if args.manifest and args.output:p.error('a frozen manifest cannot be changed by preparation options; prepare a new queue')
+    manifest=args.manifest or prepare(args.output or ROOT/'runs/pg19-16k'/('comparison128-queue-'+datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')), NEXT_RUNS if args.next_study else WIDE_RUNS if args.wide else None)
     print('Prepared manifest:',manifest.resolve())
     if args.launch:launch(manifest)
 

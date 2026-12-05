@@ -1,4 +1,8 @@
-"""Context-isolated compilation of native FlexAttention; dynamic sequence lengths."""
+"""Model compilation dispatch and prepared attention-resource discovery.
+
+Equations stay in actual model methods; execution contexts retain their own
+compiled Flex Attention variants.
+"""
 import types
 import torch
 from torch.nn.attention.flex_attention import flex_attention
@@ -40,3 +44,30 @@ class CompiledAttention:
             compiled = torch.compile(fn, fullgraph=True, dynamic=True)
             self.variants[signature] = compiled
         return compiled(query, key, value, block_mask, score_mod, kernel_options)
+
+
+def enable_fused_regions(model):
+    """Compile real block/pool methods without selecting alternate equations."""
+    from model.architecture.attention_hierarchy import LocalAttentionBlock
+    from model.architecture.pooling import MeanQueryAttentionPool
+    for module in model.modules():
+        if isinstance(module,LocalAttentionBlock):
+            module.fused_regions=True
+        if isinstance(module,MeanQueryAttentionPool):
+            module.compile_preparation=True
+    return model
+
+
+def attention_owners(module):
+    return [m.prepared_resources() for m in module.modules()
+            if callable(getattr(m,'prepared_resources',None))]
+
+
+def attention_resources(modules,length,device):
+    resources=[]
+    for owner in modules:
+        for module in owner.modules():
+            if callable(getattr(module,'prepared_resources',None)):
+                module.prepare(length,device)
+                resources.append(module.prepared_resources())
+    return resources

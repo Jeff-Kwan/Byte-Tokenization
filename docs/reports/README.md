@@ -8,9 +8,12 @@ may summarize and link to that evidence.
 | --- | --- |
 | [REPOSITORY_INTEGRATION_CLEANUP.md](REPOSITORY_INTEGRATION_CLEANUP.md) | Runtime integration simplification, test pruning and focused verification |
 | [IMPLEMENTATION_REFERENCE.md](IMPLEMENTATION_REFERENCE.md) | Detailed interface contracts, methodology and workflow interpretation |
-| [LEAN_REPLAY_PRODUCTION.md](LEAN_REPLAY_PRODUCTION.md) | Production integration, focused correctness, learned-checkpoint check and remaining limits |
-| [ADAPTIVE_REPLAY_ALLOCATION.md](ADAPTIVE_REPLAY_ALLOCATION.md) | Scheduling conclusions, lean and broader-search algorithms, and final evidence |
-| [SHARED_DOWNSTREAM_REPLAY.md](SHARED_DOWNSTREAM_REPLAY.md) | Shared-provider production integration, numerical/lifetime checks and physical pool reuse |
+| [NATIVE_EXECUTION_CLEANUP.md](NATIVE_EXECUTION_CLEANUP.md) | Native-only hierarchy execution, fixed replay cleanup and verification |
+| [LATENT_NTP_IMPLEMENTATION.md](LATENT_NTP_IMPLEMENTATION.md) | Optional next-patch regression implementation and focused verification |
+| [LATENT_NTP_ANALYSIS.md](LATENT_NTP_ANALYSIS.md) | Matched patch-age, gate confidence and boundary analyses |
+| [LEAN_REPLAY_PRODUCTION.md](LEAN_REPLAY_PRODUCTION.md) | Historical scheduler integration and learned-checkpoint verification |
+| [ADAPTIVE_REPLAY_ALLOCATION.md](ADAPTIVE_REPLAY_ALLOCATION.md) | Historical scheduling conclusions and CPU/GPU evidence |
+| [SHARED_DOWNSTREAM_REPLAY.md](SHARED_DOWNSTREAM_REPLAY.md) | Historical shared-provider integration and pool verification |
 | [SHARED_POOL_VARIABLE_EMISSIONS.md](SHARED_POOL_VARIABLE_EMISSIONS.md) | Variable-routing shared-pool probe, planner regression and remaining capture-estimation limitation |
 | [CAPTURE_SETUP_MEMORY.md](CAPTURE_SETUP_MEMORY.md) | Capture setup memory, cache trimming and stock-PyTorch NTP reuse measurements |
 | [PYTORCH_215_RUNTIME_CONTROLS.md](PYTORCH_215_RUNTIME_CONTROLS.md) | Historical migration/simplification controls and native runtime candidate measurements |

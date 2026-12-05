@@ -6,7 +6,6 @@ in [experiments/](../README.md).
 | Module | Responsibility |
 | --- | --- |
 | `experiment.py` | Training loop, schedule, checkpoints, utilization telemetry and train/evaluate CLI |
-| `replay_costs.py` | Compatible cost-cache lookup and isolated setup calibration |
 | `config.py` | CLI defaults, canonical saved configuration loading and validation |
 | `model_factory.py` | Construct supported architectures from configuration |
 | `optimizer.py` | Parameter groups, weight decay, learning rates and optimizer steps |

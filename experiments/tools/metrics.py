@@ -55,6 +55,7 @@ class Metrics:
         self.details = details
         self.bytes = self.windows = 0
         self.has_ntp = False
+        self.has_latent = False
         self.prediction_bytes = 0
         self.ceiling_rejected = 0
         self._values = None
@@ -97,6 +98,10 @@ class Metrics:
                     width = max(previous.numel(), histogram.numel())
                     self._histograms[i] = (torch.nn.functional.pad(previous, (0, width - previous.numel())) +
                                            torch.nn.functional.pad(histogram, (0, width - histogram.numel())))
+        if 'latent_ntp_loss' in result:
+            self.has_latent = True
+            pairs = scalar(result['latent_ntp_pairs'])
+            values.extend((scalar(result['latent_ntp_loss']) * pairs, pairs))
         packed = torch.stack(values)
         self._values = packed if self._values is None else self._values + packed
 
@@ -122,6 +127,11 @@ class Metrics:
             metrics["gates"].append(gate)
         if values[3]:
             metrics["executed_routes_per_window"] = values[3] / self.windows
+        if self.has_latent:
+            offset = 4 + 3 * self._gate_count
+            numerator, pairs = values[offset:offset+2]
+            metrics['latent_ntp_loss'] = numerator / pairs if pairs else 0.
+            metrics['latent_ntp_pairs'] = int(pairs)
         if self.has_ntp:
             metrics["ntp_nll"] = values[2] / self.prediction_bytes if self.prediction_bytes else None
         if self._gate_count:

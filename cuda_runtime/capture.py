@@ -1,7 +1,9 @@
 """Model-independent capture with private cotangents and owned input buffers."""
 from contextlib import nullcontext
-import types
+from dataclasses import dataclass
 import torch
+from cuda_runtime.lifetime import OwnedReplay
+from cuda_runtime.staging import BorrowedInputs
 
 # Diagnostics installs its scoped journal here; ordinary capture does no logging.
 _JOURNAL = None
@@ -35,31 +37,6 @@ def capture_forward(function,static,*,dtype=None,warmup=3):
     return graph,output
 
 
-def replay_tensors(replay,parameters=()):
-    """Inventory tensors held by a callable's capture/autograd closures.
-
-    PyTorch's graph backward cotangents can live outside its private pools.
-    Traverse function closures and autograd methods, never modules/globals or
-    tensor grad_fn graphs. Existing references only; no copies or new buffers.
-    """
-    excluded={(p.device,p.untyped_storage().data_ptr()) for p in parameters}
-    pending=[replay];seen=set();tensors={}
-    while pending:
-        value=pending.pop()
-        if id(value) in seen:continue
-        seen.add(id(value))
-        if isinstance(value,torch.Tensor):
-            key=(value.device,value.untyped_storage().data_ptr())
-            if key not in excluded:tensors[key]=value
-        elif isinstance(value,(tuple,list)):pending.extend(value)
-        elif isinstance(value,dict):pending.extend(value.values())
-        elif isinstance(value,types.FunctionType):
-            pending.extend(cell.cell_contents for cell in (value.__closure__ or ()))
-        elif isinstance(value,type) and issubclass(value,torch.autograd.Function):
-            pending.extend(getattr(value,name) for name in ('forward','backward'))
-    return tuple(tensors.values())
-
-
 def staging_sample(value):
     """Own ordinary/gapped layouts; expanded reads use independent dense staging."""
     if any(size > 1 and stride == 0 for size, stride in zip(value.shape, value.stride())):
@@ -70,12 +47,9 @@ def staging_sample(value):
 
 
 def capture_autograd(module, inputs, borrowed=None, resources=(), *,
-                     dtype=torch.bfloat16, pool=None, prepare_capture=prepare_capture,
-                     stream=None, lease=None, enable_annotations=False):
+                     dtype=torch.bfloat16, enable_annotations=False):
     from cuda_runtime.backend_lifetime import install_backend_lifetime_guards
     install_backend_lifetime_guards()
-    from cuda_runtime.lifetime import OwnedReplay
-    from cuda_runtime.staging import BorrowedInputs
     borrowed = borrowed or {}
     journal = _JOURNAL
     if journal is not None:
@@ -86,8 +60,7 @@ def capture_autograd(module, inputs, borrowed=None, resources=(), *,
         if not graph_annotations.is_available():
             raise RuntimeError('CUDA graph kernel annotations requested but unavailable')
         annotation = lambda: graph_annotations.mark_kernels(type(module).__name__)
-    if prepare_capture is not None:
-        prepare_capture()  # Approved boundary, before parameter/sample staging.
+    prepare_capture()  # Before parameter/sample staging.
     named = tuple(module.named_parameters())
     names = tuple(name for name, parameter in named)
     parameters = tuple(parameter for name, parameter in named)
@@ -101,7 +74,7 @@ def capture_autograd(module, inputs, borrowed=None, resources=(), *,
     def function(*values):
         with annotation():
             return torch.func.functional_call(module, dict(zip(names, values[len(inputs):])), values[:len(inputs)])
-    stream = torch.cuda.Stream(device=inputs[0].device) if stream is None else stream
+    stream = torch.cuda.Stream(device=inputs[0].device)
     current = torch.cuda.current_stream(inputs[0].device)
     stream.wait_stream(current)
     # Native helper warmup contracts: source forward and autograd.grad are both
@@ -119,22 +92,13 @@ def capture_autograd(module, inputs, borrowed=None, resources=(), *,
         single = isinstance(value, torch.Tensor)
         del value, outputs, differentiable, grads
     current.wait_stream(stream)
-    warmup_peak_allocated = torch.cuda.max_memory_allocated(inputs[0].device)
-    # Cotangents are outside graph-private scratch. Lease serialization permits
-    # sharing this small equal-contract bank across bucket members, while returned
-    # gradients are cloned before any upstream/native accumulation consumes them.
-    bank_key = (tuple((x.shape, x.stride(), x.dtype, x.device, x.requires_grad) for x in surface),
-                output_meta, participating)
-    bank = {} if lease is None else lease._cotangents
-    if bank_key not in bank:
-        output_grads = tuple(torch.empty(shape, dtype=kind, device=device) if grad else None
-                             for shape, kind, device, grad in output_meta)
-        input_grads = tuple(torch.empty_like(x) if active else None
-                            for x, active in zip(required, participating))
-        bank[bank_key] = output_grads, input_grads
-    output_grads, input_grads = bank[bank_key]
-    if pool is None:
-        pool = torch.cuda.graph_pool_handle()
+    # Private cotangents belong to this capture. Backward clones returned input
+    # gradients before upstream autograd can consume or accumulate them.
+    output_grads = tuple(torch.empty(shape, dtype=kind, device=device) if grad else None
+                         for shape, kind, device, grad in output_meta)
+    input_grads = tuple(torch.empty_like(x) if active else None
+                        for x, active in zip(required, participating))
+    pool = torch.cuda.graph_pool_handle()
     fwd = torch.cuda.CUDAGraph()
     with torch.cuda.graph(fwd, pool=pool, stream=stream, enable_annotations=enable_annotations), torch.enable_grad(), autocast():
         value = function(*surface)
@@ -196,11 +160,50 @@ def capture_autograd(module, inputs, borrowed=None, resources=(), *,
     owned.graphs = (fwd,) if bwd is None else (fwd, bwd)
     owned.module = module
     owned.static_inputs = samples
-    owned.static_tensors = replay_tensors(replay, parameters)
     owned.producers = tuple(binding.owner for binding in borrowed.values())
-    owned.capture_stream = stream
-    owned.capture_memory = dict(warmup_peak_allocated=warmup_peak_allocated)
-    owned.cotangent_key = bank_key
-    if lease is not None:
-        lease.register(owned)
     return owned
+
+
+@dataclass
+class TrainingEntry:
+    owner: OwnedReplay
+    resources: tuple = ()
+    module: object = None
+
+
+@dataclass
+class ForwardEntry:
+    graph: object
+    inputs: tuple
+    output: object
+    resources: tuple = ()
+    module: object = None
+    contract: object = None
+
+    @classmethod
+    def capture(cls, function, inputs, *, static=None, resources=(), module=None,
+                borrowed=None, dtype=None):
+        bindings = borrowed or {}
+        contract = BorrowedInputs.capture(inputs, bindings)
+        if static is None:
+            static = tuple(x.detach() if i in bindings else x.detach().clone()
+                           for i, x in enumerate(inputs))
+        entry = cls(None, tuple(static), None, tuple(resources), module, contract)
+        entry.stage(inputs)
+        entry.graph, entry.output = capture_forward(function, entry.inputs, dtype=dtype)
+        return entry
+
+    def stage(self, inputs):
+        # Check all aliases before the first write.
+        if self.contract is None:
+            raise RuntimeError('replay has no capture-time input contract')
+        self.contract.check(inputs)
+        borrowed = {i for i, _, _ in self.contract.borrowed}
+        for i, (dst, src) in enumerate(zip(self.inputs, inputs)):
+            if i not in borrowed and dst.data_ptr() != src.data_ptr():
+                dst.copy_(src)
+
+    def replay(self, inputs):
+        self.stage(inputs)
+        self.graph.replay()
+        return self.output

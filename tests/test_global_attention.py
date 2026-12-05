@@ -26,7 +26,7 @@ def test_global_causal_formula_and_gradients(position):
 
 def test_no_dense_mask_and_replay_adapter_contract():
     from model.architecture.local_attention import LocalAttention
-    from model.runtime.region_graph import attention_resources
+    from model.runtime.compilation import attention_resources
     m=GlobalAttention(32,2)
     assert not isinstance(m,LocalAttention)
     assert callable(m.prepared_resources)

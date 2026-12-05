@@ -1,7 +1,5 @@
 """Generic replay contracts without architecture or objective dependencies."""
 import gc
-from types import SimpleNamespace
-from model.runtime.execution import shared_pool_eligible
 import weakref
 import pytest
 import torch
@@ -82,7 +80,7 @@ def test_reset_does_not_destroy_resources_needed_by_backward():
     class Resource:pass
     resource=Resource();ref=weakref.ref(resource)
     owner=OwnedReplay(lambda x:x.square(),resources=(resource,))
-    cache=ReplayCache(1);cache.entries['held']=(owner,)
+    cache=ReplayCache();cache.entries['held']=(owner,)
     x=torch.ones(3,requires_grad=True);result=owner(x)
     cache.reset();del owner,resource;gc.collect()
     assert ref() is not None
@@ -114,69 +112,48 @@ def test_capture_staging_preserves_gapped_masks_and_expanded_values():
     assert torch.equal(sample, expanded)
 
 
-@pytest.mark.parametrize('changes,expected', [
-    ({}, True), ({'microbatch_size': 4}, False),
-    ({'epochs': 1, 'drop_book_tails': False}, False),
-    ({'epochs': None, 'drop_book_tails': False}, False),
-    ({'epochs': None, 'drop_book_tails': False, 'within_book': False}, True),
-    ({'epochs': 1, 'drop_book_tails': True, 'within_book': False}, False),
-    ({'cuda_graph_reward': False}, False),
-])
-def test_shared_selection_preserves_configured_batching(changes, expected):
-    values = dict(batch_size=16, microbatch_size=None, epochs=1, drop_book_tails=True,
-                  within_book=True, cuda_graph_reward=True)
-    values.update(changes)
-    config = SimpleNamespace(**values)
-    assert shared_pool_eligible(config) is expected
-    assert vars(config) == values
-
-
-def test_shared_encode_orders_lease_before_upstream_writes():
-    from model.runtime.backbone_graph import AttentionBackboneGraphs
-    events = []
-    lease = SimpleNamespace(idle=lambda: events.append('idle'),handoff=lambda: events.append('handoff'))
-    runtime = SimpleNamespace(shared_downstream=True,downstream=SimpleNamespace(lease=lease),
-        model=SimpleNamespace(training=True),residency=SimpleNamespace(begin_chunk=lambda: events.append('begin')),
-        upstream=lambda tokens: events.append('producer'))
-    AttentionBackboneGraphs.encode(runtime,SimpleNamespace(is_cuda=True))
-    assert events == ['idle','handoff','begin','producer']
-    events.clear()
-    def blocked():
-        raise RuntimeError('live NTP lease')
-    lease.idle = blocked
-    with pytest.raises(RuntimeError,match='live NTP'):
-        AttentionBackboneGraphs.encode(runtime,SimpleNamespace(is_cuda=True))
-    assert events == []
-
-
-def test_native_variable_selection_skips_economics_and_calibration(monkeypatch):
+def test_native_hierarchy_is_default_without_calibration(monkeypatch):
+    import importlib.util
     from experiments.tools.config import normalize_config
-    from experiments.tools.replay_costs import ensure_replay_costs
     from model.runtime.execution import TrainingExecution
     from model.runtime.native_variable import NativeVariableRegions
-    config = normalize_config(dict(output='unused', layers_per_scale=[[1, 1]],
-        native_variable_regions=True, coarse_bucket_size=1024, compile=False,
-        fused_regions=False, replay_costs='does-not-exist.json'))
-    assert config.coarse_bucket_size == 128
-    assert config.compile and config.fused_regions and config.optimize_routes
+    from experiments.tools.model_factory import models
+    from experiments.tools.config import build_parser
+    config=normalize_config(dict(output='unused',layers_per_scale=[[1,1]],width=8,head_dim=4))
+    assert config.compile and config.optimize_routes
     def forbidden(*args, **kwargs):
-        pytest.fail('native variable mode invoked scheduling or calibration')
-    monkeypatch.setattr('experiments.tools.replay_costs.subprocess.run', forbidden)
-    monkeypatch.setattr('cuda_runtime.allocation.ReplayAllocation', forbidden)
-    monkeypatch.setattr('cuda_runtime.residency.ResidencyManager', forbidden)
-    from model.architecture.attention_hierarchy import AttentionHierarchy
-    model = AttentionHierarchy((1,1), dim=8, heads=2)
-    model.optimize_routes = True
-    assert ensure_replay_costs(model, config) is None
-    execution = TrainingExecution(model, None, config)
-    assert isinstance(execution.backbone, NativeVariableRegions)
-    assert not hasattr(execution.backbone, 'allocation')
-    assert not hasattr(execution.backbone, 'residency')
-    for cache in (execution.backbone.upstream.cache, execution.backbone.upstream.preparation_cache,
-                  execution.backbone.layout.cache, execution.backbone.result.cache):
-        assert cache.economic is None and cache.residency is None
-    with pytest.raises(ValueError, match='two-scale'):
-        normalize_config(dict(output='unused', layers_per_scale=[[4]], native_variable_regions=True))
+        pytest.fail('native setup launched a subprocess')
+    monkeypatch.setattr('subprocess.run',forbidden)
+    model=next(iter(models(config, 'cpu').values()))
+    execution=TrainingExecution(model,None,config)
+    assert isinstance(execution.backbone,NativeVariableRegions)
+    assert not hasattr(execution.backbone,'allocation')
+    assert not hasattr(execution.backbone,'residency')
+    reference=normalize_config(dict(vars(config),optimize_routes=False))
+    reference_model=next(iter(models(reference,'cpu').values()))
+    assert TrainingExecution(reference_model,None,reference).backbone is None
+    assert not build_parser().parse_args(['train','--output','unused','--no-optimize-routes']).optimize_routes
+    for name in ('cuda_runtime.allocation','cuda_runtime.residency',
+                 'experiments.tools.replay_costs','model.runtime.shared_downstream'):
+        assert importlib.util.find_spec(name) is None
+
+
+def test_fixed_cache_admission_exact_variants_and_clear():
+    cache=ReplayCache(admission_hits=2)
+    first=('shape',128,'grad');other=('shape',128,'no-grad')
+    assert not cache.observe(first)
+    assert cache.observe(first)
+    began=cache.captured();cache.entries[first]=object();cache.capture_finished(began)
+    cache.accessed(first)
+    assert other not in cache.entries
+    # Capture cooldown is global to this fixed region, not a resident-entry cap.
+    for _ in range(63):
+        assert not cache.observe(other)
+    assert cache.observe(other)
+    began=cache.captured();cache.entries[other]=object();cache.capture_finished(began)
+    assert len(cache.entries)==2 and cache.stats()['captures']==2
+    assert cache.stats()['hits']==1 and cache.stats()['capture_ms']>=0
+    cache.reset();assert not cache.entries
 
 
 @pytest.mark.parametrize('group', [2,3])
@@ -236,3 +213,26 @@ def test_native_variable_bucket_gradients_optimizer_and_rng(group):
     assert torch.equal(actual['actions'][0],expected['actions'][0])
     assert torch.equal(after,torch.get_rng_state())
     runtime.clear()
+
+
+def test_consolidated_runtime_imports_without_forwarding_modules():
+    import ast
+    import importlib
+    from pathlib import Path
+    import pkgutil
+    import cuda_runtime
+    import model.runtime
+    for package in (cuda_runtime, model.runtime):
+        for entry in pkgutil.iter_modules(package.__path__):
+            importlib.import_module(package.__name__ + '.' + entry.name)
+    for name in ('cuda_runtime.regions', 'cuda_runtime.accounting',
+                 'model.runtime.compiled_baseline', 'model.runtime.static_baseline_step',
+                 'model.runtime.region_graph', 'model.runtime.policy_graph',
+                 'model.runtime.compiled_attention', 'model.runtime.fused_regions'):
+        assert importlib.util.find_spec(name) is None
+    for path in Path(cuda_runtime.__file__).parent.glob('*.py'):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom):
+                assert not (node.module or '').startswith('model')
+            if isinstance(node, ast.Import):
+                assert not any(alias.name.startswith('model') for alias in node.names)

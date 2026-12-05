@@ -78,18 +78,6 @@ def _train(config, out, device, resources):
     (out / 'training_filter.json').write_text(json.dumps(dict(
         rule='exclude all-NUL tiled training windows only', excluded_starts=excluded_nul,
         excluded_windows=len(excluded_nul)))+'\n')
-    from copy import copy
-    from experiments.tools.replay_costs import ensure_replay_costs
-    execution_configs = {}
-    for (name, model), layers in zip(instances.items(), config.layers_per_scale):
-        setup = copy(config)
-        setup.layers_per_scale = [layers]
-        setup.replay_costs = ensure_replay_costs(model, setup)
-        execution_configs[name] = setup
-    if len(execution_configs) == 1:
-        config.replay_costs = next(iter(execution_configs.values())).replay_costs
-    save_json(out / 'replay-cost-artifacts.json',
-              {name: setup.replay_costs for name, setup in execution_configs.items()})
     with (out / "config.json").open("x") as file:
         json.dump(vars(config), file, indent=2)
         file.write("\n")
@@ -109,7 +97,7 @@ def _train(config, out, device, resources):
     executions = {}
     for name, model in instances.items():
         model.train()
-        executions[name] = TrainingExecution(model, opts[name], execution_configs[name])
+        executions[name] = TrainingExecution(model, opts[name], config)
         runtime_cleanup.callback(executions[name].close)
     train_starts = list(train_lengths) if train_lengths is not None else None
     loader = None
@@ -193,8 +181,7 @@ def _train(config, out, device, resources):
                 report = dict(step=step, elapsed_seconds=time.perf_counter() - training_started, **learning_rate_metrics(config, lr),
                               models={n: m.summary() for n, m in metrics.items()},
                               replay={n: execution.stats() for n, execution in executions.items() if execution.backbone is not None})
-                if not config.detailed_replay_logging:
-                    report['replay']={n:compact_replay_stats(v) for n,v in report['replay'].items()}
+                report['replay']={n:compact_replay_stats(v) for n,v in report['replay'].items()}
                 elapsed=report['elapsed_seconds']
                 report['mean_step_wall_ms']=1000*(elapsed-previous_log_elapsed)/(step-previous_log_step)
                 report['gpu_utilization']=window_average(gpu_sampler.samples,

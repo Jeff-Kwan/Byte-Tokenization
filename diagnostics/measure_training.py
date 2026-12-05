@@ -1,4 +1,4 @@
-"""Measure training with one model/runtime: timing, replay churn, traces and VRAM.
+"""Measure one training model/runtime: timing, fixed replay, traces and VRAM.
 
 Direct invocation: python -m diagnostics.measure_training --help.
 """
@@ -33,43 +33,24 @@ def timing_summary(measurement):
     before = measurement.get('state_before') or {}
     after = measurement.get('state_after') or {}
     steps = measurement['steps']
-    p0, p1 = before.get('policy') or {}, after.get('policy') or {}
     region_stats = {}
     for name, row in after.get('replay', {}).items():
         if not isinstance(row, dict) or 'captures' not in row:
             continue
         old = before.get('replay', {}).get(name) or {}
         region_stats[name] = {key: row.get(key, 0) - old.get(key, 0)
-            for key in ('calls', 'replays', 'hits', 'compatible_hits', 'captures', 'evictions', 'capture_ms')}
+            for key in ('calls', 'replays', 'hits', 'captures', 'capture_ms')}
         region_stats[name]['resident_shapes'] = row.get('shapes')
-    def row_deltas(field):
-        rows = {}
-        for sign, policy in ((-1, p0), (1, p1)):
-            for row in policy.get(field, ()):
-                metadata = {k: v for k, v in row.items() if k != 'calls'}
-                key = json.dumps(metadata, sort_keys=True)
-                item = rows.setdefault(key, dict(metadata, calls=0))
-                item['calls'] += sign * row['calls']
-        return [row for row in rows.values() if row['calls']]
-    counters = {key: value-p0.get('counts', {}).get(key, 0)
-                for key, value in p1.get('counts', {}).items()}
-    decisions = {key: value-p0.get('policy', {}).get(key, 0)
-                 for key, value in p1.get('policy', {}).items()}
+    n0 = before.get('replay', {}).get('native_calls', {})
+    n1 = after.get('replay', {}).get('native_calls', {})
     return dict(steps=steps, mean_ms=measurement['wall_ms_per_step'],
         median_ms=measurement['stream']['median_ms'], p95_ms=measurement['stream']['p95_ms'],
         gpu_utilization=measurement['gpu_utilization'],
         peak_allocated_GiB=measurement['peak_allocated_bytes']/2**30,
         peak_reserved_GiB=measurement['peak_reserved_bytes']/2**30,
-        regions=region_stats, counters=counters, decisions=decisions,
-        native_calls={key: value-p0.get('native_fallbacks', {}).get(key, 0)
-                      for key, value in p1.get('native_fallbacks', {}).items()},
-        scheduler_cpu_ms_per_step=(p1.get('control_thread_cpu_seconds',0)-p0.get('control_thread_cpu_seconds',0))*1000/steps,
-        scheduler_wall_ms_per_step=(p1.get('control_wall_seconds',0)-p0.get('control_wall_seconds',0))*1000/steps,
-        native_reasons=row_deltas('native_reasons'),
-        role_native_reasons=row_deltas('role_native_reasons'),
-        role_served=row_deltas('role_served'),
-        **{field:{role:count-p0.get(field,{}).get(role,0) for role,count in p1.get(field,{}).items()}
-           for field in ('role_calls','role_native')})
+        regions=region_stats,
+        native_calls={name: count - n0.get(name, 0) for name, count in n1.items()},
+        capacities=after.get('replay', {}).get('capacities', {}))
 
 
 def kernel_class(name):
@@ -129,7 +110,7 @@ def execute(args):
     from experiments.tools.training_telemetry import TrainingTelemetry
     from model.runtime.execution import TrainingExecution
     from diagnostics.training import TrainingProfiler
-    from cuda_runtime.accounting import private_pool_reserved
+    from cuda_runtime.memory_metrics import private_pool_reserved
     from cuda_runtime import memory_metrics
 
     started=time.perf_counter()
@@ -141,19 +122,14 @@ def execute(args):
         raise ValueError('exactly one model specification is required')
     if config.microbatch_size is not None and config.microbatch_size!=config.batch_size:
         raise ValueError('this command measures full-batch execution; smaller microbatches are not supported')
-    total=args.warmup+args.async_steps+args.sync_steps+args.trace_steps+args.fenced_steps+args.final_steps
-    config.replay_costs = str(Path(args.costs or config.replay_costs).resolve()) if (args.costs or config.replay_costs) else None
-    config.replay_horizon = args.scheduler_horizon or config.replay_horizon or config.steps
-    if config.cuda_graph_backbone and not config.native_variable_regions and (not isinstance(config.replay_horizon,int) or config.replay_horizon<=total):
-        raise ValueError('scheduler horizon must extend beyond whole diagnostic')
     report=dict(status='starting',arguments=vars(args),config=vars(config),sources={str(p.relative_to(ROOT)):file_hash(p) for folder in ('model','cuda_runtime','diagnostics')
         for p in (ROOT/folder).rglob('*.py') if not any(x.startswith('.') for x in p.relative_to(ROOT).parts)},
         checkpoint_sha256=file_hash(args.checkpoint) if args.checkpoint else None,config_sha256=file_hash(args.config),
         profile_source_sha256=file_hash(__file__),
-        controls='One configured model and live runtime across all phases; optional checkpoint or seeded initialization. LR0 full forward/backward/AdamW. Saved B/T/G, ceiling/objectives/precision unchanged; all trajectories execute. No training logging/checkpoints/validation. Matched initial RNG/data for async/sync/final; scheduler and optimizer state keep advancing.',
+        controls='One configured model and live runtime across all phases; optional checkpoint or seeded initialization. LR0 full forward/backward/AdamW. Saved B/T/G, ceiling/objectives/precision unchanged; all trajectories execute. No training logging/checkpoints/validation. Matched initial RNG/data for async/sync/final; fixed replay and optimizer state keep advancing.',
         measurement_order=['warmup','asynchronous','per_step_synchronous','component_trace','phase_fenced_diagnostic','final_asynchronous'])
     counter=0; cursor=0; phase='setup'; fenced=False
-    fence_rows=[]; dispatch=[]; losses=[]
+    fence_rows=[]; losses=[]
     memory=[];last=None
 
     class Observer(TrainingTelemetry):
@@ -189,17 +165,14 @@ def execute(args):
         loader=stack.enter_context(PinnedWindowLoader(data,config.batch_size,config.length,'cuda'))
         with meter.region('runtime_setup'):
             optimizer=make_training_optimizer(model,config,lr=0.)
-            execution=TrainingExecution(model,optimizer,config,
-                shared_downstream=False if args.separate_predictors else None)
+            execution=TrainingExecution(model,optimizer,config)
         stack.callback(execution.close)
         graph=execution.backbone
         observer=Observer(output/'ceiling_events.jsonl',model_name=name)
         model.training_observer=observer
         stack.callback(observer.flush)
         report.update(model=name,parameters=sum(p.numel() for p in model.parameters()),
-            torch=torch.__version__,device=torch.cuda.get_device_name(),
-            frozen_costs=json.loads(Path(config.replay_costs).read_text())
-                if graph is not None and not config.native_variable_regions else None)
+            torch=torch.__version__,device=torch.cuda.get_device_name())
 
         torch.manual_seed(config.seed)
         if args.rng_state:
@@ -232,20 +205,9 @@ def execute(args):
             for method in ('result','layout'):
                 value=getattr(graph,method,None)
                 if value is not None:setattr(graph,method,meter.wrap(value,method))
-        if graph is not None and graph.downstream is not None:
-            wrap_method(graph.downstream,'prepare_training','provider_preparation')
-            original_execute=graph.downstream._execute
-            def predictor(key,values,provider,role):
-                mode='native' if provider is None else 'replay'
-                if phase!='warmup':dispatch.append(dict(step=counter,phase=phase,role=role,mode=mode,
-                    requested=key[1],served=key[1] if provider is None else provider[1]))
-                with region(role+'.'+mode):return original_execute(key,values,provider,role)
-            graph.downstream._execute=predictor
-        elif graph is not None:
-            # Separate predictors retain their own production adapters/cache
-            # counters. CallProxy forwards mutable state and ownership unchanged.
+        if graph is not None:
             graph.selected=meter.wrap(graph.selected,'ntp')
-            if graph.reward is not None:graph.reward=meter.wrap(graph.reward,'reward')
+            graph.reward=meter.wrap(graph.reward,'reward')
 
         def backward_ranges(loss):
             handles=[]
@@ -292,9 +254,7 @@ def execute(args):
             return loss
 
         def state():
-            allocation = getattr(graph, 'allocation', None)
-            return dict(replay=graph.stats() if graph is not None else {},
-                        policy=allocation.stats() if allocation is not None else {})
+            return dict(replay=graph.stats() if graph is not None else {})
         def storage_bytes(tensors):
             seen={}
             for t in tensors:
@@ -303,15 +263,13 @@ def execute(args):
             return sum(seen.values())
         def memory_snapshot(label,detail=False):
             torch.cuda.synchronize()
-            residency = getattr(graph, 'residency', None)
-            if residency is not None:residency.prepare_inventory()
             item=dict(label=label,allocated_bytes=torch.cuda.memory_allocated(),reserved_bytes=torch.cuda.memory_reserved(),
                 peak_allocated_bytes=memory_metrics.max_memory_allocated(),peak_reserved_bytes=memory_metrics.max_memory_reserved(),
                 parameter_bytes=storage_bytes(model.parameters()),gradient_bytes=storage_bytes(p.grad for p in model.parameters()),
                 optimizer_state_bytes=storage_bytes(v for s in optimizer.state.values() for v in s.values()),
                 model_buffer_bytes=storage_bytes(model.buffers()),
                 private_pools=[dict(pool=p,bytes=b) for p,b in private_pool_reserved().items()],
-                inventory=residency.inventory if residency is not None else None,replay=state()['replay'])
+                replay=state()['replay'])
             if detail:dump(output/(label+'-allocator-snapshot.json'),torch.cuda.memory_snapshot(include_traces=False))
             memory.append(item)
         def snapshot_rng():return (torch.get_rng_state(),torch.cuda.get_rng_state_all())
@@ -332,21 +290,12 @@ def execute(args):
             print('WINDOW',label,json.dumps(report['windows'][label]['summary']),flush=True)
 
         # Setup is warmed once. Subsequent measures/traces reuse this model,
-        # optimizer, producers, compiler variants, scheduler and resident graphs.
+        # optimizer, producers, compiler variants and fixed graphs.
         phase='warmup'
         last=None
         warm=time.perf_counter()
         for index in range(args.warmup):
             last=step()
-            residency = getattr(graph, 'residency', None)
-            if residency is not None:
-                ready = bool(residency.execution) and all(v[0]=='replay' for v in residency.execution.values())
-            elif graph is not None:
-                stats = graph.stats()
-                ready = all(stats[name].get('replays', 0) > 0 for name in ('upstream', 'layout', 'result'))
-            else:
-                ready = not execution.full_step or execution.static_step is not None
-            if ready:meter.setup.ready(index+1)
         torch.cuda.synchronize()
         meter.setup.finish(warm,args.warmup);meter.phase='idle'
         report['warmup_seconds']=time.perf_counter()-warm
@@ -372,12 +321,10 @@ def execute(args):
         memory_snapshot('final')
         report.update(status='passed',weights_unchanged=all(torch.equal(initial[n],p.detach().cpu()) for n,p in model.named_parameters()),
             finite_losses=bool(torch.isfinite(torch.stack(losses)).all()),
-            memory=memory,dispatch=dispatch,routing=route_rows,telemetry=observer.summary(),
+            memory=memory,routing=route_rows,telemetry=observer.summary(),
             final_replay=state()['replay'],wall_seconds=time.perf_counter()-started)
         if not report['weights_unchanged'] or not report['finite_losses']:raise RuntimeError('LR0 or finiteness control failed')
         dump(output/'report.json',report)
-        dump(output/'native-reasons.json',{name:{field:value['summary'][field]
-            for field in ('native_reasons','role_native_reasons')} for name,value in report['windows'].items()})
         print('DONE',output,flush=True)
     write_summary(report, output/'REPORT.md')
     return report
@@ -388,8 +335,6 @@ def parser():
     p.add_argument('--config',required=True)
     p.add_argument('--checkpoint',help='optional named-model weights; otherwise use the config seed')
     p.add_argument('--output',required=True,help='new output directory')
-    p.add_argument('--costs',help='override saved offline cost artifact')
-    p.add_argument('--scheduler-horizon',type=int,help='continuing training horizon beyond all diagnostic phases')
     p.add_argument('--warmup',type=int,default=200)
     p.add_argument('--steps','--async-steps',dest='async_steps',type=int,default=800)
     p.add_argument('--sync-steps',type=int,default=0)
@@ -397,7 +342,6 @@ def parser():
     p.add_argument('--fenced-steps',type=int,default=0)
     p.add_argument('--final-steps',type=int,default=200)
     p.add_argument('--setup-memory',action='store_true',help='detailed setup cache-release snapshots')
-    p.add_argument('--separate-predictors',action='store_true',help='separate-pool reference; requires compatible costs')
     p.add_argument('--rng-state',help='create or restore initial CPU/CUDA RNG state after runtime setup')
     return p
 
@@ -415,8 +359,8 @@ def write_summary(report, path):
         '| Region | Event ms/step | CPU range ms/step |', '|---|---:|---:|']
     for name,row in report.get('components',{}).get('components',{}).items():
         lines.append(f"| {name} | {row['stream_ms_per_step']:.3f} | {row['cpu_ms_per_step']:.3f} |")
-    lines += ['', 'Detailed counters, native reasons, memory ownership, compiler/capture costs and scoped fences are in `report.json`.',
-        'Async/sync windows restart the same data/RNG stream; scheduler/cache/optimizer state continues.',
+    lines += ['', 'Fixed replay counters, physical memory, compiler/capture costs and scoped fences are in `report.json`.',
+        'Async/sync windows restart the same data/RNG stream; fixed-cache/optimizer state continues.',
         'Nested component times overlap. Memory peaks are device-wide; reserved and allocated bytes must not be summed.',
         'Kernel categories are heuristic. Outside-graph work is not a native-predictor latency benchmark.',
         'LR0 preserves weights; optimizer moments advance. No checkpoint learning/validation is performed.',
@@ -431,16 +375,10 @@ def main(argv=None):
     # Reject configuration errors before initializing CUDA or creating outputs.
     from experiments.tools.config import load_config
     config=load_config(args.config)
-    total=sum(getattr(args,name) for name in ('warmup','async_steps','sync_steps','trace_steps','fenced_steps','final_steps'))
     if len(config.layers_per_scale)!=1:
         p.error('exactly one model specification is required')
     if config.microbatch_size is not None and config.microbatch_size!=config.batch_size:
         p.error('this command measures full-batch execution; smaller microbatches are not supported')
-    horizon=args.scheduler_horizon or config.replay_horizon or config.steps
-    if config.cuda_graph_backbone and not config.native_variable_regions and (not isinstance(horizon,int) or horizon<=total):
-        p.error('supply a continuing scheduler horizon beyond every diagnostic window')
-    if config.cuda_graph_backbone and not config.native_variable_regions and not (args.costs or config.replay_costs):
-        p.error('hierarchy replay requires a compatible offline cost artifact')
     output=Path(args.output).resolve()
     if output.exists():p.error('output directory already exists')
     try:

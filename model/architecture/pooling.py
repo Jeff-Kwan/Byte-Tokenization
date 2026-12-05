@@ -130,7 +130,7 @@ class FlexMeanQueryAttentionPool(MeanQueryAttentionPool):
         if any(x < 16 or x & (x-1) for x in tile):
             raise ValueError("Flex tile dimensions must be powers of two >=16")
         self.tile=tuple(tile)
-        from model.runtime.compiled_attention import CompiledAttention
+        from model.runtime.compilation import CompiledAttention
         self.flex = CompiledAttention()
 
     def _attention(self, query, keys, values, ends):

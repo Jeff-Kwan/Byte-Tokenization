@@ -8,6 +8,14 @@ from experiments.tools.optimizer import DEFAULT_GATE_LR_MULTIPLIER
 
 ROOT = Path(__file__).resolve().parents[2]
 
+RETIRED_EXECUTION_FIELDS = (
+    'cuda_graph_backbone', 'cuda_graph_selected', 'cuda_graph_reward',
+    'native_variable_regions', 'replay_costs', 'replay_horizon', 'coarse_bucket_size',
+    'reward_graph_admission_hits', 'bucket_reward_rows', 'detailed_replay_logging',
+    'reward_cache_policy', 'coarse_graph_cache', 'reward_graph_cache',
+    'reward_graph_cache_gib', 'deduplicate_routes',
+)
+
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -22,26 +30,12 @@ def build_parser():
         command.add_argument("--device", default="auto", choices=["auto", "cuda"])
     training.add_argument("--cuda-graph-train-step", action="store_true", help="capture complete static baseline forward/backward/fused-AdamW step; requires whole-baseline compile and full batches")
     training.add_argument("--compile-whole-baseline", action="store_true", help="compile the complete fixed-shape baseline and byte CE; validation uses the native model")
-    training.add_argument("--cuda-graph-backbone", action=argparse.BooleanOptionalAction, default=None,
-                          help="enable hierarchy encoder/gate and decoder region replay")
-    training.add_argument('--native-variable-regions', action='store_true',
-                          help='compiled native pooling/coarse/fusion/decoder/rewards on 128-token buckets; replay only fixed regions; no scheduler or calibration')
-    training.add_argument("--cuda-graph-selected", action="store_true",
-                          help="replay encoder, policy preparation, selected predictor and joint loss; training always uses selected-route byte NTP")
-    training.add_argument('--replay-costs', help='optional frozen predictor costs JSON; missing/incompatible costs are calibrated and cached at training setup')
-    training.add_argument('--replay-horizon', type=int, help='remaining optimizer-step horizon for economic replay (defaults to training steps)')
     training.add_argument("--cpu-threads", type=int, help="CPU workers after seeded model initialization")
-    training.add_argument("--coarse-bucket-size", type=int, default=128)
-    training.add_argument("--reward-graph-admission-hits", type=int,
-                          help="recent occurrences before reward capture; omitted preserves existing admission policy")
-    training.add_argument("--bucket-reward-rows", action="store_true")
-    training.add_argument("--cuda-graph-reward", action="store_true",
-                          help="forward-only replay of packed no-grad rewards for single-route NTP")
     training.add_argument("--pinned-input", action="store_true",
                           help="stage byte windows through two reusable pinned host/device buffers")
     training.add_argument("--fused-regions", action=argparse.BooleanOptionalAction, default=True, help="compile actual block, pooling and fusion methods")
-    training.add_argument("--optimize-routes", action="store_true",
-                          help="use consolidated exact route metadata for selected-route NTP")
+    training.add_argument("--optimize-routes", action=argparse.BooleanOptionalAction, default=True,
+                          help="use native hierarchy execution with fixed-region replay; disable for the reference path")
     training.add_argument("--retain-checkpoint-steps", type=int, nargs="*", default=[],
                           help="retain diagnostic weight snapshots at these steps")
     training.add_argument("--retain-checkpoint-every", type=int,
@@ -70,8 +64,9 @@ def build_parser():
                                "relative to the coarse stage and readout; requires --gate-lr-multiplier 1")
     training.add_argument("--lambda-gate-confidence", type=float, default=0., help="weight of mean squared policy-logit excess above the bound")
     training.add_argument("--gate-confidence-bound", type=float, default=4., help="absolute policy-logit bound for confidence penalty")
+    training.add_argument("--latent-ntp", choices=['none', 'dense', 'low_rank'], default='none')
+    training.add_argument("--lambda-latent-ntp", type=float, default=.1)
     training.add_argument("--lambda-emit", type=float, default=0., help="weight of per-window squared mean emission probability")
-    training.add_argument("--detailed-replay-logging", action="store_true", help="opt-in full residency/scheduling diagnostics in training logs")
     training.add_argument("--emission-ceiling", type=lambda x: None if x.lower() == 'none' else float(x), default=.5,
                           help="training per-window sampled emission ceiling; 'none' disables")
     training.add_argument("--filter-all-nul-windows", action=argparse.BooleanOptionalAction, default=True,
@@ -132,14 +127,9 @@ def normalize_config(config):
     # The public parser supplies the same defaults as the CLI; no private
     # argparse action inspection or second configuration schema.
     defaults = vars(parser.parse_args([command, '--output', str(values.get('output') or '')]))
-    policy = values.pop('reward_cache_policy', 'bucket')
-    if policy != 'bucket':
-        raise ValueError('only adaptive bucket replay is supported')
-    # Accept old saved configurations without restoring removed dedup behavior.
-    values.pop('deduplicate_routes', None)
-    # Historical configs remain loadable, but retired training quotas must not
-    # override shared residency/headroom planning. Replay has explicit flags.
-    for field in ('coarse_graph_cache', 'reward_graph_cache', 'reward_graph_cache_gib'):
+    # Load historical learned weights/configs using the current native runtime.
+    # Retired execution settings never restore deleted implementations.
+    for field in RETIRED_EXECUTION_FIELDS:
         values.pop(field, None)
     unknown = set(values) - set(defaults)
     if unknown:
@@ -154,14 +144,6 @@ def normalize_config(config):
         result.init_emit_prob = .2 if result.init_emit_prob is None else result.init_emit_prob
         result.routing_decay = 1. if result.routing_decay is None else result.routing_decay
         result.compile = True if result.compile is None else result.compile
-        # Baselines need no hierarchy adapter; gated models require selected replay.
-        if result.cuda_graph_backbone is None:
-            result.cuda_graph_backbone = result.cuda_graph_selected
-        if result.native_variable_regions:
-            # This is an execution mode, not a combination of legacy replay flags.
-            result.cuda_graph_backbone = result.cuda_graph_selected = True
-            result.optimize_routes = result.fused_regions = result.compile = True
-            result.coarse_bucket_size = 128
         if result.scale_widths is not None:
             widths = result.scale_widths
             if result.coarse_width is not None or len(widths) != 2 or widths[0] != result.width or any(len(layers)!=2 for layers in result.layers_per_scale):
@@ -192,6 +174,14 @@ def pg19_config():
 
 
 def validate_training(config):
+    if not math.isfinite(config.lambda_latent_ntp) or config.lambda_latent_ntp < 0:
+        raise ValueError('latent NTP weight must be finite and nonnegative')
+    if config.latent_ntp != 'none':
+        if config.layer_widths or any(len(layers) != 2 for layers in config.layers_per_scale):
+            raise ValueError('latent NTP requires a two-scale hierarchy')
+        width = config.coarse_width or config.width
+        if config.latent_ntp == 'low_rank' and (width < 2 or width % 2):
+            raise ValueError('low-rank latent NTP requires even coarse width')
     if not math.isfinite(config.min_lr) or not 0 <= config.min_lr <= config.lr:
         raise ValueError('min LR must be finite and between zero and peak LR')
     if config.max_grad_norm is not None and (not math.isfinite(config.max_grad_norm) or config.max_grad_norm <= 0):
@@ -204,10 +194,6 @@ def validate_training(config):
     if config.epochs is not None and config.epochs < 1:
         raise ValueError('epochs must be positive')
     hierarchy = any(len(layers)>1 for layers in config.layers_per_scale)
-    if config.native_variable_regions and (config.compile_whole_baseline or config.cuda_graph_train_step):
-        raise ValueError('native-variable-regions cannot use whole-baseline or whole-step capture')
-    if config.native_variable_regions and (not hierarchy or any(len(layers)!=2 for layers in config.layers_per_scale)):
-        raise ValueError('native-variable-regions requires two-scale hierarchy models')
     if hierarchy and config.group_size < 2 and config.lambda_route != 0:
         raise ValueError('group_size must be at least two for learned boundaries')
     if config.log_details_every < 0 or config.loss_tail_steps < 0:
@@ -216,10 +202,6 @@ def validate_training(config):
         raise ValueError('microbatch size must be between 1 and batch size')
     if config.cuda_graph_train_step and (config.microbatch_size is not None or config.max_grad_norm is not None or not config.drop_book_tails or not config.compile_whole_baseline or hierarchy):
         raise ValueError('complete-step replay requires a whole-compiled baseline, full windows/batches, and no microbatching or clipping')
-    if config.cuda_graph_backbone and not config.cuda_graph_selected:
-        raise ValueError('hierarchy replay requires selected-region replay')
-    if config.cuda_graph_selected and not (config.cuda_graph_backbone and config.optimize_routes and hierarchy):
-        raise ValueError('selected replay requires an optimized hierarchy and backbone replay')
     if any(n<1 for n in config.retain_checkpoint_steps) or (config.retain_checkpoint_every is not None and config.retain_checkpoint_every<1):
         raise ValueError('retained checkpoint steps and interval must be positive')
     if config.cpu_threads is not None and config.cpu_threads < 1:

@@ -57,12 +57,15 @@ class AttentionHierarchy(RoutedByteModel):
     sit on both sides of the coarse stage instead of strictly before it.
     """
 
+    coarse_bucket_size = 128
+
     def __init__(self, depths=(2,), dim=64, heads=2, window=128, mlp_ratio=4, *,
                  pooling_factory=FlexMeanQueryAttentionPool,
                  init_emit_prob=.5, routing_decay=.95, lambda_byte=1., lambda_route=1.,
                  coarse_dim=None, emission_ceiling=None,
                  lambda_emit=0., lambda_gate_confidence=0., gate_confidence_bound=4.,
-                 scale_integration=None, post_depth=0, coarse_mixer="swa"):
+                 scale_integration=None, post_depth=0, coarse_mixer="swa",
+                 latent_ntp="none", lambda_latent_ntp=.1):
         super().__init__()
         if emission_ceiling is not None and (not math.isfinite(emission_ceiling) or not 0 < emission_ceiling <= 1):
             raise ValueError("emission ceiling must be in (0,1] or None")
@@ -107,6 +110,16 @@ class AttentionHierarchy(RoutedByteModel):
         self.pool_norms = nn.ModuleList(nn.RMSNorm(scale_dims[i+1], eps=1e-5) for i in range(len(self.gates)))
         self.optimize_routes = False
         self.readout = nn.Linear(dim, 256, bias=False)
+        if latent_ntp not in ('none', 'dense', 'low_rank'):
+            raise ValueError('unknown latent NTP predictor')
+        if not math.isfinite(lambda_latent_ntp) or lambda_latent_ntp < 0:
+            raise ValueError('latent NTP weight must be finite and nonnegative')
+        if latent_ntp != 'none' and len(depths) != 2:
+            raise ValueError('latent NTP requires a two-scale hierarchy')
+        self.lambda_latent_ntp = lambda_latent_ntp
+        if latent_ntp != 'none':
+            from model.objective.latent_ntp import LatentNTP
+            self.latent_predictor = LatentNTP(self.coarse_dim, latent_ntp)
 
     def forward(self, tokens, group_size=2, *, actions=None, ablate_coarse=False, stage_backbone=None,
                 threshold="auto", valid_lengths=None):
@@ -116,7 +129,7 @@ class AttentionHierarchy(RoutedByteModel):
         ``threshold=None`` requests stochastic sampling even in eval mode.
         ``threshold`` emits deterministically where the gate probability reaches
         the threshold, so a single route can be evaluated without sampling.
-        Optimized selected/upstream replay is a joint ``loss.backward()``
+        Optimized fixed-region replay is a joint ``loss.backward()``
         training backend. Only the joint loss remains differentiable; returned
         component losses, logits and probabilities are detached diagnostics.
         Partial-loss or logit-gradient probes should use the ordinary path.
@@ -162,10 +175,11 @@ class AttentionHierarchy(RoutedByteModel):
             return self._hierarchy_result(tokens, fine, policy, intervals, run_stage, ablate_coarse)
         return self._result(fine, tokens, [])
 
-    @staticmethod
-    def coarse_slots(count, byte_length, grid=128):
+    @classmethod
+    def coarse_slots(cls, count, byte_length):
         """Pad causal coarse work without extending past the full-byte grid."""
-        return min((count + grid - 1) // grid * grid, (byte_length + 127) // 128 * 128)
+        grid = cls.coarse_bucket_size
+        return min((count + grid - 1) // grid * grid, (byte_length + grid - 1) // grid * grid)
 
     def encode_policy_level(self, level, tokens):
         """Deterministic byte encoder/gate; sampling is external."""
@@ -183,7 +197,7 @@ class AttentionHierarchy(RoutedByteModel):
             n = intervals.size(2)
             sequence = intervals.flatten(0, 1)
             # Causal right padding bounds compiled shapes to the 128-token grid.
-            slots = self.coarse_slots(n, fine.size(2), getattr(run_stage, "coarse_bucket_size", 128))
+            slots = self.coarse_slots(n, fine.size(2))
             sequence = F.pad(sequence, (0, 0, 0, slots - n))
             coarse = run_stage(1, sequence)[:, :n].unflatten(0, (batch, routes))
         fused = self.merge(fine, coarse, policy[1], ablate)
@@ -191,9 +205,12 @@ class AttentionHierarchy(RoutedByteModel):
             fused = self.post(fused.flatten(0, 1)).unflatten(0, (batch, routes))
         return self._result(fused, tokens, [policy])
 
-    def _packed_route_objective(self, tokens, fine, rows, masks, run_stage, ablate, *, slots=None, prepared=None, identity_rows=False):
-        """Score a packed set of routes, sharing byte projections by window."""
+    def _packed_route_objective(self, tokens, fine, rows, masks, run_stage, ablate, *, slots=None, prepared=None, identity_rows=False, latent=None):
+        """Byte objective, plus optional per-window latent sums/counts on the NTP route."""
         n = int(masks.sum(-1).max()) if slots is None else slots
+        latent = (self.training and torch.is_grad_enabled()) if latent is None else latent
+        latent = latent and hasattr(self, 'latent_predictor')
+        latent_stats = fine.new_zeros((rows.numel(), 2), dtype=torch.float32) if latent else None
         if n:
             ends = interval_offsets(masks[:, None], n)
             pool = self.pooling[0]
@@ -201,13 +218,16 @@ class AttentionHierarchy(RoutedByteModel):
             pooled = (pool(fine, ends, rows=pool_rows) if prepared is None else
                       pool.forward_prepared(prepared, ends, rows=pool_rows))
             pooled = self.pool_norms[0](pooled)
-            padded = self.coarse_slots(n, fine.size(2), getattr(run_stage, "coarse_bucket_size", 128))
+            padded = self.coarse_slots(n, fine.size(2))
             sequence = F.pad(pooled[:, 0], (0, 0, 0, padded - n))
             coarse = run_stage(1, sequence)[:, None, :n]
+            if latent and n >= 2:
+                latent_stats = self.latent_predictor(coarse[:, 0], pooled[:, 0], masks.sum(-1))
         else:
             coarse = fine.new_empty(rows.numel(), 1, 0, self.coarse_dim)
         fused = self.merge(fine if identity_rows else fine.index_select(0, rows), coarse, masks[:, None], ablate)
         if self.post is not None:
             fused = self.post(fused[:, 0])[:, None]
         objective = getattr(self, "_packed_byte_objective", self._byte_objective)
-        return objective(fused, tokens if identity_rows else tokens.index_select(0, rows))
+        output = objective(fused, tokens if identity_rows else tokens.index_select(0, rows))
+        return (*output, latent_stats) if latent else output

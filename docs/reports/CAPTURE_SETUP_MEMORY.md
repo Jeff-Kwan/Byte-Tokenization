@@ -1,5 +1,9 @@
 # Capture setup memory and NTP graph reuse
 
+> Historical implementation: variable-shape replay allocation, shared providers
+> and cost calibration have been retired. Measurements below retain their original
+> execution context. See [the current reference](IMPLEMENTATION_REFERENCE.md).
+
 2026-12-04. Stock PyTorch 2.15.0+cu132, D256, B16/T16384, BF16,
 real PG19 training bytes, seed5678 and LR0 AdamW. Hierarchies use FiLM,
 G3, dedup off and coarse capacity fixed at8192. Baseline is [4] with

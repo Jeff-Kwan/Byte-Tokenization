@@ -39,7 +39,7 @@ import torch
 from cuda_runtime import memory_metrics
 from diagnostics.metrics import CallProxy, NvmlSampler, statistics_ms, window_average
 from diagnostics.setup import SetupMeasurements, compiler_snapshot, compiler_delta
-from cuda_runtime.accounting import private_pool_reserved
+from cuda_runtime.memory_metrics import private_pool_reserved
 
 
 _PREFIX = 'training_component/'
@@ -134,13 +134,12 @@ class TrainingProfiler:
                 torch.cuda.memory_reserved(self.device))
 
     def measure(self, step, *, warmup=None, steps=100, trace_steps=0,
-                trace_path=None, utilization=False, ready=None, state=None):
+                trace_path=None, utilization=False, state=None):
         """One setup, clean timing/VRAM, then optional tracing on the same step.
 
         Enter the profiler before model/data construction to include all setup.
         Without a context it starts just before warmup. A subsequent call defaults
-        to zero warmup and reuses the already prepared callable. ``ready`` is an
-        optional CPU-only predicate evaluated after each setup step. ``state``
+        to zero warmup and reuses the already prepared callable. ``state``
         returns detached CPU metadata (for example replay counters).
         """
         warmup=(20 if self.setup.report is None else 0) if warmup is None else warmup
@@ -155,7 +154,6 @@ class TrainingProfiler:
                 began=time.perf_counter()
                 for index in range(warmup):
                     last=None;last=step()
-                    if ready is not None and ready():self.setup.ready(index+1)
                 torch.cuda.synchronize(self.device)
                 warmup_seconds=time.perf_counter()-began
                 if self.setup.report is None:self.setup.finish(began,warmup)

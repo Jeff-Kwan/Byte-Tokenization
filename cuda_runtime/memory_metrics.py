@@ -1,4 +1,4 @@
-"""Peak-counter ownership shared with occasional residency measurements."""
+"""Preserve allocator reporting peaks across explicit diagnostic segments."""
 import torch
 
 _peaks={}
@@ -37,3 +37,10 @@ def allocator_usage(device):
                 reserved_bytes=torch.cuda.memory_reserved(device),
                 peak_allocated_bytes=peak_allocated,
                 peak_reserved_bytes=peak_reserved)
+
+
+def private_pool_reserved(device=None):
+    """Live reservation counters; unlike snapshots these contain no allocations/traces."""
+    pools = torch.cuda.memory_stats_as_nested_dict(device).get('reserved_bytes_by_private_pools', {})
+    return {tuple(pool): values['all']['current'] for pool, values in pools.items()
+            if tuple(pool) != (0, 0)}

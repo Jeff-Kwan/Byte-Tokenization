@@ -2,16 +2,13 @@ import pytest
 import torch
 
 import model.runtime.routing as routing
-from model.runtime.policy_graph import PolicyLayoutGraphs
+from model.runtime.fixed_regions import PolicyLayoutGraphs
 
 
 def exercise(device):
     class Model:
         training = True
-    runtime = PolicyLayoutGraphs(Model(),max_shapes=3)
-    # This fixture tests each mode's capture, not the production 64-call
-    # cooldown (covered independently by the CPU scheduler controls).
-    runtime.demand.cooldown = 0
+    runtime = PolicyLayoutGraphs(Model())
     native = torch.linspace(-2, 2, 2 * 137, device=device).reshape(2, 1, 137).requires_grad_()
     available = torch.ones(2, 1, 137, dtype=torch.bool, device=device).expand(2, 3, 137)
     expected_layout = getattr(routing.route_layout, '_torchdynamo_orig_callable', routing.route_layout)
@@ -40,12 +37,6 @@ def exercise(device):
             policy[0].sum().backward()
             torch.testing.assert_close(native.grad, torch.full_like(native, 3))
             native.grad = None
-        if device == 'cuda':
-            # Policy hits include the first execution after capture. Both
-            # sampled, known and threshold modes each contribute two hits.
-            assert runtime.hits == 6, runtime.hits
-            assert runtime.cache.captures == 3
-            assert len(runtime.graphs) == 3
     finally:
         runtime.clear()
 
@@ -75,7 +66,7 @@ def test_ceiling_and_layout_keep_original_actions_and_single_layout(monkeypatch,
     expected=(known if mode=='known' else native.detach().expand_as(available).sigmoid()>=.5
               if mode=='threshold' else torch.rand_like(native.expand_as(available))<native.detach().sigmoid())
     after=torch.get_rng_state();torch.set_rng_state(before)
-    out=PolicyLayoutGraphs(Model(),0)(native,available,known if mode=='known' else None,
+    out=PolicyLayoutGraphs(Model())(native,available,known if mode=='known' else None,
                                     .5 if mode=='threshold' else None)
     assert torch.equal(torch.get_rng_state(),after)
     assert len(calls)==1

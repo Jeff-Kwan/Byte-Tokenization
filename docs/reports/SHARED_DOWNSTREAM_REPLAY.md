@@ -1,5 +1,9 @@
 # Shared downstream replay
 
+> Historical implementation: variable-shape replay allocation, shared providers
+> and cost calibration have been retired. Measurements below retain their original
+> execution context. See [the current reference](IMPLEMENTATION_REFERENCE.md).
+
 2026-12-04. The reward-first shared-provider implementation is integrated into the
 maintained CUDA runtime. Dedup-off hierarchy training executes each B-row reward,
 copies its costs, then executes the B-row NTP route. Full forward/backward entries

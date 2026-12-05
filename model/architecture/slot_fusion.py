@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from torch.nn.attention.flex_attention import BlockMask
-from model.runtime.compiled_attention import CompiledAttention
+from model.runtime.compilation import CompiledAttention
 
 
 def _fourway(q,k,v,patch):

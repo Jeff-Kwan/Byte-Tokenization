@@ -57,7 +57,7 @@ def test_fast_ceiling_skips_only_rejected_window_and_matches_gradient(optimized,
 
 
 def test_joint_loss_ceiling_mask_keeps_one_signature_and_matches_gradients():
-    from model.runtime.region_graph import ResultGraphs
+    from model.runtime.fixed_regions import ResultGraphs
     torch.manual_seed(18)
     model=AttentionHierarchy((1,1),dim=8,heads=2,window=4,lambda_emit=.1)
     runtime=ResultGraphs(model)
@@ -80,13 +80,13 @@ def test_joint_loss_ceiling_mask_keeps_one_signature_and_matches_gradients():
         torch.testing.assert_close(out['loss'],loss)
         for actual,ref in zip(grads,expected):torch.testing.assert_close(actual,ref)
         seen.append((out['loss'].detach(),grads))
-    assert len(runtime.cache.allocations)==1
+    assert runtime.cache.stats()['calls']==3
     torch.testing.assert_close(seen[0][0],seen[1][0],rtol=0,atol=0)
     for a,b in zip(seen[0][1],seen[1][1]):torch.testing.assert_close(a,b,rtol=0,atol=0)
 
 
 def test_single_route_joint_loss_keeps_unused_gate_gradient_none():
-    from model.runtime.region_graph import ResultGraphs
+    from model.runtime.fixed_regions import ResultGraphs
     model=AttentionHierarchy((1,1),dim=8,heads=2,window=4,lambda_emit=.1)
     logits=torch.zeros(2,1,8,requires_grad=True)
     selected=torch.ones(2,1,8,requires_grad=True)

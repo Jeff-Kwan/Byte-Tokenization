@@ -1,5 +1,9 @@
 # Adaptive replay allocation: conclusions and algorithms
 
+> Historical implementation: variable-shape replay allocation, shared providers
+> and cost calibration have been retired. Measurements below retain their original
+> execution context. See [the current reference](IMPLEMENTATION_REFERENCE.md).
+
 ## Decision
 
 Production now uses the **lean economic scheduler**. The broader

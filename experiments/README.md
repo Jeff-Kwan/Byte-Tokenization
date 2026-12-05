@@ -21,20 +21,20 @@ and validation machinery lives in [tools/](tools/README.md).
 ```
 
 Queue preparation writes configs and frozen source without launching; use
-`--launch` explicitly. `--wide` prepares the 256D and 128-256-128 comparisons.
+`--launch` explicitly. `--wide` prepares the 256D and 128-256-128 comparisons;
 `--next-study` prepares the eight-run G2 confidence/expansion/depth queue.
-Use `--replay-costs-dir DIRECTORY` to assign offline `RUN-NAME.json` artifacts
-in hierarchy configurations; preparation does not create or measure costs.
-Queue workers continue after a failed run. Hierarchy replay requires compatible
-measured [replay costs](../diagnostics/README.md); training setup reuses matching
-cached costs or prepares them in an isolated worker on a miss.
-`native_variable_regions: true` (`--native-variable-regions`) instead keeps static
-replay and uses 128-token compiled native predictors without costs/calibration.
+Workers continue after a failed run. Hierarchy training uses compiled native
+variable regions and fixed-region replay; baselines retain static full-step replay.
+No calibration or variable-graph scheduling is required.
 
 `data.training_windows` supplies configured book/tail/NUL filtering. Source
-snapshots include `experiments/`, `model/`, `cuda_runtime/` and the diagnostic
-modules required for replay-cost preparation,
-excluding hidden/generated directories.
+snapshots include `experiments/`, `model/` and `cuda_runtime/`, excluding
+hidden/generated directories. Old saved execution fields are discarded by config
+normalization; newly saved configs contain only supported fields.
 
 [Model code](../model/README.md) · [Analysis](../analysis/README.md) ·
 [Diagnostics and profiling](../diagnostics/README.md)
+
+For optional next-patch regression, set `latent_ntp` to `dense` or `low_rank`
+and `lambda_latent_ntp` to its weight (default 0.1). This requires a hierarchy;
+validation remains byte prediction only. See the [method reference](../docs/reports/IMPLEMENTATION_REFERENCE.md#optional-coarse-latent-ntp).

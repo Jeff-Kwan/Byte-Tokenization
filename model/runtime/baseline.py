@@ -1,5 +1,39 @@
-"""One fixed-shape CUDA graph for a complete gate-free baseline AdamW step."""
+"""Whole-baseline compilation and fixed-shape complete AdamW-step replay."""
 import torch
+from torch import nn
+from model.runtime.compilation import attention_resources
+
+
+class BaselineLoss(nn.Module):
+    def __init__(self,model):
+        super().__init__()
+        self.model=model
+
+    def forward(self,tokens):
+        result=self.model(tokens,1)
+        # Keep both outputs differentiable inside AOTAutograd. Detaching a
+        # numerically aliased reporting output here can detach the loss too.
+        return result['loss'],result['byte_loss']
+
+
+class CompiledBaseline(nn.Module):
+    def __init__(self,model,mode="default"):
+        super().__init__()
+        self.loss_model=torch.compile(BaselineLoss(model),fullgraph=True,dynamic=False,mode=mode)
+
+    def forward(self,tokens,group_size=1):
+        loss,byte_loss=self.loss_model(tokens)
+        return dict(loss=loss,byte_loss=byte_loss.detach(),
+                    route_loss=loss.detach().new_zeros(()),
+                    actions=(),probabilities=(),eligible=())
+
+
+def compile_baseline(model,length,mode="default"):
+    if model.gates:
+        raise ValueError('whole-baseline compilation does not accept emission gates')
+    device=next(model.parameters()).device
+    attention_resources([model],length,device)
+    return CompiledBaseline(model,mode)
 
 
 class StaticBaselineStep:
@@ -8,7 +42,6 @@ class StaticBaselineStep:
             raise ValueError('static baseline step requires a gate-free model')
         if not tokens.is_cuda:
             raise ValueError('static training step requires CUDA tokens')
-        from model.runtime.region_graph import attention_resources
         self.attention_resources=attention_resources([model],tokens.size(1),tokens.device)
         self.model,self.compiled,self.optimizer=model,compiled,optimizer
         self.tokens=tokens.detach().clone()

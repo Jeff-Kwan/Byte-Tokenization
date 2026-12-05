@@ -1,31 +1,23 @@
 # CUDA runtime
 
-Model-independent compilation, graph capture, allocation, ownership and memory
-residency. Model adapters live in [model/runtime/](../model/runtime/README.md).
+Model-independent compilation, fixed-shape capture and buffer ownership.
+Model adapters live in [model/runtime/](../model/runtime/README.md).
 
 | Module | Responsibility |
 | --- | --- |
-| `spec.py` | Allocation and retained-resource contracts |
 | `compile.py` | Compile actual module methods with isolated execution contexts |
-| `capture.py` | Differentiable and forward-only capture |
-| `regions.py` | Training/forward entries and retained tensor inventories |
-| `lifetime.py` | Replay ownership, backward completion and overwrite protection |
+| `capture.py` | Differentiable/forward-only capture, captured entries and retained resources |
+| `lifetime.py` | Backward completion, ownership and overwrite protection |
 | `staging.py` | Producer-buffer publication, validated borrowing and binding identity |
-| `cache.py` | Requested demand, compatible serving, explicit native/capture decisions and counters |
-| `replay_policy.py` | Pure-Python `EconomicPolicy` and fixed-region `Demand` admission/LRU |
-| `allocation.py` | Coordinate registered economic regions, bounded reviews and native-choice telemetry |
-| `residency.py` | Shared physical feasibility, complete-step reservations and safe retirement |
-| `estimates.py` | Memory forecasts from contextual observations and allocation features |
-| `accounting.py` | Deduplicate retained storage and private-pool footprints |
-| `memory_metrics.py` | Preserve reporting peaks across measurement resets |
-| `utilization.py` | Host-only NVML sampling for training and diagnostics |
-| `backend_lifetime.py` | Version-checked Inductor benchmark/module ownership guards |
+| `cache.py` | Exact-signature fixed replay admission and counters |
+| `memory_metrics.py` | Allocator usage, peaks and private-pool reservation counters |
+| `utilization.py` | Host-only NVML sampling |
+| `backend_lifetime.py` | Inductor benchmark/module ownership guards |
 
 Use PyTorch 2.15.0+cu132 with `TORCH_CUBLAS_WORKSPACE_CACHE` unset or zero.
-Compiler/backend cache defaults live in [cache/](../cache/README.md).
-Adapters provide callables, capacities and resources to `ReplayAllocation` and
-`ResidencyManager`; `PoolLease` coordinates shared training providers.
+Adapters own capture eligibility, exact signatures and safe completion before
+clearing. Fixed variants remain owned until explicit clear. Variable hierarchy
+regions use compiled native execution.
 
-[Integration, scheduling and lifetime contracts](../docs/reports/IMPLEMENTATION_REFERENCE.md#cuda-runtime-contracts) ·
-[Cost preparation](../diagnostics/README.md) ·
-[Verification and results](../docs/reports/SHARED_DOWNSTREAM_REPLAY.md)
+[Compiler caches](../cache/README.md) ·
+[Contracts](../docs/reports/IMPLEMENTATION_REFERENCE.md#cuda-runtime-contracts)

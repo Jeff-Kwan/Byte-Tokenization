@@ -10,12 +10,12 @@ Byte Tokenization/
 │   ├── architecture/   # Authoritative model computations
 │   ├── objective/      # Training objectives and routed-model behavior
 │   └── runtime/        # Model-specific execution adapters
-├── cuda_runtime/       # Generic compilation, replay and memory management
+├── cuda_runtime/       # Generic compilation, fixed replay and ownership
 ├── experiments/
 │   └── tools/          # Shared training, validation and configuration tools
 ├── configs/            # Maintained experiment presets
 ├── analysis/           # Reusable research probes and generation
-├── diagnostics/        # Training profiling, replay-cost preparation and load tools
+├── diagnostics/        # Training profiling, capture journaling and load tools
 ├── tests/              # Lean correctness controls
 ├── docs/
 │   ├── plans/          # Implementation and investigation plans
@@ -35,11 +35,11 @@ directories (`.venv/`, `.runtime/`) are also ignored.
 | Directory | Purpose |
 | --- | --- |
 | [model/](model/README.md) | Architecture mathematics, objectives and model-specific runtime adapters |
-| [cuda_runtime/](cuda_runtime/README.md) | Generic compilation, capture, scheduling, ownership and residency |
+| [cuda_runtime/](cuda_runtime/README.md) | Generic compilation, fixed capture, staging and ownership |
 | [experiments/](experiments/README.md) | Dataset workflows, launchers, queues and reusable training tools |
 | [configs/](configs/README.md) | Saved architecture/training presets and dataset provenance |
 | [analysis/](analysis/README.md) | Patch-age performance and emission-boundary probes |
-| [diagnostics/](diagnostics/README.md) | Training timing/VRAM, replay costs, capture logging and load stress |
+| [diagnostics/](diagnostics/README.md) | Training timing/VRAM, capture logging and load stress |
 | [docs/](docs/README.md) | User-designated documents, with plans and reports in their subdirectories |
 | [tests/](tests/README.md) | Focused mathematical and execution-contract controls |
 | [tmp/](tmp/README.md) | Temporary scripts, one-off checks and development scratch files |
