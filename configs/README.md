@@ -17,7 +17,7 @@ defaults to G2 and executes every sampled route; baselines use G1.
 | `pg19-128d-fusion-co-modulation.json` | Co-modulation fusion comparison preset |
 | `pg19-128d-fusion-flex.json` | Flex fusion comparison preset |
 | `pg19-128d-fusion-film-confidence.json` | FiLM with confidence penalty |
-| `pg19-comparison-256d-*.json`, `pg19-comparison-128-256-128-*.json` | Ten-run baseline/fusion comparison presets |
+| `pg19-comparison-256d-*.json`, `pg19-comparison-128-256-128-*.json` | Comparison variants; queues reuse the shared baseline presets above |
 | `pg19-256d-bilinear-confidence.json` | 256D bilinear with confidence penalty 0.1 |
 | `pg19-256d-bilinear-2-4-post2.json` | 256D bilinear [2,4]+[2] |
 | `pg19-baseline-256d-8.json` | Eight-layer 256D baseline with four global middle layers |

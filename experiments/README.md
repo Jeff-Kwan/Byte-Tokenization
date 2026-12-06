@@ -26,6 +26,7 @@ Queue preparation writes configs and frozen source without launching; use
 Workers continue after a failed run. Hierarchy training uses compiled native
 variable regions and fixed-region replay; baselines retain static full-step replay.
 No calibration or variable-graph scheduling is required.
+Queue variants reuse the canonical baseline presets rather than duplicate configs.
 
 `data.training_windows` supplies configured book/tail/NUL filtering. Source
 snapshots include `experiments/`, `model/` and `cuda_runtime/`, excluding
@@ -35,7 +36,7 @@ normalization; newly saved configs contain only supported fields.
 [Model code](../model/README.md) · [Analysis](../analysis/README.md) ·
 [Diagnostics and profiling](../diagnostics/README.md)
 
-For optional next-patch regression, set `latent_ntp` to `dense` or `low_rank`
-and `lambda_latent_ntp` to its weight (default 0.1). Set `latent_ntp_target` to
-`next` (default) or `residual` for the regression target. This requires a hierarchy;
-validation remains byte prediction only. See the [method reference](../docs/reports/IMPLEMENTATION_REFERENCE.md#optional-coarse-latent-ntp).
+For optional next-patch regression, set `latent_ntp` to `low_rank` and
+`lambda_latent_ntp` to its weight (default 0.1); `none` disables the objective.
+`latent_ntp_bottleneck` sets the intermediate width, defaulting to half the coarse
+width. Validation remains byte prediction only. See the [method reference](../docs/reports/IMPLEMENTATION_REFERENCE.md#optional-coarse-latent-ntp).

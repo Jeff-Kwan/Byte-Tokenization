@@ -60,15 +60,11 @@ def sample_emission_actions(probability, samples):
 
 
 @torch.no_grad()
-def ceiling_masks(actions,eligible,ceiling,rejected=None, *, mode='skip'):
-    """Pure tensor execution ceiling; preserve original samples for the loss."""
-    if ceiling is None:return actions,rejected
+def ceiling_masks(actions,eligible,ceiling):
+    """Keep the earliest budgeted emissions; score original samples in the loss."""
+    if ceiling is None:return actions
     budget=(eligible.sum(-1)*ceiling).floor()
-    if mode == 'truncate':
-        return actions & (actions.cumsum(-1) <= budget[...,None]),None
-    over=(actions.sum(-1)>budget).any(1)
-    rejected=over if rejected is None else rejected|over
-    return actions & ~rejected[:,None,None],rejected
+    return actions & (actions.cumsum(-1) <= budget[...,None])
 
 
 def interval_offsets(emit, count):
@@ -149,7 +145,7 @@ class RoutedByteModel(nn.Module):
                    for policy in policies)
 
     def _emission_penalty(self, policies):
-        """Per-window probability/softplus penalties, including rejected windows."""
+        """Per-window probability/softplus penalties on the original policy."""
         terms = []
         for logits, _, eligible in policies:
             count = eligible.sum((-2, -1)).clamp_min(1)
@@ -161,7 +157,7 @@ class RoutedByteModel(nn.Module):
                 terms.append(self.lambda_gate_softplus * mean.pow(self.gate_softplus_power).mean())
         return sum(terms)
 
-    def _loss_terms(self, costs, policies, byte_loss=None, *, skip_routing=False, prediction_active=None):
+    def _loss_terms(self, costs, policies, byte_loss=None):
         """Joint objective; reporting stays outside the differentiable region."""
         reported_byte = costs.mean()
         byte = reported_byte if byte_loss is None else byte_loss
@@ -170,34 +166,21 @@ class RoutedByteModel(nn.Module):
         # A single route (deterministic inference) has no peer baseline, so the
         # routing surrogate is skipped rather than computed over one sample.
         if policies and costs.size(1) > 1:
-            if skip_routing:
-                # The caller has proved identical deterministic route rewards
-                # and routing statistics. Preserve connected zero gradients:
-                # AdamW still needs to decay/update existing gate moments.
-                route = sum(logits.sum() * 0 for logits, _, _ in policies)
-            else:
-                route = self._routing_objective(costs, policies if prediction_active is None else
-                                  [(z, a, e & prediction_active[:, None, None]) for z, a, e in policies])
+            route = self._routing_objective(costs, policies)
             total = total + self.lambda_route * route
             if self.lambda_emit or self.lambda_gate_softplus:
                 total = total + self._emission_penalty(policies)
             if getattr(self, "lambda_gate_confidence", 0.):
                 excess = sum(((logits.abs() - self.gate_confidence_bound).relu().square() * eligible).sum()
-                             for logits, _, eligible in (policies if prediction_active is None else
-                                 [(z,a,e & prediction_active[:,None,None]) for z,a,e in policies]))
+                             for logits, _, eligible in policies)
                 opportunities = sum(eligible.sum() for _, _, eligible in policies)
                 total = total + self.lambda_gate_confidence * excess / opportunities.clamp_min(1)
-        if policies and costs.size(1) == 1 and prediction_active is not None:
-            total = total + self._emission_penalty([
-                (z,a,e & ~prediction_active[:,None,None]) for z,a,e in policies])
         return total, route, reported_byte
 
-    def _result(self, features, tokens, policies, byte_objective=None, byte_loss=None,
-                skip_routing=False, prediction_active=None):
+    def _result(self, features, tokens, policies, byte_objective=None, byte_loss=None):
         scores, costs = (getattr(self, '_packed_byte_objective', self._byte_objective)(features, tokens)
                          if byte_objective is None else byte_objective)
-        total, route, reported_byte = self._loss_terms(costs, policies, byte_loss,
-            skip_routing=skip_routing, prediction_active=prediction_active)
+        total, route, reported_byte = self._loss_terms(costs, policies, byte_loss)
         return dict(loss=total, byte_loss=reported_byte,
                     route_loss=route, byte_costs=costs, logits=scores,
                     actions=tuple(action for _, action, _ in policies),

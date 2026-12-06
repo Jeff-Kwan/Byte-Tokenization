@@ -62,18 +62,15 @@ class AttentionHierarchy(RoutedByteModel):
     def __init__(self, depths=(2,), dim=64, heads=2, window=128, mlp_ratio=4, *,
                  pooling_factory=FlexMeanQueryAttentionPool,
                  init_emit_prob=.5, routing_decay=.95, lambda_byte=1., lambda_route=1.,
-                 coarse_dim=None, emission_ceiling=None, emission_ceiling_mode='skip',
+                 coarse_dim=None, emission_ceiling=None,
                  lambda_emit=0., lambda_gate_confidence=0., gate_confidence_bound=4.,
                  lambda_gate_softplus=0., gate_softplus_power=1.,
                  scale_integration=None, post_depth=0, coarse_mixer="swa",
-                 latent_ntp="none", lambda_latent_ntp=.1, latent_ntp_target="next"):
+                 latent_ntp="none", lambda_latent_ntp=.1, latent_ntp_bottleneck=None):
         super().__init__()
         if emission_ceiling is not None and (not math.isfinite(emission_ceiling) or not 0 < emission_ceiling <= 1):
             raise ValueError("emission ceiling must be in (0,1] or None")
         self.emission_ceiling = emission_ceiling
-        if emission_ceiling_mode not in ('skip', 'truncate'):
-            raise ValueError('emission ceiling mode must be skip or truncate')
-        self.emission_ceiling_mode = emission_ceiling_mode
         if not depths or len(depths) > 2 or any(type(n) is not int or n < 1 for n in depths):
             raise ValueError("supply one or two positive scale depths")
         if type(post_depth) is not int or post_depth < 0:
@@ -118,9 +115,7 @@ class AttentionHierarchy(RoutedByteModel):
         self.pool_norms = nn.ModuleList(nn.RMSNorm(scale_dims[i+1], eps=1e-5) for i in range(len(self.gates)))
         self.optimize_routes = False
         self.readout = nn.Linear(dim, 256, bias=False)
-        if latent_ntp_target not in ('next', 'residual'):
-            raise ValueError('latent NTP target must be next or residual')
-        if latent_ntp not in ('none', 'dense', 'low_rank'):
+        if latent_ntp not in ('none', 'low_rank'):
             raise ValueError('unknown latent NTP predictor')
         if not math.isfinite(lambda_latent_ntp) or lambda_latent_ntp < 0:
             raise ValueError('latent NTP weight must be finite and nonnegative')
@@ -129,7 +124,7 @@ class AttentionHierarchy(RoutedByteModel):
         self.lambda_latent_ntp = lambda_latent_ntp
         if latent_ntp != 'none':
             from model.objective.latent_ntp import LatentNTP
-            self.latent_predictor = LatentNTP(self.coarse_dim, latent_ntp, target=latent_ntp_target)
+            self.latent_predictor = LatentNTP(self.coarse_dim, bottleneck=latent_ntp_bottleneck)
 
     def forward(self, tokens, group_size=2, *, actions=None, ablate_coarse=False, stage_backbone=None,
                 threshold="auto", valid_lengths=None):

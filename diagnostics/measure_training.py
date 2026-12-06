@@ -75,7 +75,7 @@ def summarize_trace(path, steps):
     ranges=[e for e in events if e.get('ph')=='X' and e.get('cat')=='user_annotation'
             and e.get('name','').startswith('training_component/')]
     api={e['args']['correlation']:e for e in events if e.get('ph')=='X'
-         and e.get('cat')=='cuda_runtime' and 'correlation' in e.get('args',{})}
+         and e.get('cat') in ('cuda_runtime','cuda_driver') and 'correlation' in e.get('args',{})}
     groups=Counter(); names=defaultdict(lambda:dict(calls=0,ms=0.))
     split=Counter(); regions=Counter(); missing=0
     for e in events:
@@ -88,15 +88,19 @@ def summarize_trace(path, steps):
         mode='unknown' if 'graph id' not in args else 'graph replay' if args['graph id'] else 'outside graphs'
         split[mode]+=ms
         launch=api.get(args.get('correlation'))
-        scopes=[] if launch is None else [x for x in ranges if x['tid']==launch['tid']
-            and x['ts']<=launch['ts']<=x['ts']+x['dur']]
+        enclosing=[] if launch is None else [x for x in ranges
+            if x.get('pid')==launch.get('pid') and x['ts']<=launch['ts']<=x['ts']+x['dur']]
+        scopes=[x for x in enclosing if x['tid']==launch['tid']]
+        if not scopes:
+            # Native autograd workers need not share the caller's thread ID.
+            scopes=[x for x in enclosing if x['name'].endswith('/backward')]
         label=min(scopes,key=lambda x:x['dur'])['name'].split('/',2)[-1] if scopes else 'unattributed'
         regions[label]+=ms
     return dict(kernel_ms_per_step=dict(groups),gpu_kernel_sum_ms_per_step=sum(groups.values()),
         graph_split_ms_per_step=dict(split),exclusive_region_kernel_ms_per_step=dict(regions),
         graph_id_missing_events=missing,
         top_kernels=sorted((dict(name=n,**v) for n,v in names.items()),key=lambda x:-x['ms'])[:30],
-        caveat='Kernel categories describe whole fused kernels. Graph IDs separate replay from ordinary launches, not native-predictor latency. GPU duration sums may overlap across streams; nested event spans and device memory peaks are not exclusive costs.')
+        caveat='Kernel categories describe whole fused kernels. Graph IDs separate replay from ordinary launches, not native-predictor latency. Worker launches without thread-local ranges use the enclosing process backward range. GPU duration sums may overlap across streams; nested event spans and device memory peaks are not exclusive costs.')
 
 
 def execute(args):
@@ -114,14 +118,14 @@ def execute(args):
     from cuda_runtime import memory_metrics
 
     started=time.perf_counter()
-    output=Path(args.output).resolve()
-    output.mkdir(parents=True,exist_ok=False)
-    shutil.copy2(__file__,output/'profile-source.py')
     config=load_config(args.config)
     if len(config.layers_per_scale)!=1:
         raise ValueError('exactly one model specification is required')
     if config.microbatch_size is not None and config.microbatch_size!=config.batch_size:
         raise ValueError('this command measures full-batch execution; smaller microbatches are not supported')
+    output=Path(args.output).resolve()
+    output.mkdir(parents=True,exist_ok=False)
+    shutil.copy2(__file__,output/'profile-source.py')
     report=dict(status='starting',arguments=vars(args),config=vars(config),sources={str(p.relative_to(ROOT)):file_hash(p) for folder in ('model','cuda_runtime','diagnostics')
         for p in (ROOT/folder).rglob('*.py') if not any(x.startswith('.') for x in p.relative_to(ROOT).parts)},
         checkpoint_sha256=file_hash(args.checkpoint) if args.checkpoint else None,config_sha256=file_hash(args.config),
@@ -133,12 +137,12 @@ def execute(args):
     memory=[];last=None
 
     class Observer(TrainingTelemetry):
-        def observe(self, level, counts, eligible, executed, rejected, ceiling):
-            super().observe(level,counts,eligible,executed,rejected,ceiling)
+        def observe(self, level, counts, eligible, executed):
+            super().observe(level,counts,eligible,executed)
             if phase!='warmup':
                 # Already-host routing metadata, no new GPU read/transfer.
                 route_rows.append(dict(step=counter,phase=phase,level=level,counts=counts,
-                                       eligible=eligible,executed=executed,rejected=rejected))
+                                       eligible=eligible,executed=executed))
     route_rows=[]
     with ExitStack() as stack:
         meter=stack.enter_context(TrainingProfiler('cuda',started_at=started,setup_memory=args.setup_memory))
@@ -168,7 +172,7 @@ def execute(args):
             execution=TrainingExecution(model,optimizer,config)
         stack.callback(execution.close)
         graph=execution.backbone
-        observer=Observer(output/'ceiling_events.jsonl',model_name=name,ceiling_mode=config.emission_ceiling_mode)
+        observer=Observer(output/'ceiling_events.jsonl',model_name=name)
         model.training_observer=observer
         stack.callback(observer.flush)
         report.update(model=name,parameters=sum(p.numel() for p in model.parameters()),
@@ -372,13 +376,6 @@ def main(argv=None):
     p=parser();args=p.parse_args(argv)
     if min(args.warmup,args.trace_steps,args.fenced_steps,args.sync_steps,args.final_steps)<0 or args.async_steps<1:
         p.error('measurement steps must be positive; other step counts must be nonnegative')
-    # Reject configuration errors before initializing CUDA or creating outputs.
-    from experiments.tools.config import load_config
-    config=load_config(args.config)
-    if len(config.layers_per_scale)!=1:
-        p.error('exactly one model specification is required')
-    if config.microbatch_size is not None and config.microbatch_size!=config.batch_size:
-        p.error('this command measures full-batch execution; smaller microbatches are not supported')
     output=Path(args.output).resolve()
     if output.exists():p.error('output directory already exists')
     try:

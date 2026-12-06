@@ -49,7 +49,6 @@ def models(config, device):
             lambda_gate_softplus=config.lambda_gate_softplus,
             gate_softplus_power=config.gate_softplus_power,
             emission_ceiling=config.emission_ceiling,
-            emission_ceiling_mode=config.emission_ceiling_mode,
             lambda_gate_confidence=config.lambda_gate_confidence,
             gate_confidence_bound=config.gate_confidence_bound,
             init_emit_prob=config.init_emit_prob,
@@ -58,7 +57,7 @@ def models(config, device):
             routing_decay=config.routing_decay,
             scale_integration=config.scale_integration,
             post_depth=config.post_fine_layers, latent_ntp=config.latent_ntp,
-            lambda_latent_ntp=config.lambda_latent_ntp, latent_ntp_target=config.latent_ntp_target, **extra).to(device)
+            lambda_latent_ntp=config.lambda_latent_ntp, latent_ntp_bottleneck=config.latent_ntp_bottleneck, **extra).to(device)
         if config.scale_integration in ("film", "co-modulation", "slot-flex") and getattr(model, "merge", None) is not None:
             model.merge.use_compile = bool(config.compile)
         if hasattr(model, 'latent_predictor'):

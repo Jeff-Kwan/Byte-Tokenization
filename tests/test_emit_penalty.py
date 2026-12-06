@@ -8,12 +8,13 @@ def objective(logits, eligible):
     model = RoutedByteModel()
     model.lambda_byte = 1.
     model.lambda_route = 0.
+    model.routing_decay = 1.
     model.lambda_emit = .1
     model.lambda_gate_softplus = 0.
     actions = torch.zeros_like(eligible)
     costs = torch.zeros_like(eligible, dtype=logits.dtype)
     return model._result(None, None, [(logits, actions, eligible)],
-                         byte_objective=(None, costs), skip_routing=True)['loss']
+                         byte_objective=(None, costs))['loss']
 
 
 def test_squared_penalty_weights_windows_equally_and_localizes_gradients():
@@ -101,19 +102,18 @@ def test_softplus_penalty_values_gradients_masking_and_replay_region(power):
     eligible[0, :, -1] = False
     eligible[1, :, 1:] = False
     eligible[2] = False
-    active = torch.tensor([False, True, True])
     actions = torch.zeros_like(eligible)
     costs = torch.zeros_like(actions, dtype=z.dtype)
     selected = costs[:, :1].clone().requires_grad_()
-    # Independent window oracle: groups share the same gate predictions. The
-    # rejected first window still receives both emission-suppression penalties.
+    # Independent window oracle: groups share the same gate predictions and
+    # all eligible positions retain every regularizer.
     means = torch.stack((torch.nn.functional.softplus(z[0,0,:3]).mean(),
                          torch.nn.functional.softplus(z[1,0,:1]).mean(), z[2].sum()*0))
     rates = torch.stack((z[0,0,:3].sigmoid().mean(), z[1,0,:1].sigmoid().mean(), z[2].sum()*0))
     expected = (.3*means.pow(power).mean() + .2*rates.square().mean()
-                + .1*(z[1,0,0].abs()-4).relu().square()*2/eligible.sum())
-    region = ResultRegion(m, ((True,False),), True)
-    actual = region(selected, costs, active, z, actions, eligible)
+                + .1*((z.abs()-4).relu().square()*eligible).sum()/eligible.sum())
+    region = ResultRegion(m, ((True,False),))
+    actual = region(selected, costs, z, actions, eligible)
     torch.testing.assert_close(actual, expected)
     gradient = torch.autograd.grad(actual, z, retain_graph=True)[0]
     torch.testing.assert_close(gradient, torch.autograd.grad(expected, z)[0])

@@ -1,36 +1,36 @@
-from argparse import Namespace
-
 import torch
 
 from experiments.tools.experiment import cosine_lr
-from experiments.tools.optimizer import learning_rate_metrics, make_optimizer, set_learning_rate
+from experiments.tools.optimizer import make_optimizer, set_learning_rate
 
 
-def test_gate_learning_rate_default_override_and_cosine():
+def test_shared_learning_rate_and_schedule_include_gate():
     model = torch.nn.Module()
     model.gates = torch.nn.ModuleList([torch.nn.Linear(2, 1)])
     model.backbone = torch.nn.Linear(2, 1)
-    for multiplier in (None, 1.):
-        optimizer = (make_optimizer(model, 3e-4) if multiplier is None else
-                     make_optimizer(model, 3e-4, multiplier))
-        main, gate = optimizer.param_groups[0], optimizer.param_groups[2]
-        assert {id(p) for g in optimizer.param_groups[2:] for p in g['params']} == {id(p) for p in model.gates.parameters()}
-        assert {id(p) for g in optimizer.param_groups[:2] for p in g['params']} == {id(p) for p in model.backbone.parameters()}
-        ratio = .1 if multiplier is None else multiplier
-        for step in (1, 50, 100):
-            lr = cosine_lr(step, 100, 3e-4)
-            set_learning_rate(optimizer, lr)
-            assert main['lr'] == lr
-            assert gate['lr'] == lr * ratio
-            logged = learning_rate_metrics(Namespace(gate_lr_multiplier=ratio), lr)
-            assert logged == dict(lr=main['lr'], gate_lr=gate['lr'])
-        for p in model.parameters():
-            p.data.fill_(1.)
-            p.grad = torch.ones_like(p)
-        set_learning_rate(optimizer, 3e-4)
-        optimizer.step()
-        actual_ratio = (1 - model.gates[0].weight[0, 0]) / (1 - model.backbone.weight[0, 0])
-        torch.testing.assert_close(actual_ratio, torch.tensor(ratio), atol=1e-3, rtol=0)
+    optimizer = make_optimizer(model, 3e-4, weight_decay=.1)
+    assert len(optimizer.param_groups) == 2
+    assert all('lr_multiplier' not in group for group in optimizer.param_groups)
+    assert {id(p) for group in optimizer.param_groups for p in group['params']} == {id(p) for p in model.parameters()}
+    for step in (1, 50, 100):
+        lr = cosine_lr(step, 100, 3e-4)
+        set_learning_rate(optimizer, lr)
+        assert all(group['lr'] == lr for group in optimizer.param_groups)
+    for p in model.parameters():
+        p.data.fill_(1.)
+        p.grad = torch.ones_like(p)
+    set_learning_rate(optimizer, 3e-4)
+    optimizer.step()
+    torch.testing.assert_close(model.gates[0].weight, model.backbone.weight, atol=0, rtol=0)
+    torch.testing.assert_close(model.gates[0].bias, model.backbone.bias, atol=0, rtol=0)
+    # Full-step capture changes LR storage to tensors; scheduling preserves it.
+    for group in optimizer.param_groups:
+        group['lr'] = torch.tensor(group['lr'])
+    rates = [group['lr'] for group in optimizer.param_groups]
+    set_learning_rate(optimizer, 1e-4)
+    for group, value in zip(optimizer.param_groups, rates):
+        assert group['lr'] is value
+        torch.testing.assert_close(value, torch.tensor(1e-4))
 
 
 def test_cosine_floor_and_configurable_weight_decay():

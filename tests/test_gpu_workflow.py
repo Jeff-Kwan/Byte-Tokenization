@@ -58,8 +58,8 @@ def workflow(tmp_path_factory):
     config.batch_size=config.group_size=2
     config.attention_window=32
     config.lambda_gate_confidence=.1
-    config.latent_ntp='dense'
-    config.latent_ntp_target='residual'
+    config.latent_ntp='low_rank'
+    config.latent_ntp_bottleneck=8
     config.lambda_latent_ntp=.1
     config=normalize_config(config)
     fast=next(iter(models(config,'cuda').values()))
@@ -90,27 +90,20 @@ def workflow(tmp_path_factory):
     one=torch.zeros_like(base);one[:,:,-2]=True
     mixed=base.clone();mixed[1]=True
     cases=[('warm',base)]*6+[('larger',larger),('revisit',base),('one',one),
-        ('off',torch.zeros_like(base)),('mixed',mixed),('rejected',torch.ones_like(base)),('revisit',base)]
+        ('off',torch.zeros_like(base)),('mixed',mixed),('dense',torch.ones_like(base)),('revisit',base)]
     cases += [('capped',torch.ones_like(base))]*3+[('capped-zero',torch.ones_like(base))]
     capacities={'selected':set(),'reward':set()};order=[]
     # Observe existing host capacity metadata only, without extra GPU transfers.
     original_predict=adapter._predict
     def predict(role,*args,**kwargs):
         count=args[6]
-        if fast.emission_ceiling_mode=='truncate':
-            require(count<=int(config.length*fast.emission_ceiling),'uncapped predictor capacity request')
+        require(count<=int(config.length*fast.emission_ceiling),'uncapped predictor capacity request')
         capacities[role].add(fast.coarse_slots(count,config.length))
         order.append(role)
         return original_predict(role,*args,**kwargs)
     adapter._predict=predict
     try:
         for step,(name,masks) in enumerate(cases,1):
-            if name=='capped' and fast.emission_ceiling_mode=='skip':
-                # Completed prior backward: capture the new policy transform
-                # without spending 64 model steps just to expire its cooldown.
-                adapter.layout.clear()
-            fast.emission_ceiling_mode=reference.emission_ceiling_mode=('truncate' if name.startswith('capped') else 'skip')
-            tracker.ceiling_mode=fast.emission_ceiling_mode
             fast.emission_ceiling=reference.emission_ceiling=(.001 if name=='capped-zero' else .5)
             fast.load_state_dict(reference.state_dict())
             opts[1].load_state_dict(copy.deepcopy(opts[0].state_dict()))
@@ -128,13 +121,12 @@ def workflow(tmp_path_factory):
                 close('outputs',f'{step}/{name}/{key}',actual[key],expected[key],atol=.02,rtol=.02)
             close('latent',f'{step}/{name}/pairs',actual['latent_ntp_pairs'],expected['latent_ntp_pairs'],atol=0.,rtol=0.)
             check('routing',f'{step}/{name}/actions',lambda:require(torch.equal(actual['actions'][0],masks),'actions changed'))
-            active=1 if name=='mixed' else 0 if name=='rejected' else 2
-            check('routing',f'{step}/{name}/ceiling',lambda:require(actual['prediction_windows']==active,'incorrect active windows'))
-            check('routing',f'{step}/{name}/order',lambda:require(order==(['selected','reward'] if active else []),f'incorrect native order {order}'))
+            check('routing',f'{step}/{name}/routes',lambda:require(actual['executed_routes']==4,'a window was dropped'))
+            check('routing',f'{step}/{name}/order',lambda:require(order==['selected','reward'],f'incorrect native order {order}'))
             if name in ('off','capped-zero'):
                 for module in (fast.pooling,fast.stages[1]):
                     check('gradients',f'{name}/unused coarse',lambda module=module:require(all(p.grad is None for p in module.parameters()),'unused coarse parameters acquired gradients'))
-            if name in ('off','one','rejected','capped-zero'):
+            if name in ('off','one','capped-zero'):
                 check('latent',name+'/unused predictor',lambda:require(all(p.grad is None for p in fast.latent_predictor.parameters()),'predictor grad=None changed'))
             else:
                 check('latent',name+'/predictor used',lambda:require(any(p.grad is not None for p in fast.latent_predictor.parameters()),'predictor did not train'))
@@ -162,9 +154,7 @@ def workflow(tmp_path_factory):
         for role in capacities:
             check('replay',role+'/128-token capacities',lambda role=role:require({0,128,256}<=capacities[role],str(capacities[role])))
         check('replay','native default',lambda:require(stats['backend']=='native-variable' and not hasattr(adapter,'allocation') and not hasattr(adapter,'residency'),'retired scheduler instantiated'))
-        check('routing','ceiling telemetry',lambda:require(tracker.summary()['windows_skipped']==3,'expected one mixed and two fully rejected windows'))
-        check('routing','capped telemetry',lambda:require(tracker.summary()['windows_capped']==8 and tracker.summary()['emissions_removed']>0,'capped windows were skipped or not observed'))
-        check('replay','truncation replay',lambda:require(any(key[-1]=='truncate' for key in adapter.layout.graphs),'truncation policy never captured'))
+        check('routing','capped telemetry',lambda:require(tracker.summary()['windows_capped']==11 and tracker.summary()['emissions_removed']>0,'capped windows not observed'))
         metrics['gradients']=dict(worst_relative_by_module=dict(worst_gradient))
         metrics['native_capacities']={k:sorted(v) for k,v in capacities.items()}
         check('replay','whole downstream compiled',lambda:require(bool(adapter.region.compiler.variants),'downstream compiler unused'))
@@ -234,7 +224,7 @@ def native_cuda_controls(check,close,require,metrics):
     for _ in range(2):
         opts[0].zero_grad(set_to_none=True)
         with torch.autocast('cuda',dtype=torch.bfloat16):expected=native(x)['loss']
-        expected.backward();opts[0].step();actual=replay(x)['loss']
+        expected.backward();torch.nn.utils.clip_grad_norm_(native.parameters(),1.0);opts[0].step();actual=replay(x)['loss']
         close('native_cuda','static step loss',actual,expected,rtol=0.,atol=0.)
         for p,q in zip(native.parameters(),fast.parameters()):
             close('native_cuda','static step update',p,q,rtol=0.,atol=0.)

@@ -34,6 +34,23 @@ def test_source_freeze_excludes_hidden_backups_and_non_training_tools(tmp_path,m
     assert set(frozen['files'])=={'model/current.py'}
 
 
+def test_queue_continues_after_setup_and_launch_failures(tmp_path,monkeypatch):
+    runs=[dict(name=str(i),output=str(tmp_path/str(i)),config=str(i)) for i in range(3)]
+    old=tmp_path/'0';old.mkdir();(old/'console.log').write_text('preserve this run')
+    manifest=tmp_path/'manifest.json';manifest.write_text(json.dumps(dict(runs=runs)))
+    calls=[]
+    def run(command,**kwargs):
+        calls.append(command[-1])
+        if command[-1]=='1':raise OSError('worker unavailable')
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr('experiments.pg19_queue.subprocess.run',run)
+    queue(manifest)
+    result=json.loads((tmp_path/'complete.json').read_text())['runs']
+    assert [r['status'] for r in result]==['failed','failed','completed']
+    assert calls==['1','2'] and (old/'console.log').read_text()=='preserve this run'
+    assert all(r['error'] for r in result[:2])
+
+
 def test_training_defaults_and_presets_use_g2_without_dedup():
     from pathlib import Path
     from experiments.tools.config import build_parser, load_config

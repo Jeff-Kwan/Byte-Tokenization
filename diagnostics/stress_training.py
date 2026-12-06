@@ -69,15 +69,10 @@ def main():
             loader = resources.enter_context(PinnedWindowLoader(data, c.batch_size, c.length, 'cuda'))
             generator = torch.Generator(device='cuda').manual_seed(c.seed+17)
             uniforms = torch.rand(c.batch_size, c.group_size, c.length, device='cuda', generator=generator)
-            cap = None
-            if c.emission_ceiling is not None:
-                cap = uniforms.argsort(-1).argsort(-1) < int(c.length*c.emission_ceiling)
             meter = TrainingProfiler('cuda')
             def step(probability):
                 tokens = loader.load(starts)
                 masks = uniforms < probability
-                if cap is not None:
-                    masks = masks & cap
                 optimizer.zero_grad(set_to_none=True)
                 with torch.autocast('cuda', dtype=torch.bfloat16):
                     result = execution(tokens, actions=(masks,))

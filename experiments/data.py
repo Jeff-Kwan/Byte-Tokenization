@@ -65,7 +65,7 @@ def training_batches(config, stream, rng, starts=None):
         return
     if starts is None:
         starts = np.arange(0, len(stream), config.length)
-    batches_per_pass = (len(starts) // config.batch_size if getattr(config, "drop_book_tails", False)
+    batches_per_pass = (len(starts) // config.batch_size if config.drop_book_tails
                         else math.ceil(len(starts) / config.batch_size))
     if not batches_per_pass:
         raise ValueError("no complete training batch available")
@@ -74,7 +74,7 @@ def training_batches(config, stream, rng, starts=None):
     for _ in range(passes):
         order = rng.permutation(starts)
         stop = len(order)
-        if getattr(config, "drop_book_tails", False):
+        if config.drop_book_tails:
             stop -= stop % config.batch_size
         for i in range(0, stop, config.batch_size):
             yield order[i:i + config.batch_size].tolist()

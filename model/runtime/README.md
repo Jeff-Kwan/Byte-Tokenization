@@ -6,7 +6,7 @@ Model-specific adapters for [cuda_runtime/](../../cuda_runtime/README.md).
 | --- | --- |
 | `execution.py` | Shared training/profiling execution selection and lifecycle |
 | `native_variable.py` | Combined native downstream compilation, shared fine preparation and fixed-region replay |
-| `routed_execution.py` | Route metadata, selected NTP, packed rewards and skip/truncate ceiling routing |
+| `routed_execution.py` | Route metadata, selected NTP, packed rewards and truncation ceiling routing |
 | `fixed_regions.py` | Separate encoder/gate, pooling preparation, policy/layout and joint-loss replay regions |
 | `baseline.py` | Whole-baseline compilation and fixed forward/backward/AdamW replay |
 | `compilation.py` | Flex Attention dispatch, actual-method compilation setup and attention-resource preparation |

@@ -93,7 +93,7 @@ class MeanQueryAttentionPool(nn.Module):
         return self.key(normalized), self.value(normalized), self.mean.prepare(hidden)[0]
 
     def prepare(self, hidden):
-        if getattr(self, 'compile_preparation', False) and hidden.is_cuda:
+        if self.compile_preparation and hidden.is_cuda:
             return self._prepare_compiler(self, hidden)
         return self._prepare(hidden)
 

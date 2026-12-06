@@ -50,9 +50,6 @@ class UpstreamGraphs:
         self.graphs=self.cache.entries;self.preparation_graphs=self.preparation_cache.entries
         self.sources=OutputRegistry()
 
-    def borrowed(self,inputs):
-        return self.sources.borrow(inputs)
-
     def _eligible(self,value):
         return (self.model.training and torch.is_grad_enabled() and value.is_cuda
                 and torch.is_autocast_enabled('cuda') and torch.get_autocast_dtype('cuda')==torch.bfloat16)
@@ -76,7 +73,7 @@ class UpstreamGraphs:
         return fine,logits,None
 
     def prepare(self,fine):
-        borrowed=self.borrowed((fine,))
+        borrowed=self.sources.borrow((fine,))
         key=(fine.device,fine.dtype,fine.shape,fine.stride(),fine.requires_grad,binding_key(borrowed) if borrowed else None)
         seen=self.preparation_cache.observe(key);eligible=self._eligible(fine)
         if eligible and key not in self.preparation_graphs and seen:
@@ -104,29 +101,27 @@ class UpstreamGraphs:
 
 class ResultRegion(torch.nn.Module):
     """Only the joint loss is an autograd output; diagnostics use side buffers."""
-    def __init__(self, model, sharing, skip_routing, use_active=True):
+    def __init__(self, model, sharing):
         super().__init__()
         # Only configuration and parameter-free model methods are used here.
         # Avoid passing every backbone parameter as an unused capture input.
         object.__setattr__(self, 'model', model)
-        self.sharing, self.skip_routing = sharing, skip_routing
-        self.use_active=use_active
+        self.sharing = sharing
 
-    def forward(self, selected_costs, costs, prediction_active, *values):
+    def forward(self, selected_costs, costs, *values):
         policies = [tuple(values[i:i+3]) for i in range(0, len(values), 3)]
         policies = [(logits.expand_as(actions) if flags[0] else logits, actions,
                      eligible.expand_as(actions) if flags[1] else eligible)
                     for (logits, actions, eligible), flags in zip(policies, self.sharing)]
         ntp_loss = selected_costs.mean()
-        loss,route_loss,byte_loss=self.model._loss_terms(costs.detach(),policies,ntp_loss,
-            skip_routing=self.skip_routing,prediction_active=prediction_active if self.use_active else None)
+        loss,route_loss,byte_loss=self.model._loss_terms(costs.detach(),policies,ntp_loss)
         probabilities=tuple(self.model.policy_probability(z.detach())*eligible for z,_,eligible in policies)
         self.diagnostics=tuple(value.detach() for value in (byte_loss,route_loss,ntp_loss,*probabilities))
         return loss
 
 
 class ResultGraphs:
-    """Exact-signature joint-loss replay, including ceiling semantic variants.
+    """Exact-signature joint-loss replay.
 
     Selected-route byte costs keep their gradient. Only the joint ``loss`` is
     differentiable in this optimized training path; component losses, logits,
@@ -141,28 +136,23 @@ class ResultGraphs:
         self.graphs = {}
         self.cache=ReplayCache(entries=self.graphs)
 
-    def __call__(self, scores, selected_costs, costs, policies, skip_routing,*,prediction_active=None):
+    def __call__(self, scores, selected_costs, costs, policies):
         compact, sharing = [], []
         for logits, actions, eligible in policies:
             flags = (logits.stride(1) == 0, eligible.stride(1) == 0)
             sharing.append(flags)
             compact.extend((logits[:, :1] if flags[0] else logits, actions,
                             eligible[:, :1] if flags[1] else eligible))
-        # G1 has no policy loss: absent activity must keep gate grad=None.
-        # For grouped training every ceiling state uses the same mask signature.
-        use_active=costs.size(1)>1 or prediction_active is not None
-        if prediction_active is None:
-            prediction_active=torch.ones(costs.size(0),dtype=torch.bool,device=costs.device)
-        inputs = (selected_costs, costs.detach(),prediction_active, *compact)
+        inputs = (selected_costs, costs.detach(), *compact)
         key = (tuple((x.device, x.dtype, x.shape, x.stride(), x.requires_grad) for x in inputs),
-               tuple(sharing), skip_routing,use_active)
+               tuple(sharing))
         seen=self.cache.observe(key)
         eligible = (self.model.training and torch.is_grad_enabled() and selected_costs.is_cuda
                     and torch.is_autocast_enabled('cuda')
                     and torch.get_autocast_dtype('cuda') == torch.bfloat16)
-        if eligible and key is not None and key not in self.graphs and seen:
+        if eligible and key not in self.graphs and seen:
             began=self.cache.captured()
-            region = ResultRegion(self.model, tuple(sharing), skip_routing,use_active)
+            region = ResultRegion(self.model, tuple(sharing))
             self.graphs[key] = TrainingEntry(capture_region(region, inputs), module=region)
             self.cache.capture_finished(began)
         if eligible and key in self.graphs:
@@ -171,7 +161,7 @@ class ResultGraphs:
             replay, region = entry.owner, entry.module
             loss = replay(*inputs)
         else:
-            region = ResultRegion(self.model, tuple(sharing), skip_routing,use_active)
+            region = ResultRegion(self.model, tuple(sharing))
             loss = region(*inputs)
         byte_loss, route_loss, ntp_loss, *probabilities = region.diagnostics
         return dict(loss=loss, byte_loss=byte_loss,  route_loss=route_loss,
@@ -190,11 +180,9 @@ class ResultGraphs:
 
 class PolicyLayoutResult(NamedTuple):
     policy: tuple
-    first: torch.Tensor
     compact: torch.Tensor
     metadata: torch.Tensor
     execution_masks: torch.Tensor
-    rejected: object
 
 
 class PolicyLayoutGraphs:
@@ -219,7 +207,6 @@ class PolicyLayoutGraphs:
         enabled = self.model.training and torch.is_grad_enabled() and native_logits.is_cuda
         ceiling=(getattr(self.model,'emission_ceiling',None)
                  if self.model.training and torch.is_grad_enabled() else None)
-        ceiling_mode=getattr(self.model,'emission_ceiling_mode','skip')
         mode = 'known' if known is not None else ('sampled' if threshold is None else 'threshold')
         # Use precisely the original rand_like shape/strides, dtype and RNG
         # consumption. Repeated capture warmups use this same tensor.
@@ -229,7 +216,7 @@ class PolicyLayoutGraphs:
                       known if mode == 'known' else native_logits.new_empty(0))
             inputs = (native_logits.detach(), available, source)
             key = (tuple((x.device, x.dtype, x.shape, x.stride()) for x in inputs),
-                   mode, threshold,ceiling,ceiling_mode)
+                   mode, threshold,ceiling)
 
             def operation(native, valid, samples):
                 expanded = native.float().expand_as(valid)
@@ -242,9 +229,9 @@ class PolicyLayoutGraphs:
                 else:
                     masks = probability >= threshold
                 masks = masks & valid
-                execution_masks,rejected=ceiling_masks(masks,valid,ceiling,mode=ceiling_mode)
-                first, compact, metadata = route_layout(execution_masks)
-                return masks, first, compact, metadata,execution_masks,rejected
+                execution_masks=ceiling_masks(masks,valid,ceiling)
+                compact, metadata = route_layout(execution_masks)
+                return masks, compact, metadata,execution_masks
 
             seen=self.cache.observe(key)
             if enabled and key not in self.graphs and seen:
@@ -255,14 +242,11 @@ class PolicyLayoutGraphs:
             if enabled and key in self.graphs:
                 self.cache.accessed(key)
                 outputs = self.graphs[key].replay(inputs)
-                masks, first, compact, metadata,execution_masks,rejected = outputs
+                masks, compact, metadata,execution_masks = outputs
             else:
-                masks, first, compact, metadata,execution_masks,rejected = operation(*inputs)
+                masks, compact, metadata,execution_masks = operation(*inputs)
         policy = (native_logits.float().expand_as(available), masks, available)
-        return PolicyLayoutResult(policy,first,compact,metadata,execution_masks,rejected)
-
-    @property
-    def hits(self):return self.cache.hits
+        return PolicyLayoutResult(policy,compact,metadata,execution_masks)
 
     def stats(self):
         return self.cache.stats()

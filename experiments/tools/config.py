@@ -4,7 +4,6 @@ import json
 import math
 from pathlib import Path
 from model.architecture.pooling import POOLING_METHODS
-from experiments.tools.optimizer import DEFAULT_GATE_LR_MULTIPLIER
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -42,8 +41,6 @@ def build_parser():
                           help="retain diagnostic weight snapshots every N steps (default disabled)")
     training.add_argument("--scale-integration", choices=["film", "co-modulation", "slot-flex"], default=None,
                           help="coarse-to-fine integration (default film)")
-    training.add_argument('--scale-widths',type=int,nargs='+',help='channel widths from fine to coarsest')
-    training.add_argument('--stage-mixers',nargs='+',choices=['swa','global-rope'],help='coarse-stage mixer list (one entry for the two-scale hierarchy)')
     training.add_argument("--coarse-mixer", choices=["swa", "global-rope"], default="swa",
                           help="coarse-stage mixer: existing SWA or global Flash SDPA with coarse-index RoPE")
     training.add_argument("--coarse-width", type=int, help="coarse channel width for a two-scale hierarchy; fine/post width follows --width")
@@ -54,32 +51,22 @@ def build_parser():
                           help="byte-resolution blocks applied after coarse-to-fine fusion (default 0)")
     training.add_argument("--mlp-ratio", type=int, default=4)
     training.add_argument("--max-grad-norm", type=float, default=None,
-                          help="clip global model gradient L2 norm before each optimizer step (default disabled)")
-    training.add_argument("--gate-output-weight-decay", type=float, default=None,
-                          help="override AdamW decay for each gate's final projection weight only (default 0.01)")
-    training.add_argument("--gate-lr-multiplier", type=float, default=DEFAULT_GATE_LR_MULTIPLIER,
-                          help="emission-gate learning rate relative to the model (default 0.1), including cosine decay")
-    training.add_argument("--tokenizer-lr-multiplier", type=float,
-                          help="learning rate for the whole fine tokenizer (embedding, fine stage, gate, pooling, fusion) "
-                               "relative to the coarse stage and readout; requires --gate-lr-multiplier 1")
+                          help="optional stricter gradient limit; the fixed global norm cap of 1.0 always applies")
     training.add_argument("--lambda-gate-confidence", type=float, default=0., help="weight of mean squared policy-logit excess above the bound")
     training.add_argument("--gate-confidence-bound", type=float, default=4., help="absolute policy-logit bound for confidence penalty")
     training.add_argument("--lambda-gate-softplus", type=float, default=0.,
                           help="weight of per-window mean softplus(logits) raised to gate-softplus-power")
     training.add_argument("--gate-softplus-power", type=float, default=1., help="softplus penalty exponent k (at least 1)")
-    training.add_argument("--latent-ntp", choices=['none', 'dense', 'low_rank'], default='none')
-    training.add_argument("--latent-ntp-target", choices=['next', 'residual'], default='next',
-                          help="predict the next normalized pooled patch or its change from the current patch")
+    training.add_argument("--latent-ntp", choices=['none', 'low_rank'], default='none',
+                          help="optional low-rank next normalized pooled-state prediction")
+    training.add_argument("--latent-ntp-bottleneck", type=int,
+                          help="latent predictor bottleneck width (default half the coarse width)")
     training.add_argument("--lambda-latent-ntp", type=float, default=.1)
     training.add_argument("--lambda-emit", type=float, default=0., help="weight of per-window squared mean emission probability")
     training.add_argument("--emission-ceiling", type=lambda x: None if x.lower() == 'none' else float(x), default=.5,
                           help="training per-window sampled emission ceiling; 'none' disables")
-    training.add_argument("--emission-ceiling-mode", choices=['skip', 'truncate'], default='skip',
-                          help="skip over-budget window groups or keep each route's earliest budgeted emissions")
     training.add_argument("--filter-all-nul-windows", action=argparse.BooleanOptionalAction, default=True,
                           help="exclude all-NUL tiled within-book training windows")
-    training.add_argument("--lambda-emit-levels", type=float, nargs="+", default=None,
-                          help="per-emission-scale weights, fine to coarse; overrides --lambda-emit")
     training.add_argument("--init-emit-prob", type=float)
     training.add_argument("--pooling", choices=POOLING_METHODS,
                           help="pooling method (default mean-query-flex; mean is the plain-mean control)")
@@ -138,6 +125,13 @@ def normalize_config(config):
     # Retired execution settings never restore deleted implementations.
     for field in RETIRED_EXECUTION_FIELDS:
         values.pop(field, None)
+    # Retired method controls do not restore alternative optimizer/ceiling paths.
+    for field in ('emission_ceiling_mode', 'gate_lr_multiplier',
+                  'tokenizer_lr_multiplier', 'gate_output_weight_decay'):
+        values.pop(field, None)
+    target = values.pop('latent_ntp_target', 'next')
+    if values.get('latent_ntp', 'none') != 'none' and target != 'next':
+        raise ValueError('residual latent NTP is retired; use the historical frozen source for that checkpoint')
     unknown = set(values) - set(defaults)
     if unknown:
         raise ValueError(f'unknown configuration fields: {sorted(unknown)}')
@@ -151,20 +145,6 @@ def normalize_config(config):
         result.init_emit_prob = .2 if result.init_emit_prob is None else result.init_emit_prob
         result.routing_decay = 1. if result.routing_decay is None else result.routing_decay
         result.compile = True if result.compile is None else result.compile
-        if result.scale_widths is not None:
-            widths = result.scale_widths
-            if result.coarse_width is not None or len(widths) != 2 or widths[0] != result.width or any(len(layers)!=2 for layers in result.layers_per_scale):
-                raise ValueError('scale-widths requires two scales, the configured fine width and no coarse-width override')
-            result.coarse_width = widths[1]
-        if result.stage_mixers is not None:
-            if len(result.stage_mixers) != 1 or result.coarse_mixer != 'swa':
-                raise ValueError('choose one coarse mixer or stage-mixers alias')
-            result.coarse_mixer = result.stage_mixers[0]
-        if result.lambda_emit_levels is not None:
-            if len(result.lambda_emit_levels) != 1 or any(len(layers)!=2 for layers in result.layers_per_scale):
-                raise ValueError('one emission weight is required for the two-scale hierarchy')
-            result.lambda_emit = result.lambda_emit_levels[0]
-        del result.scale_widths, result.stage_mixers, result.lambda_emit_levels
         validate_training(result)
         if not result.output:
             raise ValueError('output directory is required')
@@ -181,28 +161,25 @@ def pg19_config():
 
 
 def validate_training(config):
-    if config.emission_ceiling_mode not in ('skip', 'truncate'):
-        raise ValueError('emission ceiling mode must be skip or truncate')
     if not math.isfinite(config.lambda_gate_softplus) or config.lambda_gate_softplus < 0:
         raise ValueError('softplus penalty weight must be finite and nonnegative')
     if not math.isfinite(config.gate_softplus_power) or config.gate_softplus_power < 1:
         raise ValueError('softplus penalty exponent must be finite and at least 1')
-    if config.latent_ntp_target not in ('next', 'residual'):
-        raise ValueError('latent NTP target must be next or residual')
+    if config.latent_ntp not in ('none', 'low_rank'):
+        raise ValueError('dense latent NTP is retired; choose none or low_rank')
     if not math.isfinite(config.lambda_latent_ntp) or config.lambda_latent_ntp < 0:
         raise ValueError('latent NTP weight must be finite and nonnegative')
     if config.latent_ntp != 'none':
         if config.layer_widths or any(len(layers) != 2 for layers in config.layers_per_scale):
             raise ValueError('latent NTP requires a two-scale hierarchy')
         width = config.coarse_width or config.width
-        if config.latent_ntp == 'low_rank' and (width < 2 or width % 2):
-            raise ValueError('low-rank latent NTP requires even coarse width')
+        rank = width // 2 if config.latent_ntp_bottleneck is None else config.latent_ntp_bottleneck
+        if type(rank) is not int or not 0 < rank < width:
+            raise ValueError('latent NTP bottleneck must be an integer between 1 and coarse width - 1')
     if not math.isfinite(config.min_lr) or not 0 <= config.min_lr <= config.lr:
         raise ValueError('min LR must be finite and between zero and peak LR')
     if config.max_grad_norm is not None and (not math.isfinite(config.max_grad_norm) or config.max_grad_norm <= 0):
         raise ValueError('max gradient norm must be finite and positive')
-    if config.tokenizer_lr_multiplier is not None and (not math.isfinite(config.tokenizer_lr_multiplier) or config.tokenizer_lr_multiplier <= 0 or config.gate_lr_multiplier != 1):
-        raise ValueError('tokenizer LR multiplier must be positive and requires gate LR multiplier 1')
     for field in ('steps', 'length', 'batch_size', 'eval_windows', 'log_every', 'head_dim', 'width', 'checkpoint_every', 'group_size'):
         if getattr(config, field) < 1:
             raise ValueError(f'{field} must be positive')
@@ -216,7 +193,7 @@ def validate_training(config):
     if config.microbatch_size is not None and not 1 <= config.microbatch_size <= config.batch_size:
         raise ValueError('microbatch size must be between 1 and batch size')
     if config.cuda_graph_train_step and (config.microbatch_size is not None or config.max_grad_norm is not None or not config.drop_book_tails or not config.compile_whole_baseline or hierarchy):
-        raise ValueError('complete-step replay requires a whole-compiled baseline, full windows/batches, and no microbatching or clipping')
+        raise ValueError('complete-step replay requires a whole-compiled baseline, full windows/batches, and no microbatching or clipping override')
     if any(n<1 for n in config.retain_checkpoint_steps) or (config.retain_checkpoint_every is not None and config.retain_checkpoint_every<1):
         raise ValueError('retained checkpoint steps and interval must be positive')
     if config.cpu_threads is not None and config.cpu_threads < 1:

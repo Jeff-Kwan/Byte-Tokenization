@@ -1,6 +1,5 @@
 # Native execution: focused profiling and CompiledMethod evidence
 
-These results motivate [the native optimization plan](../plans/NATIVE_OPTIMIZATIONS.md).
 The accepted CPU and GPU optimizations are now integrated in production.
 Historical baseline/candidate measurements below retain their original meaning;
 the final section records the combined downstream integration and its checks.

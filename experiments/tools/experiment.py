@@ -14,7 +14,7 @@ from experiments.tools.microbatch import backward_microbatch
 
 
 from experiments.data import open_bytes, offsets, windows, book_windows, training_windows, training_batches
-from experiments.tools.optimizer import make_training_optimizer, optimizer_step, set_learning_rate, learning_rate_metrics
+from experiments.tools.optimizer import make_training_optimizer, optimizer_step, set_learning_rate
 from experiments.tools.model_factory import models
 from experiments.tools.metrics import Metrics
 from experiments.tools.evaluation import initial_reference, evaluate_models
@@ -109,7 +109,7 @@ def _train(config, out, device, resources):
     tail_counts = {n: 0 for n in instances}
     from experiments.tools.training_telemetry import TrainingTelemetry, compact_replay_stats, buffered_telemetry
     book_boundaries=(np.load(Path(config.data)/'train_offsets.npy').tolist() if config.within_book else [])
-    telemetry={n:TrainingTelemetry(out/'ceiling_events.jsonl',model_name=n,book_offsets=book_boundaries,levels=len(m.gates),ceiling_mode=m.emission_ceiling_mode)
+    telemetry={n:TrainingTelemetry(out/'ceiling_events.jsonl',model_name=n,book_offsets=book_boundaries,levels=len(m.gates))
                for n,m in instances.items() if getattr(m,'gates',())}
     for n,tracker in telemetry.items():instances[n].training_observer=tracker
     from cuda_runtime.utilization import NvmlSampler, window_average
@@ -178,7 +178,7 @@ def _train(config, out, device, resources):
                 save_weights(out, instances, f"weights-step-{step}.pt")
                 print(f"Retained weights-step-{step}.pt", flush=True)
             if logging:
-                report = dict(step=step, elapsed_seconds=time.perf_counter() - training_started, **learning_rate_metrics(config, lr),
+                report = dict(step=step, elapsed_seconds=time.perf_counter() - training_started, lr=lr,
                               models={n: m.summary() for n, m in metrics.items()},
                               replay={n: execution.stats() for n, execution in executions.items() if execution.backbone is not None})
                 report['replay']={n:compact_replay_stats(v) for n,v in report['replay'].items()}

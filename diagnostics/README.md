@@ -24,6 +24,8 @@ Measurement uses one configured baseline or hierarchy, saved B/T/G, full-batch
 LR0 AdamW and the current native execution path. It preserves fixed-region replay
 and reuses the same model/runtime across requested warmup and timing windows.
 `--checkpoint` is optional. Smaller microbatches are not supported by this command.
+Load checks pass forced samples through the model's normal truncation ceiling;
+`--stress-rate` controls their sampling rate.
 
 Add `--sync-steps`, `--trace-steps` or `--fenced-steps` for separate diagnostic
 measurements. `--rng-state` creates/restores the initial RNG; `--setup-memory`

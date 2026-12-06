@@ -28,11 +28,15 @@ def queue(manifest):
     for entry in specification['runs']:
         row=dict(entry,status='starting',started=datetime.now(timezone.utc).isoformat())
         records.append(row);write(status,records)
-        output=Path(entry['output']);output.mkdir(parents=True,exist_ok=True)
         row['status']='training';write(status,records)
-        with (output/'console.log').open('x') as log:
-            result=subprocess.run([sys.executable,'-u','-m','experiments.pg19_queue','train-one','--config',entry['config']],stdout=log,stderr=subprocess.STDOUT)
-        row.update(status='completed' if result.returncode==0 else 'failed',returncode=result.returncode,finished=datetime.now(timezone.utc).isoformat())
+        try:
+            output=Path(entry['output']);output.mkdir(parents=True,exist_ok=True)
+            with (output/'console.log').open('x') as log:
+                result=subprocess.run([sys.executable,'-u','-m','experiments.pg19_queue','train-one','--config',entry['config']],stdout=log,stderr=subprocess.STDOUT)
+            row.update(status='completed' if result.returncode==0 else 'failed',returncode=result.returncode)
+        except (OSError,subprocess.SubprocessError) as error:
+            row.update(status='failed',returncode=None,error=repr(error))
+        row['finished']=datetime.now(timezone.utc).isoformat()
         write(status,records)
     write(manifest.parent/'complete.json',dict(finished=datetime.now(timezone.utc).isoformat(),runs=records))
 

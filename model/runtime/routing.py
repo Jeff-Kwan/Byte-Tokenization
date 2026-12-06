@@ -22,14 +22,13 @@ def route_layout(actions):
     """Keep every sampled route; report capacities without host observation.
 
     Slot zero is the differentiable NTP route. Reward IDs are window-major and
-    exclude only slot zero. ``first`` is the identity layout used by telemetry.
+    exclude only slot zero.
     """
     batch, routes, _ = actions.shape
-    first = torch.arange(routes, device=actions.device).expand(batch, -1)
     compact = (torch.arange(batch, device=actions.device)[:, None] * routes
                + torch.arange(1, routes, device=actions.device)[None, :]).flatten()
     counts = actions.sum(-1)
     reward_max = counts[:, 1:].max() if routes > 1 else counts.new_zeros(())
     metadata = torch.stack((counts.new_full((), batch * (routes - 1)),
                             counts[:, 0].max(), reward_max))
-    return first, compact, metadata
+    return compact, metadata

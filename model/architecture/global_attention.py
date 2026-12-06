@@ -1,4 +1,4 @@
-"""Experimental causal global MHA using native SDPA (no dense attention mask)."""
+"""Causal global MHA using native SDPA (no dense attention mask)."""
 import torch
 from torch import nn
 from torch.nn import functional as F

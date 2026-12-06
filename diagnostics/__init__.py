@@ -1,1 +1,1 @@
-"""Directly invoked measurement, cost preparation and execution diagnostics."""
+"""Directly invoked training measurement and execution diagnostics."""

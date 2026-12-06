@@ -1,9 +1,7 @@
 # Implementation and workflow reference
 
 Current model, training and execution contracts. Directory READMEs contain only
-navigation and usage. Reports about variable-shape replay allocation, shared
-providers and cost calibration describe historical implementations; they are not
-current setup instructions.
+navigation and usage.
 
 ## Environment and training protocol
 
@@ -26,80 +24,61 @@ Fixed encoder/gate, pooling preparation, policy/layout and joint loss retain rep
 mathematical implementation. Validation uses deterministic p>=0.5 emissions by
 default, fixed B/T with masked right padding, and real-byte-weighted NLL.
 
-Normal training is asynchronous, with logs every 200 steps plus first/final and
-rolling checkpoints every 1,000. Profiling and load diagnostics run only when
+AdamW uses one shared learning rate and a single global weight-decay value,
+excluding biases and normalization parameters from decay. The gate readout uses
+that same decay policy; gate/tokenizer LR multipliers and readout-specific decay
+are removed. Saved role-specific optimizer config fields are discarded, so these
+fields do not reproduce historical optimizer grouping when training is resumed.
+
+Training clips the global gradient norm to 1.0 before AdamW, including captured
+baseline steps. Normal training is asynchronous, with logs every 200 steps plus
+first/final and rolling checkpoints every 1,000. Profiling and load diagnostics run only when
 called directly. Use focused correctness checks before performance comparisons;
 large compiler/stress checks are not routine training requirements.
 
 ### Compute ceiling and data filtering
 
-Current PG19 hierarchy presets use a 50% sampled emission ceiling. Choose
-`--emission-ceiling-mode skip|truncate` (default `skip`, including old configs).
-The ceiling is training-only in both modes; validation/inference score every
-window using uncapped boundaries.
+Current PG19 hierarchy presets use a 50% sampled emission ceiling. Truncation
+is the only strategy: independently retain each trajectory's first K sampled
+emissions, where `K = floor(X * eligible_positions)`. No window is rejected or
+removed from prediction training. Removing rightmost boundaries requires one
+cumulative count and boolean mask, not a recursive merge loop. K counts emitted
+coarse tokens, excluding the unfinished suffix; there is no forced final emission.
+K=0 still trains byte NTP using no coarse tokens.
 
-- **skip:** if any route exceeds `floor(X * eligible_positions)`, only that
-  window's trajectory group skips downstream prediction and REINFORCE; its
-  emission-suppression penalties remain. Selected and reward work preserve batch
-  size using zero-emission dummy rows and masked losses. Entirely rejected batches
-  skip prediction. Other windows continue.
-- **truncate:** independently retain each trajectory's first K sampled emissions,
-  where `K = floor(X * eligible_positions)`. No window is rejected. Removing the
-  rightmost boundaries requires one cumulative count and boolean mask, not a
-  recursive merge loop. K counts emitted coarse tokens, excluding the unfinished
-  suffix; there is no forced final emission. K=0 still trains byte NTP using no
-  coarse tokens.
+The ceiling is training-only; validation/inference use uncapped boundaries.
+Sampling preserves the original full B/G/T RNG draw. Pooling, coarse/fusion work,
+selected NTP, no-grad reward routes and optional latent targets use executed capped
+boundaries. Detached per-byte costs and advantages come from those executions.
+REINFORCE scores the original eligible action log-probabilities, including actions
+removed by the cap; regularizers likewise retain original eligibility. The merging
+mask has no policy gradient. Routes execute independently without deduplication.
 
-Both modes preserve original sampled actions and full B/G/T RNG consumption.
-In truncation mode, pooling, coarse/fusion work, selected NTP, no-grad reward
-routes and optional latent targets use executed capped boundaries. Detached
-per-byte costs and advantages come from those executions. REINFORCE scores the
-original eligible action log-probabilities, including actions removed by the cap;
-regularizers likewise keep their original eligibility. The merging mask has no
-policy gradient. No deduplication, early stopping of sampling or budget sharing
-between routes is introduced.
+Adjust `--emission-ceiling`, or set it to `none` to disable the cap. A ceiling
+above the compression operating point is recommended as a compute failsafe.
+Truncation can leave a long suffix conditioned on the last retained coarse token;
+it does not guarantee that an arbitrary batch/model fits in memory. Positive
+executed lengths still round up to native 128-token alignment.
 
-This is a practical compute failsafe. Adjust `--emission-ceiling`, or set it to
-`none` to disable either mode. The normal recommendation is a ceiling above the
-compression operating point. Skipping removes prediction exposure; truncation
-can leave a long suffix conditioned on the last retained coarse token. Neither
-mode guarantees that an arbitrary batch/model fits in memory. Positive executed
-coarse lengths still round up to the existing native 128-token alignment.
+The former skip strategy and its execution/loss masks are removed. Saved-config
+loading discards the retired `emission_ceiling_mode` field, so loading an old
+skip config uses current truncation semantics. It is not an exact continuation
+of historical skip training. Existing frozen run sources and results are unchanged.
 
 Within-book training filters entirely NUL windows; mixed corruption remains.
 Filtering records exclusions without changing corpus bytes or validation.
 Use training data for fitting and held-out validation for model selection. Keep
 all datasets and generated results out of Git.
 
-### Truncation verification
+### Truncation controls
 
-Focused CPU verification passed 64 unique controls across budget transforms,
-reference/native losses and gradients, raw-action policy scoring, detached
-returns, regularizers, latent targets, telemetry and config compatibility. A tiny
-exact enumeration confirms the expected REINFORCE gradient equals the expected
-capped-execution cost gradient. An initial test-oracle-only `.prod` API typo was
-corrected; its focused rerun passed. CPU check invocations totalled 23.48 seconds.
-
-The existing single-model GPU workflow passed all nine reporting angles across
-17 cases in 204.66 seconds including compilation (192.86 seconds inside pytest).
-It covers original-action preservation, capped positive and zero capacities,
-full-window NTP/rewards, BF16 gradient and optimizer participation, latent masks,
-fixed replay, checkpoint and inference behavior. BF16 checks use the existing
-per-parameter norm criterion `delta <= 1e-4 + 0.08 * reference_norm`, with exact
-grad=None participation. The raw report's `worst_relative_by_module` is the
-largest individual parameter ratio, not an aggregate module norm: pooling records
-5937 for a near-zero reference gradient while passing the absolute tolerance.
-That ill-conditioned ratio is not a 5937-fold error in total pooling gradients;
-no bitwise BF16 optimizer-equivalence claim is made. The new policy/layout transform
-was actually captured and replayed; a completed-boundary test-only cache clear
-avoids running 64 extra model steps solely to expire admission cooldown. No
-production replay cooldown was changed.
-
-GPU verification began only after the existing training queue and validation
-finished. No new training, benchmark sweep or full-capacity stress run was
-launched. This is functional verification, not a memory guarantee for arbitrary
-architectures. [Raw CPU/GPU records](../../runs/checks/ceiling-truncate-20261205/)
-include per-module gradients and sampled/executed ceiling events.
+`tests/test_emission_ceiling.py` covers budget masking, original-action policy
+scoring, input/parameter gradients, zero-capacity latent behavior, uncapped
+inference and saved-config migration. `tests/test_policy_graph.py` checks the
+single layout construction and unchanged sampling RNG. The existing single-model
+GPU workflow reuses compilation across capped, mixed-density and zero-capacity
+routes, including fixed replay and gradient/optimizer participation. These are
+functional controls, not memory guarantees for arbitrary architectures.
 
 ## CUDA runtime contracts
 
@@ -219,8 +198,8 @@ historical execution mode.
 
 ## Architecture interfaces
 
-Training objectives belong in `../objective/`; execution adapters and compilation
-helpers in `../runtime/`. Changing an activation or projection should change its
+Training objectives belong in `model/objective/`; execution adapters and compilation
+helpers in `model/runtime/`. Changing an activation or projection should change its
 actual model method, not introduce another optimized formula.
 
 Local and global attention implement `prepare(length, device)` and
@@ -230,7 +209,7 @@ returns a tuple in every implementation. Mixers are constructed directly while
 preserving projection names and seeded initialization order.
 
 Training route planning, host metadata transfer and selected/reward execution
-live in `../runtime/routed_execution.py`; this directory defines the predictor
+live in `model/runtime/routed_execution.py`; this directory defines the predictor
 computations used by compiled native and eager execution.
 
 Temporary mathematical checks and prototypes belong in [`tmp/`](../../tmp/README.md), not beside maintained architecture modules.
@@ -238,13 +217,13 @@ Temporary mathematical checks and prototypes belong in [`tmp/`](../../tmp/README
 ## Objective semantics
 
 The base computes byte losses and `_loss_terms`, then assembles diagnostic
-results separately. It also pools completed byte intervals for architecture classes. All-route layout and reward-cost assembly live in `../runtime/`;
+results separately. It also pools completed byte intervals for architecture classes. All-route layout and reward-cost assembly live in `model/runtime/`;
 they preserve the intended objective without deduplicating repeated sampled routes.
 
 Objectives consume a feature tensor directly. Training uses the selected route's
 NTP loss while reporting full-group byte NLL; emission penalties retain the
 original window denominator. Route scheduling, metadata transfer and ceiling
-execution filtering belong in `../runtime/routed_execution.py`.
+execution filtering belong in `model/runtime/routed_execution.py`.
 
 Use [`tmp/`](../../tmp/README.md) for one-off objective checks; keep reusable formulas here and persistent correctness controls in `tests/`.
 
@@ -288,7 +267,9 @@ The reusable `diagnostics.training.TrainingProfiler` accepts prepared callables
 for measurement and tracing, without reconstructing the model. Component ranges
 can overlap; stream durations are not necessarily exclusive work and allocator
 peaks are device-wide, not exclusive ownership. A complete-step baseline graph
-can remain opaque. Missing NVML coverage is reported explicitly.
+can remain opaque. Trace attribution includes runtime and driver launches; native
+autograd-worker launches use the enclosing process backward range when no
+thread-local range exists. Missing NVML coverage is reported explicitly.
 
 ### Training load stress
 
@@ -309,14 +290,13 @@ Normal asynchronous training logs every 200 steps plus first/final, and overwrit
 the rolling checkpoint every 1,000 steps unless explicitly configured otherwise.
 Metrics retain byte NLL, emission frequency/mean p, latent loss/pair count, step
 wall time, NVML utilization, allocator VRAM, fixed-region captures/hits/time,
-native call counts, actual/padded token volume and cumulative ceiling skips.
-Sparse ceiling events preserve recoverable source-window identities, action
-(`skip` or `truncate`), sampled and executed route counts; they are buffered, not
-flushed each step. `windows_skipped` counts only actual skips; truncation reports
-`windows_capped`, `capped_percent` and `emissions_removed` separately. Sampled
+native call counts, actual/padded token volume and cumulative capped-window counts.
+Sparse truncation events preserve recoverable source-window identities and sampled
+and executed route counts; they are buffered, not flushed each step. Telemetry
+reports `windows_capped`, `capped_percent` and `emissions_removed`. Sampled
 emission statistics remain raw policy statistics. Actual coarse-token volumes use
-executed counts. The existing metadata payload replaces its unused representative
-IDs with executed counts, retaining one host transfer without a new fence.
+executed counts. Sampled and executed counts share the existing host metadata transfer; no
+additional fence or probability-array transfer is needed.
 
 VRAM readings use host allocator counters at existing log boundaries. No new GPU
 synchronization, snapshots or probability-array transfers are introduced. Current
@@ -396,47 +376,50 @@ are sufficient; near-zero-gradient AdamW sensitivity is not a bitwise gate.
 
 These are focused integration checks, not full-capacity OOM guarantees or a long
 training reproduction. Standalone stress/profiler commands run only when directly
-requested. Verification results and untested scope are recorded in the cleanup
-report; documentation edits alone do not trigger repeat tests.
+requested. Each direct check records verification results and untested scope under
+`runs/checks/`; documentation edits alone do not trigger repeat tests.
 
 ## Optional coarse Latent NTP
 
-`--latent-ntp dense|low_rank` enables an independent selected-route auxiliary
+`--latent-ntp low_rank` enables an independent selected-route auxiliary
 objective; `none` is the default and creates no predictor parameters. The weight
-`--lambda-latent-ntp` defaults to 0.1. Low rank requires an even coarse width.
-The target selector `--latent-ntp-target next|residual` defaults to `next`,
-including when loading older saved configs. For normalized pooling outputs z
-and final coarse states c, the predictor reads c[j]. `next` regresses z[j+1];
-`residual` regresses z[j+1] - z[j]. Both z terms detach after the existing pooling
-RMSNorm, and residual subtraction runs in FP32. These are coarse-input states
-from pooling, not the final coarse-backbone output. The coarse-input/predictor
-branch remains differentiable. Target selection adds no parameters or checkpoint
-keys and works with either predictor type. The dense predictor is RMSNorm(D) → bias-free Linear(D,D).
-The low-rank predictor is RMSNorm(D) → bias-free Linear(D,D/2) → Linear(D/2,D),
-without an intermediate activation. Predictor RMSNorm uses eps=1e-5 and affine
-weights, as elsewhere in the model.
+`--lambda-latent-ntp` defaults to 0.1. `--latent-ntp-bottleneck R` sets the
+intermediate width, a positive integer smaller than coarse width D; omitting it
+uses `D//2`. D must be at least2. The predictor is RMSNorm(D) → bias-free
+Linear(D,R) → Linear(R,D), without an intermediate activation. Predictor RMSNorm
+uses eps=1e-5 and affine weights.
+
+For normalized pooling outputs z and final coarse states c, the predictor reads
+c[j] and regresses the FULL next pooled representation z[j+1]. The target detaches
+after the existing pooling RMSNorm; the current predictor/coarse-input branch
+remains differentiable. Dense projection and residual targets are removed.
 
 SmoothL1 (beta=1) runs in FP32, averaged over channels and real adjacent patch
-pairs across accepted windows. Padding, each window's last patch, unfinished byte
-suffixes and ceiling-rejected windows contribute nothing. No valid pairs gives
-zero. Zero/one actual patch keeps predictor gradients None, even in a larger
-padded native bucket: the adapter uses the existing host emission count to
-skip the unused predictor, preserving its optimizer-participation contract.
+pairs across windows. Padding, each window's last patch and unfinished byte
+suffixes contribute nothing. Truncation determines the executed patch sequence;
+it does not remove windows. No valid pairs gives zero. Zero/one actual patch
+keeps predictor gradients None, even in a larger padded native bucket: the adapter
+uses the existing host emission count to skip the unused predictor, preserving
+its optimizer-participation contract.
 
 Per-window loss sums/counts travel as an optional third selected-predictor
-output. They are masked by the ceiling before reduction. The weighted scalar is
-added outside the parameter-free result replay region, keeping byte costs and RL
-returns unchanged. Only the selected gradient route computes the auxiliary loss;
-no-grad rewards and validation omit it. The actual predictor method is compiled
-when model compilation is enabled. Its parameters use the ordinary backbone LR
-and existing weight-decay rules.
+output. The weighted scalar is added outside the parameter-free result replay
+region, keeping byte costs and RL returns unchanged. Only the selected gradient
+route computes the auxiliary loss; no-grad rewards and validation omit it. The
+actual predictor method is compiled when model compilation is enabled. Its
+parameters use the same LR and decay policy as the rest of the model.
 
 Training logs include unweighted `latent_ntp_loss` and `latent_ntp_pairs` through
 the existing packed metrics transfer. Across logged microbatches the latent loss
 is pair-weighted. Validation, byte NLL/PPL, sampled actions, REINFORCE rewards,
 emission penalties and confidence penalties keep their existing definitions.
-Enabled checkpoints require their saved predictor configuration; disabled models
-retain their prior parameter keys and initialization RNG consumption.
+Enabled checkpoints require their saved bottleneck width; default half-width
+low-rank full-state checkpoints retain the same parameter keys and load unchanged.
+Disabled models retain their prior keys and initialization RNG consumption.
+Saved full-state low-rank configs may omit the bottleneck and their historical
+`latent_ntp_target=next` field is discarded. Enabled dense/residual configs are
+rejected rather than silently interpreted as a different model/objective; use
+historical frozen sources to inspect those checkpoints.
 
 ## Softplus gate penalty
 
@@ -456,9 +439,8 @@ regularizer; REINFORCE rewards and sampling are unchanged.
 
 Set `lambda_emit=0` to replace the existing probability-squared penalty, or keep
 it nonzero to combine them. `lambda_gate_confidence` independently enables the
-existing confidence penalty. The softplus penalty shares the probability
-penalty's eligibility/ceiling semantics: it remains active on ceiling-rejected
-windows; confidence remains masked there. The existing G1 evaluation behavior is
+existing confidence penalty. All gate penalties retain original policy eligibility; truncation changes
+execution boundaries only, so no regularizer is masked by ceiling rejection. The existing G1 evaluation behavior is
 unchanged. No parameters or checkpoint keys are added; old configurations default
 to a zero softplus weight. Configure penalties before constructing execution.
 

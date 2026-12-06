@@ -86,3 +86,22 @@ def test_compiler_timings_are_deltas_and_not_nested_sums():
     assert result['frame_compile_seconds']==2.
     assert result['timers']['backend']['seconds']==1.5
     assert result['counters']['inductor']=={'fxgraph_cache_hit':2,'fxgraph_cache_miss':1}
+
+
+def test_trace_attributes_driver_and_autograd_worker_launches(tmp_path):
+    import json
+    from diagnostics.measure_training import summarize_trace
+    def event(name,cat,ts,dur,tid,**args):
+        return dict(name=name,cat=cat,ph='X',ts=ts,dur=dur,pid=7,tid=tid,args=args)
+    events=[event('training_component/0/forward','user_annotation',0,10,10),
+            event('training_component/1/backward','user_annotation',100,40,10),
+            event('cudaLaunchKernel','cuda_runtime',3,1,10,correlation=1),
+            event('cuLaunchKernel','cuda_driver',110,1,11,correlation=2),
+            event('cuLaunchKernel','cuda_driver',120,1,11,correlation=3)]
+    events[-1]['pid']=8  # Do not inherit a different process's backward range.
+    events += [event('kernel','kernel',200,ms*1000,0,correlation=i)
+               for i,ms in [(1,3),(2,2),(3,4)]]
+    path=tmp_path/'trace.json';path.write_text(json.dumps(dict(traceEvents=events)))
+    report=summarize_trace(path,1)
+    assert report['exclusive_region_kernel_ms_per_step']==dict(forward=3.,backward=2.,unattributed=4.)
+    assert report['gpu_kernel_sum_ms_per_step']==9.

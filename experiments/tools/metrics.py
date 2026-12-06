@@ -56,8 +56,6 @@ class Metrics:
         self.bytes = self.windows = 0
         self.has_ntp = False
         self.has_latent = False
-        self.prediction_bytes = 0
-        self.ceiling_rejected = 0
         self._values = None
         self._histograms = []
         self._gate_count = None
@@ -67,11 +65,6 @@ class Metrics:
         self.bytes += tokens.numel()
         self.windows += tokens.size(0)
         self.has_ntp |= "ntp_loss" in result
-        active = result.get('prediction_active')
-        accepted = result.get('prediction_windows', tokens.size(0) if active is None else None)
-        if accepted is None: raise ValueError('ceiling result lacks host prediction-window count')
-        self.prediction_bytes += accepted * tokens.size(1)
-        self.ceiling_rejected += tokens.size(0) - accepted
         device = result["byte_loss"].device
         def scalar(value):
             return (value.detach().double() if isinstance(value, torch.Tensor) else
@@ -111,8 +104,8 @@ class Metrics:
         # Histograms join the same transfer; only small count arrays reach Python.
         packed = torch.cat([self._values, *(h.double() for h in self._histograms)])
         values = packed.cpu().tolist()
-        byte_nll = values[0] / self.prediction_bytes if self.prediction_bytes else None
-        metrics = dict(byte_nll=byte_nll, byte_perplexity=math.exp(byte_nll) if byte_nll is not None else None, gates=[], ceiling_rejected_windows=self.ceiling_rejected, prediction_bytes=self.prediction_bytes)
+        byte_nll = values[0] / self.bytes
+        metrics = dict(byte_nll=byte_nll, byte_perplexity=math.exp(byte_nll), gates=[], prediction_bytes=self.bytes)
         cursor = self._values.numel()
         for i in range(self._gate_count):
             eligible, emitted, probability = values[4+3*i:7+3*i]
@@ -133,7 +126,7 @@ class Metrics:
             metrics['latent_ntp_loss'] = numerator / pairs if pairs else 0.
             metrics['latent_ntp_pairs'] = int(pairs)
         if self.has_ntp:
-            metrics["ntp_nll"] = values[2] / self.prediction_bytes if self.prediction_bytes else None
+            metrics["ntp_nll"] = values[2] / self.bytes
         if self._gate_count:
             metrics["route_surrogate"] = values[1] / self.windows
         return metrics

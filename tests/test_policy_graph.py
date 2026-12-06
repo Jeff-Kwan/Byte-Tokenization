@@ -5,12 +5,12 @@ import model.runtime.routing as routing
 from model.runtime.fixed_regions import PolicyLayoutGraphs
 
 
-def exercise(device):
+def exercise():
     class Model:
         training = True
     runtime = PolicyLayoutGraphs(Model())
-    native = torch.linspace(-2, 2, 2 * 137, device=device).reshape(2, 1, 137).requires_grad_()
-    available = torch.ones(2, 1, 137, dtype=torch.bool, device=device).expand(2, 3, 137)
+    native = torch.linspace(-2, 2, 2 * 137).reshape(2, 1, 137).requires_grad_()
+    available = torch.ones(2, 1, 137, dtype=torch.bool).expand(2, 3, 137)
     expected_layout = getattr(routing.route_layout, '_torchdynamo_orig_callable', routing.route_layout)
     try:
         for mode in ['sampled']*3+['known']*3+['threshold']*3:
@@ -18,19 +18,18 @@ def exercise(device):
             expected = torch.rand_like(native.expand_as(available)) < native.detach().expand_as(available).sigmoid()
             if mode == 'threshold':
                 expected = native.detach().expand_as(available).sigmoid() >= .5
-            expected_state = (torch.cuda.get_rng_state() if device == 'cuda' else torch.get_rng_state()).clone()
+            expected_state = torch.get_rng_state().clone()
             known = expected if mode == 'known' else None
             torch.manual_seed(831)
-            before = (torch.cuda.get_rng_state() if device == 'cuda' else torch.get_rng_state()).clone()
+            before = torch.get_rng_state().clone()
             planned = runtime(native, available, known,
                 .5 if mode == 'threshold' else None)
-            policy,first,compact,metadata=planned.policy,planned.first,planned.compact,planned.metadata
-            after = torch.cuda.get_rng_state() if device == 'cuda' else torch.get_rng_state()
+            policy,compact,metadata=planned.policy,planned.compact,planned.metadata
+            after = torch.get_rng_state()
             assert torch.equal(after, expected_state if mode == 'sampled' else before)
             assert torch.equal(policy[1], expected)
-            assert planned.rejected is None
             assert torch.equal(planned.execution_masks,expected)
-            for value, reference in zip((first, compact, metadata), expected_layout(expected)):
+            for value, reference in zip((compact, metadata), expected_layout(expected)):
                 assert torch.equal(value, reference)
             assert policy[0].requires_grad and policy[0].stride(1) == 0
             assert policy[2] is available
@@ -45,16 +44,14 @@ def test_policy_layout_preserves_cpu_masks_rng_and_logit_gradients(monkeypatch):
     for name in ['route_layout']:
         fn = getattr(routing, name)
         monkeypatch.setattr(routing, name, getattr(fn, '_torchdynamo_orig_callable', fn))
-    exercise('cpu')
+    exercise()
 
 
-@pytest.mark.parametrize('ceiling_mode',['skip','truncate'])
 @pytest.mark.parametrize('mode',['sampled','known','threshold'])
-def test_ceiling_and_layout_keep_original_actions_and_single_layout(monkeypatch,mode,ceiling_mode):
+def test_ceiling_and_layout_keep_original_actions_and_single_layout(monkeypatch,mode):
     class Model:
         training=True
         emission_ceiling=.5
-    Model.emission_ceiling_mode=ceiling_mode
     native=torch.tensor([[[-5.,-5.,-5.,-5.,-5.,-5.,-5.,-5.]],
                          [[5.,5.,5.,5.,5.,5.,5.,5.]]],requires_grad=True)
     available=torch.ones(2,1,8,dtype=torch.bool).expand(2,3,8)
@@ -74,17 +71,12 @@ def test_ceiling_and_layout_keep_original_actions_and_single_layout(monkeypatch,
     assert len(calls)==1
     assert torch.equal(out.policy[1],expected)
     execution=expected.clone()
-    if ceiling_mode=='skip':
-        assert out.rejected.tolist()==[False,True]
-        execution[1]=False
-    else:
-        assert out.rejected is None
-        execution.zero_()
-        for b in range(expected.size(0)):
-            for g in range(expected.size(1)):
-                execution[b,g,expected[b,g].nonzero().flatten()[:4]]=True
+    execution.zero_()
+    for b in range(expected.size(0)):
+        for g in range(expected.size(1)):
+            execution[b,g,expected[b,g].nonzero().flatten()[:4]]=True
     assert torch.equal(out.execution_masks,execution) and torch.equal(calls[0],execution)
-    for actual,reference in zip((out.first,out.compact,out.metadata),original(execution)):
+    for actual,reference in zip((out.compact,out.metadata),original(execution)):
         torch.testing.assert_close(actual,reference)
     out.policy[0].sum().backward()
     torch.testing.assert_close(native.grad,torch.full_like(native,3.))

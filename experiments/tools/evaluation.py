@@ -27,7 +27,7 @@ def add_valid_metrics(metrics, result, tokens, lengths):
     for row, length in enumerate(lengths):
         view = dict(result)
         costs = result['byte_costs'][row:row+1, :, :length]
-        view.update(byte_costs=costs, byte_loss=costs.mean(), prediction_active=None, prediction_windows=1)
+        view.update(byte_costs=costs, byte_loss=costs.mean())
         view.pop('executed_routes', None)
         for key in ('actions', 'probabilities', 'eligible'):
             view[key] = tuple(x[row:row+1, :, :length] for x in result[key])
@@ -47,7 +47,7 @@ def initial_reference(config, instances, stream, starts, device, lengths=None):
     reference = {"starts": starts, "models": {name: {} for name in instances}}
     if lengths is not None:
         reference["lengths"] = lengths
-    if not getattr(config, "routing_diagnostics", True):
+    if not config.routing_diagnostics:
         return reference
     for name, model in instances.items():
         model.eval()
@@ -83,10 +83,10 @@ def randomized_routes(actions, generator, lengths=None):
 @torch.no_grad()
 def evaluate_models(config, instances, reference, device):
     stream = open_bytes(config.data, config.eval_split)
-    diagnostics = getattr(config, "routing_diagnostics", True)
+    diagnostics = config.routing_diagnostics
     starts = reference["starts"]
     lengths = reference.get("lengths", [min(config.length, len(stream) - start) for start in starts])
-    report = dict(emission_policy="stochastic" if getattr(config, "stochastic_evaluation", False) else "threshold-0.5",
+    report = dict(emission_policy="stochastic" if config.stochastic_evaluation else "threshold-0.5",
                   split=config.eval_split, windows=len(starts), window_length=config.length,
                   bytes_scored=sum(lengths), batch_size=config.batch_size, right_padded=True,
                   models={}, at_initialization={}, comparisons={})

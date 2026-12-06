@@ -60,6 +60,7 @@ class StaticBaselineStep:
             optimizer.zero_grad(set_to_none=False)
             with torch.autocast('cuda',dtype=torch.bfloat16):result=compiled(self.tokens,1)
             result['loss'].backward()
+            torch.nn.utils.clip_grad_norm_(self.params, 1.0)
             optimizer.step()
             self.byte_loss=result['byte_loss']
             self.loss=result['loss'].detach()
