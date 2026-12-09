@@ -1,4 +1,5 @@
 import math
+from typing import NamedTuple
 
 import torch
 from torch import nn
@@ -52,6 +53,59 @@ def routing_loss(byte_costs, logits, actions, eligible=None, *, routing_decay=1.
     if eligible is not None:
         log_pi = log_pi * eligible
     return (future * log_pi).sum(-1).mean()
+
+
+class Policy(NamedTuple):
+    """One gate on its native axis, optionally mapped to raw-byte decision time."""
+
+    logits: torch.Tensor
+    actions: torch.Tensor
+    eligible: torch.Tensor
+    byte_times: torch.Tensor | None = None
+
+
+def mapped_routing_loss(byte_costs, policy, *, routing_decay=1.0):
+    """Score native-axis decisions using future credit discounted per raw byte.
+
+    ``byte_times[..., j]`` is the raw-byte index at which decision j is made.
+    Padded and final-byte decisions have zero credit. No native-token averaging
+    is applied: the decision scores are summed, then averaged over B and G.
+    """
+    logits, actions, eligible, byte_times = policy
+    if byte_times is None:
+        return routing_loss(byte_costs, logits, actions, eligible,
+                            routing_decay=routing_decay)
+    future = _prediction_advantage(byte_costs, routing_decay)
+    if byte_costs.size(-1) < 2:
+        return logits.sum() * 0.
+    times = byte_times.detach()
+    valid = eligible & (times >= 0) & (times < byte_costs.size(-1) - 1)
+    credit = future.gather(-1, times.clamp(0, byte_costs.size(-1) - 2))
+    log_pi = F.logsigmoid(torch.where(actions, logits, -logits))
+    return (credit * log_pi * valid).sum(-1).mean()
+
+
+def regularization_loss(policy, *, lambda_emit=0., lambda_softplus=0.,
+                        softplus_power=1., lambda_confidence=0., confidence_bound=4.):
+    """Local per-gate regularizers; empty windows contribute connected zero.
+
+    Probability and softplus means are computed within each original window over
+    all its eligible trajectories/positions before the square/power. Confidence
+    uses that gate's eligible decisions, independently of other scales.
+    """
+    logits, _, eligible = policy[:3]
+    result = logits.sum() * 0.
+    count = eligible.sum((-2, -1)).clamp_min(1)
+    if lambda_emit:
+        mean = (logits.sigmoid() * eligible).sum((-2, -1)) / count
+        result = result + lambda_emit * mean.square().mean()
+    if lambda_softplus:
+        mean = F.softplus(logits).masked_fill(~eligible, 0).sum((-2, -1)) / count
+        result = result + lambda_softplus * mean.pow(softplus_power).mean()
+    if lambda_confidence:
+        excess = (logits.abs() - confidence_bound).relu().square() * eligible
+        result = result + lambda_confidence * excess.sum() / eligible.sum().clamp_min(1)
+    return result
 
 
 def sample_emission_actions(probability, samples):
@@ -146,16 +200,9 @@ class RoutedByteModel(nn.Module):
 
     def _emission_penalty(self, policies):
         """Per-window probability/softplus penalties on the original policy."""
-        terms = []
-        for logits, _, eligible in policies:
-            count = eligible.sum((-2, -1)).clamp_min(1)
-            if self.lambda_emit:
-                rate = (self.policy_probability(logits) * eligible).sum((-2, -1)) / count
-                terms.append(self.lambda_emit * rate.square().mean())
-            if self.lambda_gate_softplus:
-                mean = F.softplus(logits).masked_fill(~eligible, 0).sum((-2, -1)) / count
-                terms.append(self.lambda_gate_softplus * mean.pow(self.gate_softplus_power).mean())
-        return sum(terms)
+        return sum(regularization_loss(policy, lambda_emit=self.lambda_emit,
+                   lambda_softplus=self.lambda_gate_softplus,
+                   softplus_power=self.gate_softplus_power) for policy in policies)
 
     def _loss_terms(self, costs, policies, byte_loss=None):
         """Joint objective; reporting stays outside the differentiable region."""

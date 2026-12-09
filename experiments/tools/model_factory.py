@@ -15,8 +15,8 @@ def models(config, device):
     for layers in config.layers_per_scale:
         if not layers or min(layers) < 1:
             raise ValueError("each scale must have positive depth")
-        if len(layers) > 2:
-            raise ValueError("the attention hierarchy supports one or two scales; three-scale training is retired")
+        if len(layers) > 3:
+            raise ValueError("the attention hierarchy supports at most three scales")
         layer_widths = config.layer_widths
         coarse_width = config.coarse_width
         if coarse_width is not None and (len(layers) != 2 or layer_widths):
@@ -28,19 +28,30 @@ def models(config, device):
             name += "-widths-" + "-".join(map(str, layer_widths))
         if coarse_width is not None:
             name += f"-widths-{config.width}-{coarse_width}"
-        if name in models_by_name:
-            raise ValueError(f"duplicate model specification {name}")
         if config.width % config.head_dim:
             raise ValueError("head dimension must divide width")
         constructor = AttentionHierarchy
+        if len(layers) == 3:
+            from model.architecture.three_scale import ThreeScaleHierarchy
+            constructor = ThreeScaleHierarchy
         if layer_widths:
             from functools import partial
             from model.architecture.variable_width_attention import VariableWidthAttentionBaseline
             constructor = partial(VariableWidthAttentionBaseline, widths=layer_widths)
         extra={}
+        if len(layers) == 3:
+            for field in ('scale_widths', 'scale_mixers', 'decoder_depths', 'routing_decays',
+                          'lambda_emit_levels', 'lambda_gate_softplus_levels',
+                          'lambda_gate_confidence_levels', 'emission_ceilings',
+                          'latent_ntp_weights', 'latent_ntp_bottlenecks'):
+                extra[field] = getattr(config, field)
+            if config.scale_widths:
+                name += '-widths-' + '-'.join(map(str, config.scale_widths))
         if config.layer_mixers:
             if not layer_widths:raise ValueError('layer-mixers requires a variable-width baseline')
             extra['layer_mixers']=config.layer_mixers
+        if name in models_by_name:
+            raise ValueError(f"duplicate model specification {name}")
         model = constructor(
             layers, dim=config.width, heads=config.width // config.head_dim,
             window=config.attention_window, mlp_ratio=config.mlp_ratio,
@@ -62,14 +73,17 @@ def models(config, device):
             model.merge.use_compile = bool(config.compile)
         if hasattr(model, 'latent_predictor'):
             model.latent_predictor.use_compile = bool(config.compile)
+        if len(layers) == 3:
+            model.middle_merge.use_compile = bool(config.compile)
+            for predictor in model.latent_predictors.values():
+                predictor.use_compile = bool(config.compile)
         if config.group_size == 1 and config.lambda_route == 0:
             for gate in model.gates:gate.requires_grad_(False)
         # Reserve the input horizon once: compressed sequences cannot exceed it.
         # Dynamo treats module buffers as static; their CAPACITY must stay stable.
-        from model.architecture.global_attention import GlobalAttention
-        for attention in model.modules():
-            if isinstance(attention, GlobalAttention):
-                attention.prepare(config.length, device)
+        if torch.device(device).type == 'cuda':
+            from model.runtime.compilation import attention_resources
+            attention_resources([model], config.length, device)
         # Execution choices remain separate from the model's learning objective.
         model.optimize_routes = config.optimize_routes
         if config.fused_regions:

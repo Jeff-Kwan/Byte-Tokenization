@@ -1,18 +1,7 @@
 """Detached training/evaluation summaries with one packed host transfer."""
 import math
-from collections import Counter
 import numpy as np
 import torch
-
-
-def emitted_lengths(actions):
-    """Length of each completed token, excluding the unfinished suffix."""
-    lengths = Counter()
-    for row in actions.detach().reshape(-1, actions.shape[-1]).cpu().numpy():
-        ends = np.flatnonzero(row) + 1
-        lengths.update(np.diff(ends, prepend=0).tolist())
-    return lengths
-
 
 
 def boundary_example(tokens, actions, limit=120):
@@ -59,6 +48,7 @@ class Metrics:
         self._values = None
         self._histograms = []
         self._gate_count = None
+        self._latent_levels = None
 
     @torch.no_grad()
     def add(self, result, tokens):
@@ -95,6 +85,16 @@ class Metrics:
             self.has_latent = True
             pairs = scalar(result['latent_ntp_pairs'])
             values.extend((scalar(result['latent_ntp_loss']) * pairs, pairs))
+        latent_levels = result.get('latent_ntp_levels', {})
+        keys = tuple(sorted(latent_levels))
+        if self._latent_levels is None:
+            self._latent_levels = keys
+        if keys != self._latent_levels:
+            raise ValueError('latent objective levels changed within a metrics accumulator')
+        for level in keys:
+            item = latent_levels[level]
+            pairs = scalar(item['pairs'])
+            values.extend((scalar(item['loss']) * pairs, pairs))
         packed = torch.stack(values)
         self._values = packed if self._values is None else self._values + packed
 
@@ -114,9 +114,14 @@ class Metrics:
                         emission_probability=probability / eligible if eligible else None)
             if self.details:
                 size = self._histograms[i].numel()
-                gate["token_length_counts_bytes"] = {length:int(count) for length, count in
+                histogram_key = "token_length_counts_bytes" if i == 0 else "token_length_counts_middle_tokens"
+                gate[histogram_key] = {length:int(count) for length, count in
                                                      enumerate(values[cursor:cursor+size]) if count}
                 cursor += size
+            if i > 0:
+                byte_eligible = values[4]
+                gate.update(level=i, native_axis='middle_tokens',
+                            byte_equivalent_emission_frequency=emitted / byte_eligible if byte_eligible else None)
             metrics["gates"].append(gate)
         if values[3]:
             metrics["executed_routes_per_window"] = values[3] / self.windows
@@ -125,6 +130,12 @@ class Metrics:
             numerator, pairs = values[offset:offset+2]
             metrics['latent_ntp_loss'] = numerator / pairs if pairs else 0.
             metrics['latent_ntp_pairs'] = int(pairs)
+        if self._latent_levels:
+            offset = 4 + 3 * self._gate_count + (2 if self.has_latent else 0)
+            metrics['latent_ntp_levels'] = {}
+            for i, level in enumerate(self._latent_levels):
+                numerator, pairs = values[offset+2*i:offset+2*i+2]
+                metrics['latent_ntp_levels'][level] = dict(loss=numerator/pairs if pairs else 0., pairs=int(pairs))
         if self.has_ntp:
             metrics["ntp_nll"] = values[2] / self.bytes
         if self._gate_count:

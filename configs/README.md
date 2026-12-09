@@ -12,6 +12,7 @@ defaults to G2 and executes every sampled route; baselines use G1.
 | `pg19-baseline-128d-2swa.json` | Two-layer fine-only baseline ablation |
 | `pg19-hierarchy-128d.json`, `pg19-hierarchy-256d.json` | Constant-width hierarchy presets |
 | `pg19-hierarchy-128-256-128.json` | Channel-expansion hierarchy |
+| `pg19-hierarchy-3scale-256d.json` | Three-scale 256D baseline settings for the staged single-seed study |
 | `pg19-hierarchy-128d-p01.json` | 128D hierarchy with emission penalty lambda 0.1 |
 | `pg19-128d-fusion-film.json` | FiLM fusion comparison preset |
 | `pg19-128d-fusion-co-modulation.json` | Co-modulation fusion comparison preset |
@@ -21,7 +22,6 @@ defaults to G2 and executes every sampled route; baselines use G1.
 | `pg19-256d-bilinear-confidence.json` | 256D bilinear with confidence penalty 0.1 |
 | `pg19-256d-bilinear-2-4-post2.json` | 256D bilinear [2,4]+[2] |
 | `pg19-baseline-256d-8.json` | Eight-layer 256D baseline with four global middle layers |
-| `hg38-hyenadna.json` | Pinned upstream hg38 source/data provenance and preparation settings |
 
 [Training and queue usage](../experiments/README.md) ·
 [Runtime usage](../model/runtime/README.md)

@@ -68,14 +68,15 @@ def main():
             starts = np.random.default_rng(c.seed).permutation(offsets)[:c.batch_size].tolist()
             loader = resources.enter_context(PinnedWindowLoader(data, c.batch_size, c.length, 'cuda'))
             generator = torch.Generator(device='cuda').manual_seed(c.seed+17)
-            uniforms = torch.rand(c.batch_size, c.group_size, c.length, device='cuda', generator=generator)
+            uniforms = tuple(torch.rand(c.batch_size, c.group_size, c.length, device='cuda', generator=generator)
+                             for _ in model.gates)
             meter = TrainingProfiler('cuda')
             def step(probability):
                 tokens = loader.load(starts)
-                masks = uniforms < probability
+                masks = tuple(samples < probability for samples in uniforms)
                 optimizer.zero_grad(set_to_none=True)
                 with torch.autocast('cuda', dtype=torch.bfloat16):
-                    result = execution(tokens, actions=(masks,))
+                    result = execution(tokens, actions=masks)
                 result['loss'].backward()
                 optimizer_step(model, optimizer, c.max_grad_norm)
                 loss = result['byte_loss'].detach()

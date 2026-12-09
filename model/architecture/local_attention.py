@@ -37,15 +37,20 @@ class LocalAttention(nn.Module):
         self.mask_shape = None
 
     def prepare(self, length, device):
-        shape = (length, torch.device(device))
-        if self.mask_shape != shape:
+        device = torch.device(device)
+        if device.type == 'cuda' and device.index is None:
+            device = torch.device('cuda', torch.cuda.current_device())
+        # Module-held metadata is static to Dynamo. Grow capacity, rather than
+        # replacing it at every variable compressed length.
+        if self.mask_shape is None or self.mask_shape[1] != device or self.mask_shape[0] < length:
+            capacity = 1 << (max(128, length) - 1).bit_length()
             window = self.window
             def local_causal(batch, head, query, key):
                 return (query >= key) & (query - key < window)
             self.block_mask = create_block_mask(local_causal, B=None, H=None,
-                                                Q_LEN=length, KV_LEN=length, device=device,
+                                                Q_LEN=capacity, KV_LEN=capacity, device=device,
                                                 _compile=True)
-            self.mask_shape = shape
+            self.mask_shape = (capacity, device)
 
     def prepared_resources(self):
         """Resources read by a captured attention invocation."""
@@ -62,7 +67,12 @@ class LocalAttention(nn.Module):
             slopes = self.slopes
             def score_mod(score, batch, head, query, key):
                 return score + slopes[head] * (key - query)
-        y = self.attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), block_mask=self.block_mask, score_mod=score_mod)
+        # Flex requires exact logical lengths. Derive those symbolically from
+        # the activation, not the static module-held mask's sequence lengths.
+        mask = self.block_mask
+        if mask is not None and x.size(1) != mask.seq_lengths[0]:
+            mask = mask._adjust(x.size(1), x.size(1))
+        y = self.attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), block_mask=mask, score_mod=score_mod)
         return self.out(y.transpose(1, 2).flatten(2))
 
 

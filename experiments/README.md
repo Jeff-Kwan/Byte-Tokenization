@@ -7,10 +7,9 @@ and validation machinery lives in [tools/](tools/README.md).
 | --- | --- |
 | `data.py` | Corpus access, book/window selection, NUL filtering and training batch construction |
 | `prepare_pg19_fusion_queue.py` | Prepare PG19 baseline/fusion comparison queues and frozen source snapshots; launch only when requested |
+| `prepare_pg19_three_scale_queue.py` | Prepare the staged three-scale penalty/latent screen; stage2 selects a validation-qualified reference |
 | `pg19_queue.py` | Sequential isolated training workers; continue after a failed run |
 | `launch-pg19-128d-fusions.sh` | 128D baseline/fusion queue launcher |
-| `prepare_hg38.py` | Download, prepare and verify hg38 data |
-| `prepare-hg38.sh` | hg38 preparation environment and command wrapper |
 
 ## Usage
 
@@ -40,3 +39,17 @@ For optional next-patch regression, set `latent_ntp` to `low_rank` and
 `lambda_latent_ntp` to its weight (default 0.1); `none` disables the objective.
 `latent_ntp_bottleneck` sets the intermediate width, defaulting to half the coarse
 width. Validation remains byte prediction only. See the [method reference](../docs/reports/IMPLEMENTATION_REFERENCE.md#optional-coarse-latent-ntp).
+
+## Staged three-scale queue
+
+```bash
+.venv/bin/python -m experiments.prepare_pg19_three_scale_queue --output runs/pg19-16k/STAGE1
+.venv/bin/python -m experiments.prepare_pg19_three_scale_queue --stage1-manifest runs/pg19-16k/STAGE1/manifest.json --output runs/pg19-16k/STAGE2
+```
+
+The second command requires stage1 completion and selects the lowest deterministic
+validation PPL with both native gate emission rates strictly below40%. No qualifying
+run means an error, without a fallback. `--reference A` (or B/C/D) provides an
+explicit override. It prepares only E/F/G and reuses stage1's frozen source; it
+does not resume weights or rerun the anchor. Both commands prepare only. After an explicit launch request, use
+`prepare_pg19_fusion_queue --manifest MANIFEST --launch` for either queue.

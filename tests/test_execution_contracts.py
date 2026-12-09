@@ -113,7 +113,6 @@ def test_capture_staging_preserves_gapped_masks_and_expanded_values():
 
 
 def test_native_hierarchy_is_default_without_calibration(monkeypatch):
-    import importlib.util
     from experiments.tools.config import normalize_config
     from model.runtime.execution import TrainingExecution
     from model.runtime.native_variable import NativeVariableRegions
@@ -133,9 +132,6 @@ def test_native_hierarchy_is_default_without_calibration(monkeypatch):
     reference_model=next(iter(models(reference,'cpu').values()))
     assert TrainingExecution(reference_model,None,reference).backbone is None
     assert not build_parser().parse_args(['train','--output','unused','--no-optimize-routes']).optimize_routes
-    for name in ('cuda_runtime.allocation','cuda_runtime.residency',
-                 'experiments.tools.replay_costs','model.runtime.shared_downstream'):
-        assert importlib.util.find_spec(name) is None
 
 
 def test_fixed_cache_admission_exact_variants_and_clear():
@@ -217,7 +213,7 @@ def test_native_variable_bucket_gradients_optimizer_and_rng(group):
     runtime.clear()
 
 
-def test_consolidated_runtime_imports_without_forwarding_modules():
+def test_runtime_imports_and_dependency_boundary():
     import ast
     import importlib
     from pathlib import Path
@@ -227,14 +223,87 @@ def test_consolidated_runtime_imports_without_forwarding_modules():
     for package in (cuda_runtime, model.runtime):
         for entry in pkgutil.iter_modules(package.__path__):
             importlib.import_module(package.__name__ + '.' + entry.name)
-    for name in ('cuda_runtime.regions', 'cuda_runtime.accounting',
-                 'model.runtime.compiled_baseline', 'model.runtime.static_baseline_step',
-                 'model.runtime.region_graph', 'model.runtime.policy_graph',
-                 'model.runtime.compiled_attention', 'model.runtime.fused_regions'):
-        assert importlib.util.find_spec(name) is None
     for path in Path(cuda_runtime.__file__).parent.glob('*.py'):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.ImportFrom):
                 assert not (node.module or '').startswith('model')
             if isinstance(node, ast.Import):
                 assert not any(alias.name.startswith('model') for alias in node.names)
+
+
+def test_cpp_cache_paths_are_quoted_without_changing_flags(monkeypatch):
+    import shlex
+    from torch._inductor.cpp_builder import CppBuilder,BuildOptionsBase
+    from cuda_runtime.compile import _guard_cpp_paths
+    # Restore native class methods after this isolated command-building check.
+    monkeypatch.setattr(CppBuilder,'get_command_line',CppBuilder.get_command_line)
+    monkeypatch.setattr(CppBuilder,'__init__',CppBuilder.__init__)
+    _guard_cpp_paths();installed=CppBuilder.get_command_line;_guard_cpp_paths()
+    assert CppBuilder.get_command_line is installed
+    source='/cache with spaces/generated.cpp'
+    builder=CppBuilder('generated',[source],BuildOptionsBase(compiler='g++',cflags=['O3','shared']),output_dir='/cache with spaces')
+    command=shlex.split(builder.get_command_line())
+    assert command[0]=='g++' and source in command
+    assert command[command.index('-o')+1]=='/cache with spaces/generated.so'
+    assert '-O3' in command and '-shared' in command
+    assert builder._quoted_source_paths==(source,)
+    from cuda_runtime.compile import _quote_command_paths
+    header='/cache with spaces/generated.h';pch=header+'.gch'
+    command=f'g++ -x c++-header {header} -o {pch}'
+    expected=['g++','-x','c++-header',header,'-o',pch]
+    fixed=_quote_command_paths(command,[header,pch])
+    assert shlex.split(fixed)==expected
+    assert _quote_command_paths(fixed,[header,pch])==fixed
+
+
+def test_three_scale_adapter_preserves_gradients_and_compiler_dispatch(monkeypatch):
+    import copy
+    from types import SimpleNamespace
+    from experiments.tools.config import normalize_config
+    from experiments.tools.model_factory import models
+    from model.runtime.native_variable import ThreeScaleVariableRegions
+    from tests.attention_reference import cpu_attention
+    config=normalize_config(dict(output='unused',layers_per_scale=[[1,1,1]],
+        width=8,head_dim=4,length=16,batch_size=2,group_size=2,
+        scale_mixers=['swa','global-rope','global-rope'],decoder_depths=[1,1],
+        emission_ceilings=[.5,.8],lambda_emit_levels=[.1,.2],
+        lambda_gate_softplus_levels=[.05,.005],gate_softplus_power=2.,
+        latent_ntp='low_rank',latent_ntp_weights=[0.,1.]))
+    fast=cpu_attention(next(iter(models(config,'cpu').values())))
+    reference=copy.deepcopy(fast)
+    runtime=ThreeScaleVariableRegions(fast)
+    tokens=torch.randint(256,(2,16))
+    for empty in (False,True):
+        lower=torch.zeros(2,2,16,dtype=torch.bool)
+        if not empty:
+            lower[0,0,::4]=True
+            lower[0,1,::3]=True
+        upper=torch.ones_like(lower)
+        for model in (fast,reference):model.zero_grad(set_to_none=True)
+        rng=torch.get_rng_state()
+        got=fast(tokens,2,actions=(lower,upper),stage_backbone=runtime)
+        expected=reference(tokens,2,actions=(lower,upper))
+        assert torch.equal(rng,torch.get_rng_state())
+        for key in ('loss','byte_costs','latent_ntp_loss'):
+            torch.testing.assert_close(got[key],expected[key])
+        got['loss'].backward();expected['loss'].backward()
+        for p,q in zip(fast.parameters(),reference.parameters()):
+            assert (p.grad is None)==(q.grad is None)
+            if p.grad is not None:torch.testing.assert_close(p.grad,q.grad)
+        runtime.step_boundary()
+    runtime.clear()
+    # Exercise CUDA dispatch contracts without another GPU compilation campaign.
+    calls=[]
+    def compiler(model,*args):
+        calls.append(model)
+        return 'compiled'
+    for name in ('middle_compiler','downstream_compiler','upper_compiler'):
+        monkeypatch.setattr(runtime,name,compiler)
+    monkeypatch.setattr('model.runtime.native_variable.attention_resources',lambda *args:None)
+    fine=SimpleNamespace(is_cuda=True,device=torch.device('cpu'))
+    middle=torch.empty(2,1,2,8);capacity=torch.empty(2)
+    assert runtime.middle(fine,None,lower,None,capacity)=='compiled'
+    assert runtime.upper_loss(fine,())=='compiled'
+    assert runtime.downstream('selected',tokens,fine,None,lower,middle,None,
+        upper,None,capacity,False,None,True,False,False)=='compiled'
+    assert calls==[fast,fast,fast]

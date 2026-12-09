@@ -5,6 +5,8 @@ plots and checkpoints belong in ignored `runs/`.
 
 | Document | Scope |
 | --- | --- |
+| [PG19_THREE_SCALE_RESULTS.md](PG19_THREE_SCALE_RESULTS.md) | Three-scale penalty, latent NTP, middle-mixer and depth comparisons |
+| [THREE_SCALE_IMPLEMENTATION.md](THREE_SCALE_IMPLEMENTATION.md) | Three-scale integration and verification scope |
 | [IMPLEMENTATION_REFERENCE.md](IMPLEMENTATION_REFERENCE.md) | Current methodology, execution contracts and workflows |
 | [NATIVE_EXECUTION_PROFILE.md](NATIVE_EXECUTION_PROFILE.md) | Native dispatch and integrated compiler measurements |
 | [PG19_256D_FUSION_COMPARISON.md](PG19_256D_FUSION_COMPARISON.md) | Earlier 256D baseline and fusion experiments |

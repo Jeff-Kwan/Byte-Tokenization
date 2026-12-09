@@ -1,6 +1,14 @@
+import pytest
 import json
 from types import SimpleNamespace
 from experiments.pg19_queue import queue
+
+
+def test_head_dimension_is_validated_before_scale_width_arithmetic():
+    from experiments.tools.config import normalize_config
+    with pytest.raises(ValueError, match='head_dim must be positive'):
+        normalize_config(dict(output='unused', layers_per_scale=[[1,1,1]],
+                              width=8, head_dim=0, scale_widths=[8,8,8]))
 
 
 def test_queue_only_trains_and_continues_after_failure(tmp_path,monkeypatch):
@@ -104,3 +112,48 @@ def test_old_dedup_setting_is_discarded_not_reenabled():
     from experiments.tools.config import normalize_config
     config = normalize_config(dict(output='unused', deduplicate_routes=True))
     assert not hasattr(config, 'deduplicate_routes')
+
+
+def test_three_scale_config_and_direct_constructor_reject_invalid_upper_settings():
+    from experiments.tools.config import normalize_config
+    from model.architecture.three_scale import ThreeScaleHierarchy
+    base = dict(output='unused', layers_per_scale=[[1, 1, 2]], width=8, head_dim=4)
+    config = normalize_config(dict(base, routing_decays=[.9, .99], decoder_depths=[0, 1],
+        latent_ntp='low_rank', latent_ntp_weights=[.1, 1.], latent_ntp_bottlenecks=[4, 4]))
+    assert config.routing_decays == [.9, .99] and config.decoder_depths == [0, 1]
+    for update in (dict(routing_decays=[.9, 1.1]), dict(lambda_emit_levels=[0., -1.]),
+                   dict(lambda_gate_softplus_levels=[0., float('nan')]),
+                   dict(lambda_gate_confidence_levels=[0., -1.]),
+                   dict(emission_ceilings=[.5, 0.]), dict(decoder_depths=[0, -1]),
+                   dict(latent_ntp='low_rank', latent_ntp_weights=[0., -1.]),
+                   dict(latent_ntp='low_rank', latent_ntp_bottlenecks=[4, 8])):
+        with pytest.raises(ValueError):
+            normalize_config(dict(base, **update))
+        with pytest.raises(ValueError):
+            ThreeScaleHierarchy((1, 1, 2), dim=8, heads=2, **update)
+    with pytest.raises(ValueError, match='three-scale'):
+        normalize_config(dict(base, layers_per_scale=[[1, 2]], routing_decays=[.9, .99]))
+
+
+def test_stage2_selects_lowest_validation_ppl_below_both_native_caps(tmp_path):
+    import json
+    import pytest
+    from experiments.prepare_pg19_three_scale_queue import select_reference
+    runs=[]
+    for letter,ppl,rates in [('A',2.1,[.4,.2]),('B',2.2,[.2,.41]),('C',2.8,[.2,.3]),('D',2.7,[.3,.39])]:
+        output=tmp_path/letter;output.mkdir()
+        report=dict(split='validation',emission_policy='threshold-0.5',models={'model':dict(byte_perplexity=ppl,
+            gates=[dict(eligible=100,emitted=int(rate*100),emission_frequency=rate) for rate in rates])})
+        (output/'evaluation.json').write_text(json.dumps(report))
+        runs.append(dict(name=letter,output=str(output)))
+    spec=dict(runs=runs);manifest=tmp_path/'manifest.json'
+    (tmp_path/'complete.json').write_text(json.dumps(dict(runs=[dict(name=row['name'],status='completed') for row in runs])))
+    chosen,evidence=select_reference(manifest,spec)
+    assert chosen=='D' and [r['qualifies'] for r in evidence['runs']]==[False,False,True,True]
+    for row in runs:
+        path=tmp_path/row['name']/'evaluation.json';report=json.loads(path.read_text())
+        report['models']['model']['gates'][1]['emission_frequency']=.4
+        path.write_text(json.dumps(report))
+    with pytest.raises(ValueError,match='no fallback'):select_reference(manifest,spec)
+    (tmp_path/'complete.json').write_text(json.dumps(dict(runs=[dict(name='A',status='completed')])))
+    with pytest.raises(ValueError,match='must finish'):select_reference(manifest,spec)

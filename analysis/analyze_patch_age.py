@@ -128,7 +128,8 @@ def main():
     for label,z in data.items():
         report['models'][label]=summarize(z['costs'],z['emissions'],args.bins,args.max_age,seed=meta['seed'] if args.bootstrap_seed is None else args.bootstrap_seed,bootstrap=args.bootstrap)
         report['models'][label].update(byte_nll=float(z['costs'][:,1:].mean()) if raw.shape[1]>1 else None,
-                                      emission_rate=float(z['emissions'].mean()))
+                                      emission_rate=float(z['emissions'].sum()/z.get('eligible',np.ones(raw.shape,dtype=bool)).sum()) if z.get('eligible',np.ones(raw.shape,dtype=bool)).any() else None,
+                                      byte_equivalent_emission_rate=float(z['emissions'].mean()))
     write_results(report,args.output,args.plot_max_age,args.min_count)
     print(args.output/'REPORT.md')
 

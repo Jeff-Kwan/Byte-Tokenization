@@ -44,6 +44,26 @@ def build_parser():
     training.add_argument("--coarse-mixer", choices=["swa", "global-rope"], default="swa",
                           help="coarse-stage mixer: existing SWA or global Flash SDPA with coarse-index RoPE")
     training.add_argument("--coarse-width", type=int, help="coarse channel width for a two-scale hierarchy; fine/post width follows --width")
+    training.add_argument("--scale-widths", type=int, nargs=3,
+                          help="three-scale widths in byte, middle, top order (default --width throughout)")
+    training.add_argument("--scale-mixers", choices=["swa", "global-rope"], nargs=3,
+                          help="three-scale mixers in byte, middle, top order")
+    training.add_argument("--decoder-depths", type=int, nargs=2,
+                          help="three-scale decoder depths for receiving byte, middle scales")
+    training.add_argument("--routing-decays", type=float, nargs=2,
+                          help="three-scale gate discounts, both per raw byte; default broadcasts --routing-decay")
+    training.add_argument("--lambda-emit-levels", type=float, nargs=2,
+                          help="three-scale probability penalty weights, byte then middle gate")
+    training.add_argument("--lambda-gate-softplus-levels", type=float, nargs=2,
+                          help="three-scale softplus penalty weights, byte then middle gate")
+    training.add_argument("--lambda-gate-confidence-levels", type=float, nargs=2,
+                          help="three-scale confidence penalty weights, byte then middle gate")
+    training.add_argument("--emission-ceilings", type=lambda x: None if x.lower() == 'none' else float(x), nargs=2,
+                          help="three-scale truncation ceilings, byte then middle gate; defaults to scalar ceiling")
+    training.add_argument("--latent-ntp-weights", type=float, nargs=2,
+                          help="three-scale latent weights for middle and top; default enabled objective uses top only")
+    training.add_argument("--latent-ntp-bottlenecks", type=int, nargs=2,
+                          help="three-scale middle/top latent widths; default half of each scale width")
     training.add_argument("--layer-mixers", nargs="+", choices=["swa","global-rope"], help="per-block mixers for a variable-width baseline")
     training.add_argument("--layer-widths", type=int, nargs="+", help="per-block widths for a single-scale baseline; normalized linear projections at width changes")
     training.add_argument("--attention-window", type=int, default=128)
@@ -161,6 +181,9 @@ def pg19_config():
 
 
 def validate_training(config):
+    for field in ('steps', 'length', 'batch_size', 'eval_windows', 'log_every', 'head_dim', 'width', 'checkpoint_every', 'group_size'):
+        if getattr(config, field) < 1:
+            raise ValueError(f'{field} must be positive')
     if not math.isfinite(config.lambda_gate_softplus) or config.lambda_gate_softplus < 0:
         raise ValueError('softplus penalty weight must be finite and nonnegative')
     if not math.isfinite(config.gate_softplus_power) or config.gate_softplus_power < 1:
@@ -169,20 +192,53 @@ def validate_training(config):
         raise ValueError('dense latent NTP is retired; choose none or low_rank')
     if not math.isfinite(config.lambda_latent_ntp) or config.lambda_latent_ntp < 0:
         raise ValueError('latent NTP weight must be finite and nonnegative')
+    three_fields = ('scale_widths', 'scale_mixers', 'decoder_depths', 'routing_decays',
+                    'lambda_emit_levels', 'lambda_gate_softplus_levels',
+                    'lambda_gate_confidence_levels', 'emission_ceilings',
+                    'latent_ntp_weights', 'latent_ntp_bottlenecks')
+    if any(getattr(config, field) is not None for field in three_fields):
+        if any(len(layers) != 3 for layers in config.layers_per_scale):
+            raise ValueError('per-scale settings require three-scale model specifications')
+    if config.scale_widths is not None:
+        heads = config.width // config.head_dim
+        if len(config.scale_widths) != 3 or not heads or any(type(w) is not int or w < 1 or w % heads for w in config.scale_widths):
+            raise ValueError('three scale widths must be positive multiples of the attention head count')
+        if config.scale_widths[0] != config.width:
+            raise ValueError('the first scale width must equal --width')
+    if config.scale_mixers is not None and (len(config.scale_mixers) != 3 or config.scale_mixers[0] != 'swa' or any(m not in ('swa', 'global-rope') for m in config.scale_mixers)):
+        raise ValueError('supply byte SWA and two SWA/global-rope mixers')
+    if config.decoder_depths is not None and (len(config.decoder_depths) != 2 or any(type(n) is not int or n < 0 for n in config.decoder_depths)):
+        raise ValueError('supply two nonnegative decoder depths in byte, middle order')
+    if config.routing_decays is not None and (len(config.routing_decays) != 2 or any(not math.isfinite(g) or not 0 <= g <= 1 for g in config.routing_decays)):
+        raise ValueError('supply two per-byte routing discounts in [0,1]')
+    for field in ('lambda_emit_levels', 'lambda_gate_softplus_levels', 'lambda_gate_confidence_levels', 'latent_ntp_weights'):
+        value = getattr(config, field)
+        if value is not None and (len(value) != 2 or any(not math.isfinite(w) or w < 0 for w in value)):
+            raise ValueError(f'{field} requires two finite nonnegative weights')
+    if config.emission_ceilings is not None and (len(config.emission_ceilings) != 2 or any(x is not None and (not math.isfinite(x) or not 0 < x <= 1) for x in config.emission_ceilings)):
+        raise ValueError('supply two truncation ceilings in (0,1] or none')
+    if config.latent_ntp == 'none' and (config.latent_ntp_weights is not None or config.latent_ntp_bottlenecks is not None):
+        raise ValueError('per-scale latent settings require --latent-ntp low_rank')
+    if config.latent_ntp_bottlenecks is not None and config.latent_ntp_bottleneck is not None:
+        raise ValueError('choose scalar or per-scale latent bottlenecks')
     if config.latent_ntp != 'none':
-        if config.layer_widths or any(len(layers) != 2 for layers in config.layers_per_scale):
-            raise ValueError('latent NTP requires a two-scale hierarchy')
-        width = config.coarse_width or config.width
-        rank = width // 2 if config.latent_ntp_bottleneck is None else config.latent_ntp_bottleneck
-        if type(rank) is not int or not 0 < rank < width:
-            raise ValueError('latent NTP bottleneck must be an integer between 1 and coarse width - 1')
+        if config.layer_widths or any(len(layers) not in (2, 3) for layers in config.layers_per_scale):
+            raise ValueError('latent NTP requires a two- or three-scale hierarchy')
+        if all(len(layers) == 3 for layers in config.layers_per_scale):
+            widths = (config.scale_widths or [config.width] * 3)[1:]
+            ranks = config.latent_ntp_bottlenecks or [config.latent_ntp_bottleneck] * 2
+        else:
+            widths, ranks = [config.coarse_width or config.width], [config.latent_ntp_bottleneck]
+        if len(ranks) != len(widths):
+            raise ValueError('supply one latent bottleneck per compressed scale')
+        for width, rank in zip(widths, ranks):
+            rank = width // 2 if rank is None else rank
+            if type(rank) is not int or not 0 < rank < width:
+                raise ValueError('latent NTP bottleneck must be an integer between 1 and scale width - 1')
     if not math.isfinite(config.min_lr) or not 0 <= config.min_lr <= config.lr:
         raise ValueError('min LR must be finite and between zero and peak LR')
     if config.max_grad_norm is not None and (not math.isfinite(config.max_grad_norm) or config.max_grad_norm <= 0):
         raise ValueError('max gradient norm must be finite and positive')
-    for field in ('steps', 'length', 'batch_size', 'eval_windows', 'log_every', 'head_dim', 'width', 'checkpoint_every', 'group_size'):
-        if getattr(config, field) < 1:
-            raise ValueError(f'{field} must be positive')
     if config.epochs is not None and config.epochs < 1:
         raise ValueError('epochs must be positive')
     hierarchy = any(len(layers)>1 for layers in config.layers_per_scale)

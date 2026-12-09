@@ -11,6 +11,7 @@ def objective(logits, eligible):
     model.routing_decay = 1.
     model.lambda_emit = .1
     model.lambda_gate_softplus = 0.
+    model.gate_softplus_power = 1.
     actions = torch.zeros_like(eligible)
     costs = torch.zeros_like(eligible, dtype=logits.dtype)
     return model._result(None, None, [(logits, actions, eligible)],

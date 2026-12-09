@@ -15,8 +15,9 @@ class TrainingExecution:
             from model.runtime.baseline import compile_baseline
             self.compiled = compile_baseline(model, config.length)
         elif model.gates and config.compile and model.optimize_routes:
-            from model.runtime.native_variable import NativeVariableRegions
-            self.backbone = NativeVariableRegions(model)
+            from model.runtime.native_variable import NativeVariableRegions, ThreeScaleVariableRegions
+            adapter = ThreeScaleVariableRegions if len(model.gates) == 2 else NativeVariableRegions
+            self.backbone = adapter(model)
 
     def __call__(self, tokens, **kwargs):
         if self.full_step:

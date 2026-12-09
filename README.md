@@ -1,6 +1,6 @@
 # Byte Tokenization
 
-Learned byte compression for language models: baselines and two-scale hierarchies.
+Learned byte compression for language models: baselines and two-/three-scale hierarchies.
 
 ## Repository structure
 
@@ -58,10 +58,11 @@ Keep `TORCH_CUBLAS_WORKSPACE_CACHE` unset or zero.
 ```
 
 Use saved configs for model/training settings. Current PG19 hierarchy presets use
-an adjustable 50% per-window emission ceiling (`--emission-ceiling`, `none` to
-remove it). Each route retains its earliest budgeted emissions; all windows
-continue prediction training. Training filters
-all-NUL windows. [Protocol, ceiling behavior and rationale](docs/reports/IMPLEMENTATION_REFERENCE.md#environment-and-training-protocol).
+an adjustable per-window emission ceiling (`--emission-ceiling`, default 50%;
+`none` disables it). Three-scale models accept independent lower/upper values
+with `--emission-ceilings LOWER UPPER`. Each route retains its earliest budgeted
+emissions; all windows continue prediction training. Training filters all-NUL
+windows. [Protocol, ceiling behavior and rationale](docs/reports/IMPLEMENTATION_REFERENCE.md#environment-and-training-protocol).
 
 Temporary scripts belong in `tmp/`; datasets and generated artifacts stay out of
 Git. READMEs contain navigation and usage. Keep explanations, results and

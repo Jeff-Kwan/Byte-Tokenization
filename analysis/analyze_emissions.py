@@ -20,7 +20,7 @@ def render(raw,mask):
         np.split(raw,np.flatnonzero(mask)+1)).replace('\n','\\n').replace('\r','\\r')
 
 
-def gate_confidence(probabilities, emissions):
+def gate_confidence(probabilities, emissions, eligible=None):
     """Modal Bernoulli confidence, split by observed emission decision.
 
     Uses eligible placement positions (all but the last window byte). Missing
@@ -31,12 +31,15 @@ def gate_confidence(probabilities, emissions):
     p=np.asarray(probabilities,dtype=np.float64)
     if p.shape!=emissions.shape or not np.isfinite(p).all() or np.any((p<0)|(p>1)):
         raise ValueError('gate probabilities must be finite aligned arrays in [0,1]')
-    p=p[:,:-1];mask=emissions[:,:-1]
+    available = np.ones(emissions.shape, dtype=bool) if eligible is None else np.asarray(eligible)
+    if available.shape != emissions.shape or available.dtype != np.bool_:
+        raise ValueError('eligibility must be boolean and aligned with emissions')
+    p=p[:,:-1];mask=emissions[:,:-1];available=available[:,:-1]
     confidence=np.maximum(p,1-p)
     tiny=np.finfo(p.dtype).tiny
     entropy=-(p*np.log2(np.maximum(p,tiny))+(1-p)*np.log2(np.maximum(1-p,tiny)))
     groups={}
-    for name,keep in (('all',np.ones(p.shape,dtype=bool)),('emit',mask),('skip',~mask)):
+    for name,keep in (('all',available),('emit',mask & available),('skip',~mask & available)):
         values=confidence[keep]
         groups[name]=dict(positions=int(values.size),
             mean_probability=float(p[keep].mean()) if values.size else None,
@@ -55,6 +58,9 @@ def summarize(raw, data, *, offset_range=3, example_bytes=220, examples=3):
     for z in data.values():
         if z['emissions'].shape!=raw.shape or z['emissions'].dtype!=np.bool_ or z['costs'].shape!=raw.shape:
             raise ValueError('unaligned costs/emission arrays')
+        eligible = z.get('eligible')
+        if eligible is not None and (eligible.shape != raw.shape or eligible.dtype != np.bool_ or np.any(z['emissions'] & ~eligible)):
+            raise ValueError('invalid eligibility for emissions')
     prev,nxt=raw[:,:-1],raw[:,1:]
     pw,nw=word(prev),word(nxt)
     space=np.isin(prev,list(b' \t\n\r\v\f'));next_space=np.isin(nxt,list(b' \t\n\r\v\f'))
@@ -66,15 +72,17 @@ def summarize(raw, data, *, offset_range=3, example_bytes=220, examples=3):
         after_vowel=vowels,after_consonant=pw&~vowels&~((prev>=48)&(prev<=57)),
         after_ascii_punctuation=(prev>=33)&(prev<=126)&~pw)
     if prev.shape[1]:flags['after_first_word_character'][:,0]=False
-    opp=np.bincount(prev.ravel(),minlength=256)
     result=dict(windows=len(raw),bytes=int(raw.size),
         cut_convention='A cut follows the emitted byte: raw[j]|raw[j+1]. ASCII alphanumeric word runs; categories overlap.',
-        denominator='Placement excludes final window byte, which has no following byte; split-word statistics exclude edge-truncated and single-character words.',models={},pairs={})
+        denominator='Emission rates and conditional character rates use eligible native decisions projected to bytes, excluding the final byte; absent upper decisions are unavailable. Word split statistics use all complete ASCII words, excluding single-character words.',models={},pairs={})
     masks={name:z['emissions'][:,:-1] for name,z in data.items()}
     for name,z in data.items():
-        mask=masks[name];n=int(mask.sum());rate=ratio(n,mask.size);cats={}
+        mask=masks[name]
+        eligible=z.get('eligible',np.ones(raw.shape,dtype=bool))[:,:-1]
+        n=int(mask.sum());rate=ratio(n,int(eligible.sum()));cats={}
+        opp=np.bincount(prev[eligible],minlength=256)
         for category,f in flags.items():
-            at=int((mask&f).sum());op=int(f.sum());conditional=ratio(at,op)
+            at=int((mask&f).sum());op=int((f & eligible).sum());conditional=ratio(at,op)
             cats[category]=dict(emissions=at,share=ratio(at,n),opportunities=op,
                 emission_probability=conditional,lift=conditional/rate if rate and conditional is not None else None)
         histogram=np.bincount(prev[mask],minlength=256)
@@ -91,8 +99,8 @@ def summarize(raw, data, *, offset_range=3, example_bytes=220, examples=3):
             for k in np.flatnonzero(counts):
                 before=word_lengths.get(int(k),(0,0));word_lengths[int(k)]=(before[0]+int(counts[k]),before[1]+int(divided[k]))
         lengths=np.concatenate(length_arrays)
-        result['models'][name]=dict(emissions=n,rate=rate,categories=cats,
-            gate_confidence=gate_confidence(z.get('probabilities'),z['emissions']),
+        result['models'][name]=dict(emissions=n,rate=rate,byte_equivalent_emission_rate=ratio(n,mask.size),eligible_positions=int(eligible.sum()),categories=cats,
+            gate_confidence=gate_confidence(z.get('probabilities'),z['emissions'],z.get('eligible')),
             per_byte_emission_probability={str(i):dict(character=repr(chr(i)),occurrences=int(opp[i]),emissions=int(histogram[i]),probability=float(rates[i])) for i in np.flatnonzero(opp)},
             fraction_positions_with_near_fixed_character_rate=ratio(opp[(rates<.01)|(rates>.99)].sum(),opp.sum()),
             top_emission_bytes=[dict(byte=int(i),character=repr(chr(i)),share=float(histogram[i]/n)) for i in np.argsort(histogram)[::-1][:16] if histogram[i]] if n else [],
@@ -165,11 +173,11 @@ def write_results(report,output):
     def pct(x):return 'n/a' if x is None else f'{100*x:.2f}%'
     def number(x):return 'n/a' if x is None else f'{x:.2f}'
     lines=['# Emission behavior','',report['cut_convention'],'',report['denominator'],'',
-        '| Model | Emission | Cuts after whitespace | Cuts inside words | Words split | Mean/median/P90 bytes |','|---|---:|---:|---:|---:|---|']
+        '| Model | Native emission | Byte-equivalent emission | Cuts after whitespace | Cuts inside words | Words split | Mean/median/P90 bytes |','|---|---:|---:|---:|---:|---:|---|']
     for name,z in report['models'].items():
-        c=z['categories'];lines.append(f"| {name} | {pct(z['rate'])} | {pct(c['after_whitespace']['share'])} | {pct(c['inside_word']['share'])} | {pct(z['word_split_fraction'])} | {number(z['mean_patch_length'])}/{number(z['median_patch_length'])}/{number(z['p90_patch_length'])} |")
+        c=z['categories'];lines.append(f"| {name} | {pct(z['rate'])} | {pct(z['byte_equivalent_emission_rate'])} | {pct(c['after_whitespace']['share'])} | {pct(c['inside_word']['share'])} | {pct(z['word_split_fraction'])} | {number(z['mean_patch_length'])}/{number(z['median_patch_length'])}/{number(z['p90_patch_length'])} |")
     lines+=['','## Gate confidence','',
-        'Confidence = max(p, 1-p); entropy is Bernoulli entropy in bits. Same positions as placement statistics.',
+        'Confidence = max(p, 1-p); entropy is Bernoulli entropy in bits. Only eligible native decisions, projected to bytes, are included; unavailable upper decisions are excluded.',
         '', '| Model | Decisions | Positions | Mean p | Mean confidence | Entropy bits | Confidence >=99% |',
         '|---|---|---:|---:|---:|---:|---:|']
     for name,z in report['models'].items():

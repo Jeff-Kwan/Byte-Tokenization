@@ -1,10 +1,8 @@
 """Fusion compilation traces the actual module configuration and methods."""
-import copy
 import pytest
 import torch
 from model.architecture.scale_integration import FiLMFusion, CoModulationFusion, align_completed
 from model.architecture.slot_fusion import SlotCrossAttentionFusion, _fourway
-from cuda_runtime.compile import CompiledMethod
 
 
 @pytest.mark.parametrize('kind', ['film', 'co-modulation'])

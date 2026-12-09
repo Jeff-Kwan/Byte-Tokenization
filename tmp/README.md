@@ -8,6 +8,6 @@ Only this README is tracked in Git; everything else in this directory is ignored
 Keep all temporary scripts and tests here. Move reusable code into the
 appropriate maintained directory rather than making it depend on `tmp/`.
 
-Permanent profiling tools belong in `profiling/`, diagnostics in `diagnostics/`,
+Permanent profiling and load tools belong in `diagnostics/`,
 and research probes in `analysis/`. Datasets and run artifacts keep their existing
 locations outside Git.

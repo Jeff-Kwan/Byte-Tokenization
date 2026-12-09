@@ -4,7 +4,34 @@ No model imports or mathematical reconstruction. Adapters prepare resources and
 supply the module/method; native PyTorch guards trace architecture changes.
 """
 import types
+import functools
+import shlex
 import torch
+
+
+def _guard_cpp_paths():
+    """Quote generated source/output paths omitted by the 2.15 command builder.
+
+    Inductor subsequently shlex-splits this command. This guard changes only
+    command quoting, never generated math, compilation flags or cache ownership.
+    """
+    from torch._inductor.cpp_builder import CppBuilder
+    original=CppBuilder.get_command_line
+    if getattr(original,'_quoted_cache_paths',False):return
+    @functools.wraps(original)
+    def command(builder):
+        value=original(builder)
+        paths=(*getattr(builder,'_quoted_source_paths',builder._orig_source_paths),builder._target_file)
+        return _quote_command_paths(value,paths)
+
+    command._quoted_cache_paths=True
+    CppBuilder.get_command_line=command
+    initializer=CppBuilder.__init__
+    @functools.wraps(initializer)
+    def initialize(builder,name,sources,*args,**kwargs):
+        initializer(builder,name,sources,*args,**kwargs)
+        builder._quoted_source_paths=(sources,) if isinstance(sources,str) else tuple(sources)
+    CppBuilder.__init__=initialize
 
 
 def _call_method(module, name, *args):
@@ -47,6 +74,7 @@ class CompiledMethod:
                tuple(self.argument_key(x) for x in args))
         compiled = self.variants.get(key)
         if compiled is None:
+            _guard_cpp_paths()
             code = _call_method.__code__.replace(co_name=f'{self.name}_variant_{len(self.variants)}')
             function = types.FunctionType(code, _call_method.__globals__, code.co_name)
             options = dict(fullgraph=self.fullgraph, dynamic=self.dynamic)
@@ -55,3 +83,16 @@ class CompiledMethod:
             compiled = torch.compile(function, **options)
             self.variants[key] = compiled
         return compiled(module, self.name, *args)
+
+
+def _quote_command_paths(command,paths):
+    """One original-command pass: a source may prefix its .gch target."""
+    import re
+    variants=[]
+    for path in sorted(set(paths),key=len,reverse=True):
+        if any(c.isspace() for c in path):
+            variants.extend((shlex.quote(path),'"'+path+'"',path))
+    if not variants:return command
+    pattern='|'.join(re.escape(value) for value in variants)
+    originals=set(paths)
+    return re.sub(pattern,lambda match:shlex.quote(match[0]) if match[0] in originals else match[0],command)

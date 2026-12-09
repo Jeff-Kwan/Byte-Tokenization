@@ -23,7 +23,10 @@ Reusable checkpoint analyses. Keep one script per analysis.
 
 Both analysis scripts can collect or reuse the shared inference cache and expose
 `summarize()` for arrays. Models and dimensions come from saved configurations.
-Use `--help` for checkpoint selection, binning and example options.
+Use `--level 0` for byte decisions or `--level 1` for middle decisions. Upper
+boundaries are mapped to raw-byte timestamps; confidence excludes unavailable
+decisions. A cache records one immutable level. Use `--help` for checkpoint
+selection, binning and example options.
 
 Save generated reports, plots and caches in `runs/`.
 [Definitions, interpretation and generation details](../docs/reports/IMPLEMENTATION_REFERENCE.md#analysis-definitions-and-generation)

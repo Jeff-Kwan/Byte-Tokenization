@@ -58,7 +58,8 @@ def initial_reference(config, instances, stream, starts, device, lengths=None):
             with autocast(device):
                 result = validation_score(model, tokens, valid, config)
             add_valid_metrics(metrics, result, tokens, real_lengths)
-            masks.extend(tuple(mask[row:row+1,:,:n].cpu() for mask in result['actions'])
+            masks.extend(tuple((mask[row:row+1, :, :n] if level == 0 else mask[row:row+1]).cpu()
+                               for level, mask in enumerate(result['actions']))
                          for row,n in enumerate(real_lengths))
             del result
         reference["models"][name] = {"masks": masks, "metrics": metrics.summary()}
@@ -66,18 +67,43 @@ def initial_reference(config, instances, stream, starts, device, lengths=None):
 
 
 
-def randomized_routes(actions, generator, lengths=None):
+def randomized_routes(actions, generator, lengths=None, eligible=None):
+    if len(actions) > 1:
+        if eligible is None or len(eligible) != len(actions):
+            raise ValueError('native-axis interventions need each level eligibility')
+        # Lower permutations preserve each route's completed count, hence upper
+        # eligibility; upper positions are native middle-token indices.
+        lower = randomized_routes(actions[:1], generator, lengths)[0]
+        upper = torch.zeros_like(actions[1])
+        counts = eligible[1].sum(-1).cpu().tolist()
+        for row, route_counts in enumerate(counts):
+            for route, count in enumerate(route_counts):
+                order = torch.rand(count, generator=generator).argsort().to(upper.device)
+                upper[row, route, :count] = actions[1][row, route, :count].gather(0, order)
+        return lower, upper
     if lengths is not None:
         shuffled = tuple(torch.zeros_like(mask) for mask in actions)
         for row, length in enumerate(lengths):
             values = randomized_routes(tuple(mask[row:row+1,:,:length] for mask in actions), generator)
             for target, value in zip(shuffled, values):target[row:row+1,:,:length] = value
         return shuffled
-    # A common permutation preserves nesting and the count of effective
-    # boundaries at every level. The final byte cannot affect a future byte.
+    # Preserve the byte gate's final decision, which has no predictive future.
     order = torch.rand(actions[0][..., :-1].shape, generator=generator).argsort(-1).to(actions[0].device)
     return tuple(torch.cat((mask[..., :-1].gather(-1, order), mask[..., -1:]), -1) for mask in actions)
 
+
+
+def _byte_boundaries(result, length):
+    """Map native boundary masks to bytes for text examples only."""
+    if 'byte_times' not in result:
+        return result['actions']
+    projected = []
+    for mask, available, times in zip(result['actions'], result['eligible'], result['byte_times'], strict=True):
+        keep = mask & available & (times >= 0) & (times < length)
+        index = times.clamp(0, length-1).long()
+        values = torch.zeros((*mask.shape[:2], length), device=mask.device, dtype=torch.int64)
+        projected.append(values.scatter_add_(2, index, keep.long()).bool())
+    return tuple(projected)
 
 
 @torch.no_grad()
@@ -105,14 +131,18 @@ def evaluate_models(config, instances, reference, device):
                 result = validation_score(model, tokens, valid, config)
                 add_valid_metrics(learned, result, tokens, real_lengths)
                 actions = result["actions"]
-                del result
                 if not diagnostics or not actions:
+                    del result
                     continue
-                random_masks = randomized_routes(actions, shuffle, real_lengths)
+                random_masks = randomized_routes(actions, shuffle, real_lengths, result['eligible'])
+                learned_boundaries = _byte_boundaries(result, config.length)
+                del result
                 initial = []
                 for level in range(len(actions)):
-                    rows = [F.pad(saved['masks'][offset+row][level].to(device),
-                                  (0,config.length-n)) for row,n in enumerate(real_lengths)]
+                    rows = [saved['masks'][offset+row][level].to(device)
+                            for row in range(len(real_lengths))]
+                    width = config.length if level == 0 else max(row.size(-1) for row in rows)
+                    rows = [F.pad(row, (0,width-row.size(-1))) for row in rows]
                     rows += [torch.zeros_like(rows[0]) for _ in range(config.batch_size-len(rows))]
                     initial.append(torch.cat(rows,0))
                 modes = (("initialization_routes",tuple(initial),False),
@@ -121,12 +151,14 @@ def evaluate_models(config, instances, reference, device):
                 for mode, masks, ablate in modes:
                     replay = validation_score(model,tokens,valid,config,actions=masks,ablate_coarse=ablate)
                     add_valid_metrics(controls.setdefault(mode,Metrics(config)),replay,tokens,real_lengths)
+                    if mode == 'randomized_routes':
+                        randomized_boundaries = _byte_boundaries(replay, config.length)
                     del replay
                 for row,n in enumerate(real_lengths):
                     if offset+row >= 3:break
                     examples.append(dict(offset=starts[offset+row],
-                        learned=[boundary_example(tokens[row:row+1,:n],m[row:row+1,:,:n]) for m in actions],
-                        randomized=[boundary_example(tokens[row:row+1,:n],m[row:row+1,:,:n]) for m in random_masks]))
+                        learned=[boundary_example(tokens[row:row+1,:n],m[row:row+1,:,:n]) for m in learned_boundaries],
+                        randomized=[boundary_example(tokens[row:row+1,:n],m[row:row+1,:,:n]) for m in randomized_boundaries]))
         report["models"][name] = learned.summary()
         if controls:
             comparison = {mode: metrics.summary() for mode, metrics in controls.items()}

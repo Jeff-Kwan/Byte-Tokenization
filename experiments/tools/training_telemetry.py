@@ -2,6 +2,7 @@
 import bisect
 import json
 from collections import Counter
+from contextlib import contextmanager
 from itertools import accumulate
 
 
@@ -33,9 +34,14 @@ class TrainingTelemetry:
         for row,(a,e,used) in enumerate(zip(counts,eligible,executed)):
             identity=self.context[row];key=(self.step,identity['batch_row'])
             if key not in self._seen:self.examined+=1;self._seen.add(key)
-            if not (self.levels>1 and level==0):
-                self.actual[f'selected_level{level}']+=used[0]
-                self.actual[f'reward_level{level}']+=sum(used[1:])
+            if self.levels > 1 and level == 0:
+                # Every middle route produces an upper policy with gradients.
+                self.actual['middle_level0'] += sum(used)
+                self.actual['selected_decode_level0'] += used[0]
+                self.actual['reward_decode_level0'] += sum(used[1:])
+            else:
+                self.actual[f'selected_level{level}'] += used[0]
+                self.actual[f'reward_level{level}'] += sum(used[1:])
             if a == used:continue
             self.level_triggers[level]+=1
             self.removed+=sum(a)-sum(used)
@@ -79,7 +85,6 @@ def compact_replay_stats(stats):
     return regions
 
 
-from contextlib import contextmanager
 @contextmanager
 def buffered_telemetry(trackers):
     try:yield

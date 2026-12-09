@@ -38,3 +38,56 @@ def test_no_dense_mask_and_replay_adapter_contract():
     m.prepare(old.size(1)+1,'cpu')
     assert resources[0][0] is old and m.rope_cos is not old
     with pytest.raises(ValueError):GlobalAttention(position_encoding='alibi')
+
+
+@pytest.mark.gpu
+def test_variable_swa_does_not_recompile_per_length():
+    """Middle-scale SWA must not specialize once per compressed length."""
+    if not torch.cuda.is_available():pytest.skip('CUDA unavailable')
+    from model.architecture.attention_hierarchy import LocalAttentionBlock
+    from cuda_runtime.compile import CompiledMethod
+    from torch._inductor import compile as inductor_compile
+    module=LocalAttentionBlock(32,2,64).cuda()
+    module.attention.prepare(1536,'cuda')
+    resource=module.attention.block_mask
+    graphs=[]
+    def backend(graph,inputs):
+        graphs.append(graph)
+        return inductor_compile(graph,inputs)
+    compiled=CompiledMethod('_forward',backend=backend)
+    startup_graphs=None
+    for length in range(256,1409,128):
+        module.attention.prepare(length,torch.device('cuda',torch.cuda.current_device()))
+        assert module.attention.block_mask is resource
+        module.zero_grad(set_to_none=True)
+        x=torch.randn(2,length,32,device='cuda',requires_grad=True)
+        with torch.autocast('cuda',dtype=torch.bfloat16):
+            result=compiled(module,x)
+        assert torch.isfinite(result).all()
+        result.float().square().mean().backward()
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+        if startup_graphs is None:startup_graphs=len(graphs)
+        assert len(graphs)==startup_graphs
+    assert startup_graphs>0
+
+
+def test_local_mask_capacity_and_cropping(monkeypatch):
+    import model.architecture.local_attention as local
+    from torch.nn.attention.flex_attention import create_block_mask
+    monkeypatch.setattr(local,'create_block_mask',
+        lambda *args,**kwargs:create_block_mask(*args,**dict(kwargs,_compile=False)))
+    module=local.LocalAttention(8,2,64)
+    module.prepare(513,'cpu')
+    original=module.block_mask
+    for length in (127,128,129,257,513):
+        module.prepare(length,'cpu')
+        assert module.block_mask is original
+        cropped=original._adjust(length,length)
+        fresh=create_block_mask(original.mask_mod,None,None,length,length,device='cpu')
+        assert cropped.seq_lengths==(length,length)
+        for name in ('kv_num_blocks','q_num_blocks','full_kv_num_blocks','full_q_num_blocks'):
+            torch.testing.assert_close(getattr(cropped,name),getattr(fresh,name))
+        torch.testing.assert_close(cropped.to_dense(),fresh.to_dense())
+    module.prepare(1025,'cpu')
+    assert module.block_mask is not original
+    assert original.seq_lengths==(1024,1024) # prior capture resources stay intact

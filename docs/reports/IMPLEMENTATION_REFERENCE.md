@@ -17,8 +17,11 @@ the legacy stream cache restores unsafe workspace behavior.
 ```
 
 Use saved configs for exact model/training settings. Current hierarchy training
-uses one byte-NTP gradient route and sampled no-grad reward routes. Every
-sampled route executes independently, including identical masks. The selected NTP route runs first, followed by packed no-grad reward routes.
+uses one byte-NTP gradient route and sampled reward routes. In three-scale models,
+all middle encoder/upper-policy routes remain differentiable; only work after the
+upper gate splits into selected NTP and packed no-grad rewards. Every sampled
+route executes independently, including identical masks. The selected NTP route
+runs first, followed by packed no-grad reward routes.
 Variable pooling/coarse/fusion/decoder work uses compiled native execution.
 Fixed encoder/gate, pooling preparation, policy/layout and joint loss retain replay. Model, objective and execution code share one
 mathematical implementation. Validation uses deterministic p>=0.5 emissions by
@@ -156,7 +159,7 @@ and generic runtime modules do not import model code.
 
 `TrainingExecution(model, optimizer, config)` is the shared training/diagnostic
 entrypoint. For a compiled optimized hierarchy, it constructs
-`NativeVariableRegions` directly. `finish_step()` follows each optimizer update;
+`NativeVariableRegions` for two scales or `ThreeScaleVariableRegions` for three. `finish_step()` follows each optimizer update;
 `close()` safely releases retained state. Native optimized execution is the hierarchy default. `--no-optimize-routes`
 selects the explicit reference route, and existing compilation controls remain
 available.
@@ -167,19 +170,17 @@ stays separate so all-off routes do not change unused pooling gradients from
 None into zero. Sampling remains outside replay and consumes the original full
 random tensor once per real forward. Fixed capture warmup does not sample.
 
-The selected byte-NTP route runs before the packed no-grad rewards. Variable
-pooling, coarse layers, fusion, byte decoder and logits/CE invoke the actual
+For two scales, the selected byte-NTP route runs before the packed no-grad
+rewards. Variable pooling, coarse layers, fusion, byte decoder and logits/CE invoke the actual
 model methods inside one combined downstream compilation region. The existing host metadata read provides emission counts and
 ceiling decisions. Native calls round positive coarse demand upward to the
 128-token grid before pooling and interval construction, bounded by the byte
 horizon. Zero stays zero, keeping unused pooling/coarse gradients None. Group
 size remains configurable (default G2); masks are never deduplicated.
 
-Ceiling-rejected rows remain padded in selected and reward work, with prediction
-losses and policy credit masked as before. Entirely rejected groups skip prediction
-and retain the existing emission-penalty behavior in skip mode. Truncate mode
-executes every window with capped boundaries instead. Byte costs remain
-separate from optional latent-loss statistics and diagnostic logits.
+Truncation executes every window with capped boundaries; no window or prediction
+loss is rejected. Byte costs remain separate from optional latent-loss statistics
+and diagnostic logits.
 
 Baselines retain actual-method compilation and eligible fixed-shape complete-step
 forward/backward/AdamW replay. Their full-step invocation already includes backward
@@ -226,6 +227,82 @@ original window denominator. Route scheduling, metadata transfer and ceiling
 execution filtering belong in `model/runtime/routed_execution.py`.
 
 Use [`tmp/`](../../tmp/README.md) for one-off objective checks; keep reusable formulas here and persistent correctness controls in `tests/`.
+
+## Three-scale composition and credit
+
+`ThreeScaleHierarchy` adds exactly one middle→top edge to the existing model
+modules. There is no arbitrary-depth executor. Existing baseline/two-scale module
+names, parameter initialization and checkpoint interfaces are retained.
+`--layers-per-scale 1 1 2 --decoder-depths 1 1` denotes byte/middle/top encoders,
+then receiving byte/middle decoder depths; decoder list order is **byte, middle**,
+not execution order. `--scale-widths` and `--scale-mixers` use byte, middle, top
+order. The byte encoder/decoders use SWA; middle/top encoders select SWA or causal
+global attention with index RoPE. The scalar two-scale controls remain unchanged.
+
+Each original byte window has G paired complete trajectories, not G². Byte
+encoding/gate 0 and byte pooling/fusion preparation are shared. Lower pooling,
+the middle encoder and gate 1 execute with gradients for **all G routes**.
+Gate-1 score gradients reach middle layers, lower pooling and byte encoding,
+including routes not selected for direct byte prediction. Only after gate 1 does
+execution split: one selected top/fusion/decoder/NTP path with gradients, then
+G−1 packed no-grad reward paths. Middle states are reused; upper K/V/prefix
+preparation is performed after this split. There is no second middle encoder pass.
+
+Only completed patches are pooled, with no forced final emission. Each real
+middle token carries its exclusive raw-byte end. Gate 1 acts at that end minus
+one; top boundaries compose through the same map. Inclusive completed-patch
+fusion lets a boundary at byte t first affect prediction of byte t+1. Padded
+middle states are explicitly masked: a zero input is not assumed to produce a
+zero gate output. Zero top capacity still permits middle decoding; zero middle
+capacity uses byte-only conditioning. Mixed empty rows remain padded.
+
+Both policies use the **same detached raw-byte NTP losses**. For route i, subtract
+the leave-one-out peer cost at every byte. A decision at raw-byte t receives the
+future suffix from t+1 onward, discounted per byte and divided by byte-window
+length. Gate 1 gathers this suffix at its mapped byte timestamp, not its native
+token index. Scores sum over eligible decisions, average over original B/G, then
+sum over gates; there is no upper token-count normalization. Anchor-first
+centering preserves exactly zero credit for identical cost tensors.
+`--routing-decays GAMMA0 GAMMA1` sets independent **per-raw-byte** discounts;
+omission broadcasts `--routing-decay`. Distinct discounts require distinct byte
+suffixes. Final-byte and padded decisions have zero predictive credit. Discounts
+below one intentionally change credit horizons; unequal discounts are not an
+exact gradient of one shared undiscounted sequence loss.
+
+Per-level `--lambda-emit-levels`, `--lambda-gate-softplus-levels` and
+`--lambda-gate-confidence-levels` override scalar broadcast weights. Probability
+and softplus means use each original window's eligible sequence/group entries
+before squaring or raising to k. Empty upper windows contribute connected zero.
+These are local differentiable regularizers; no lower occupancy-score correction
+for the upper regularizer is introduced. Latent losses are not added to RL rewards.
+
+`--emission-ceilings X0 X1` applies earliest-boundary truncation independently on
+each native axis; scalar `--emission-ceiling` broadcasts when the pair is omitted.
+Upper eligibility comes from executed lower patches. Rewards use executed masks,
+while both score terms retain original samples, including post-cap actions. Caps
+bound actual counts, not guaranteed VRAM. Validation is uncapped at both gates.
+
+The runtime compiles two variable model methods: lower pooling→middle/gate 1,
+and upper pooling→top→middle decoder→byte decoder/readout. Each compressed axis
+independently rounds positive lengths to 128; zero remains zero. RoPE capacities
+stay stable and Flex sparse metadata retains the nonzero-head-stride adjustment.
+Byte encoder/gate, separate byte preparation, lower layout and first-gate joint
+loss retain fixed replay; upper policy/loss stays native. Sampling occurs outside
+capture once per level, byte first then middle. Upper draws use padded [B,G,S1];
+padding is ignored, but changing alignment can change future RNG consumption.
+Supplied actions consume no draws. One compact count transfer per dependent
+level supplies capacities and telemetry without per-row host reads.
+
+Three-scale latent NTP remains selected-only, low-rank full-state prediction.
+`--latent-ntp low_rank` defaults to top placement; `--latent-ntp-weights W0 W1`
+sets middle/top placement and weights explicitly, with zero disabling that
+predictor. `--latent-ntp-bottlenecks R0 R1` sets each rank; defaults are half of
+the receiving scale's width. Middle prediction reads the final middle state after
+top fusion/decoder and targets the next normalized lower pooled input. Top
+prediction reads the top backbone and targets the next normalized top pooled
+input. Targets detach; real adjacent pairs never cross rows or unfinished tails.
+Separate `latent_ntp_levels` losses/pairs identify each edge; no zero/one-patch
+predictor call is inserted merely to manufacture zero gradients.
 
 ## Model responsibilities
 
@@ -291,6 +368,13 @@ the rolling checkpoint every 1,000 steps unless explicitly configured otherwise.
 Metrics retain byte NLL, emission frequency/mean p, latent loss/pair count, step
 wall time, NVML utilization, allocator VRAM, fixed-region captures/hits/time,
 native call counts, actual/padded token volume and cumulative capped-window counts.
+For three scales, capped windows are counted once across both levels, with
+separate level trigger counts. `middle_level0` actual/padded volume covers all G
+middle-policy routes; `selected_decode_level0`/`reward_decode_level0` describe
+middle decoder work, and `selected_level1`/`reward_level1` describe top tokens.
+Upper gate rates and histograms use native middle-token units; the byte-equivalent
+frequency divides emitted upper tokens by eligible original byte decisions.
+Per-level latent numerators/pair counts join the same packed metrics transfer.
 Sparse truncation events preserve recoverable source-window identities and sampled
 and executed route counts; they are buffered, not flushed each step. Telemetry
 reports `windows_capped`, `capped_percent` and `emissions_removed`. Sampled
@@ -330,7 +414,13 @@ include mean p, mean/median max(p,1-p), Bernoulli entropy in bits, and fractions
 with confidence >=90%, >=99% and >=99.9%. These are probability statistics;
 saturated sigmoid outputs do not recover logit magnitude. JSON and Markdown
 include confidence summaries; `gate-confidence.csv` provides tabular groups.
-New shared caches store probabilities from the same inference pass. Older caches
+`--level 0` selects byte decisions; `--level 1` selects middle decisions. Upper
+boundaries project to raw bytes through their endpoint maps for patch age and
+text placement. Native emission rates divide by eligible middle decisions;
+byte-equivalent rates use raw bytes. Missing upper decisions are **unavailable**,
+never skip decisions or p=0 observations in confidence summaries. New v2 caches
+record an immutable level, eligibility and native byte timestamps in addition to
+probabilities from the same inference pass. Older caches
 remain readable and explicitly report unavailable confidence; recollect to obtain
 it. Empty groups have zero count and null statistics.
 
@@ -402,8 +492,8 @@ keeps predictor gradients None, even in a larger padded native bucket: the adapt
 uses the existing host emission count to skip the unused predictor, preserving
 its optimizer-participation contract.
 
-Per-window loss sums/counts travel as an optional third selected-predictor
-output. The weighted scalar is added outside the parameter-free result replay
+For two scales, per-window loss sums/counts travel as an optional third
+selected-predictor output. The weighted scalar is added outside the parameter-free result replay
 region, keeping byte costs and RL returns unchanged. Only the selected gradient
 route computes the auxiliary loss; no-grad rewards and validation omit it. The
 actual predictor method is compiled when model compilation is enabled. Its
@@ -477,3 +567,54 @@ physical metadata layout rule when compiled with the downstream region.
 This layout issue was confined to the temporary combined-compilation experiment;
 no previously completed production learned results were implicated. The fixed
 candidate passed trained-checkpoint verification before production integration.
+
+
+### Generated C++ cache paths
+
+PyTorch 2.15's C++ command builder leaves generated source/output paths unquoted.
+A cache root containing spaces can therefore fail when a compiled region emits
+a CPU scalar kernel (including the upper policy objective). `CompiledMethod`
+installs an idempotent command-quoting guard, retaining the actual source arguments
+at builder initialization; `_orig_source_paths` alone is empty for local builds.
+Only shell tokenization changes. Cache location, generated math, compiler flags,
+backend ownership and warmed dispatch remain unchanged. The guard does not
+suppress compiler failures or switch execution backends.
+
+### Variable-length SWA mask resources
+
+SWA and global RoPE resources reserve the configured input horizon at model setup;
+standalone modules grow capacity as needed. SWA retains a capacity mask, and uses
+PyTorch's `BlockMask._adjust` to derive an exact-length view inside the compiled
+math. Its logical sequence lengths therefore follow the activation's symbolic
+length rather than a static module attribute. The exact-capacity path reuses the
+mask directly. Causality, window width and attention equations are unchanged;
+attention still computes only the requested sequence, not the reserved horizon.
+
+This matters for three-scale middle decoding (and any variable-length SWA stage).
+An exact-length module mask forces FlexAttention's shape equality check to
+specialize the activation length despite `dynamic=True`. Two-scale global-coarse
+models decode with SWA only at the fixed byte length and did not expose that
+combination. Resource growth or genuine execution-context changes can still
+compile a new variant; changing lengths within a prepared capacity must not
+require one variant per length. No compiler limit is raised.
+
+### Shared native helpers and CPU setup
+
+Three-scale native adapters call `CompiledMethod` on the actual model's
+`middle_policy`, `downstream` and `upper_objective` methods. They do not register
+additional wrapper modules or duplicate these methods' equations. Explicit
+adapter arguments describe downstream tensors; positional-index extraction and
+unused two-scale wrapper construction are removed. Checkpoint parameter names,
+parameter identities, selected/reward ordering and fixed-region ownership remain
+unchanged.
+
+Two- and three-scale probability/softplus regularizers share
+`regularization_loss`; confidence aggregation retains its existing normalization.
+Routing telemetry uses one decoder for the compact sampled/eligible/executed
+counts, with an explicit emission level and metadata-length validation.
+
+Model construction reserves attention resources through the existing generic
+resource interface only on CUDA. CPU models prepare resources on demand. The
+previous unconditional SWA setup could invoke `create_block_mask` compilation
+during CPU construction; the correction removes that unintended side effect
+without changing GPU training math or previously collected GPU results.

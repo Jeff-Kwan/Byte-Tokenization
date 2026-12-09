@@ -1,5 +1,4 @@
 """Runner reporting and timeout logic without starting CUDA or another suite."""
-import xml.etree.ElementTree as ET
 from tests.check import coverage, BUDGETS
 
 

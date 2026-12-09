@@ -36,8 +36,8 @@ class NativeVariableRegions:
     """
 
     def __init__(self, model):
-        if len(model.gates) != 1 or not model.optimize_routes:
-            raise ValueError('native-variable execution requires an optimized two-scale hierarchy')
+        if len(model.gates) not in (1, 2) or not model.optimize_routes:
+            raise ValueError('native-variable execution requires an optimized hierarchy')
         self.model = model
         self.coarse_bucket_size = model.coarse_bucket_size
         self.upstream = UpstreamGraphs(model)
@@ -46,7 +46,7 @@ class NativeVariableRegions:
         self._calls = dict(selected=0, reward=0)
         self._capacities = dict(selected=set(), reward=set())
         self._completion = None
-        self.region = NativeRouteRegion(model)
+        self.region = NativeRouteRegion(model) if len(model.gates) == 1 else None
         self.fine_prepared = None
         self.capacity_views = {}
 
@@ -114,7 +114,59 @@ class NativeVariableRegions:
     def clear(self):
         if next(self.model.parameters()).is_cuda:
             torch.cuda.synchronize()
-        self.upstream.clear(); self.layout.clear(); self.result.clear()
+        self.upstream.clear()
+        self.layout.clear()
+        self.result.clear()
         self._completion = None
         self.fine_prepared = None
         self.capacity_views.clear()
+
+
+class ThreeScaleVariableRegions(NativeVariableRegions):
+    """Same fixed byte regions; two native variable regions, no graph scheduler."""
+
+    def __init__(self, model):
+        if len(model.gates) != 2:
+            raise ValueError('three-scale model required')
+        super().__init__(model)
+        self.middle_compiler = CompiledMethod('middle_policy')
+        self.downstream_compiler = CompiledMethod('downstream')
+        self.upper_compiler = CompiledMethod('upper_objective')
+        self._calls['middle'] = 0
+        self._capacities['middle'] = set()
+
+    def upper_loss(self, costs, policy):
+        if costs.is_cuda:
+            return self.upper_compiler(self.model, costs, *policy)
+        return self.model.upper_objective(costs, *policy)
+
+    def middle(self, fine, prepared, masks, rows, capacity):
+        n = capacity.shape[0]
+        if fine.is_cuda and n:
+            attention_resources([self.model.stages[1]], n, fine.device)
+        self._calls['middle'] += 1
+        self._capacities['middle'].add(n)
+        args = (fine, prepared, masks, rows, capacity)
+        if fine.is_cuda:
+            return self.middle_compiler(self.model, *args)
+        return self.model.middle_policy(*args)
+
+    def downstream(self, role, tokens, fine, rows, lower_masks, middle,
+                   middle_pooled, upper_masks, prepared, capacity, ablate,
+                   fine_prepared, identity_rows, latent_middle, latent_top):
+        n, s = capacity.shape[0], middle.size(2)
+        if fine.is_cuda:
+            if n:
+                attention_resources([self.model.stages[2]], n, fine.device)
+            if s:
+                attention_resources([self.model.middle_post], s, fine.device)
+            if self.model.post is not None:
+                attention_resources([self.model.post], tokens.size(1), fine.device)
+        self._calls[role] += 1
+        self._capacities[role].add((s, n))
+        args = (tokens, fine, rows, lower_masks, middle, middle_pooled,
+                upper_masks, prepared, capacity, ablate, fine_prepared,
+                identity_rows, latent_middle, latent_top)
+        if fine.is_cuda:
+            return self.downstream_compiler(self.model, *args)
+        return self.model.downstream(*args)

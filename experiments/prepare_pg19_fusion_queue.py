@@ -52,7 +52,7 @@ def prepare(output, runs=None):
             hashes[str(relative)]=hashlib.sha256(dest.read_bytes()).hexdigest()
     configs=output/'configs';configs.mkdir();entries=[]
     for index,(name,preset) in enumerate(RUNS if runs is None else runs,1):
-        c=json.loads((ROOT/'configs'/preset).read_text())
+        c=dict(preset) if isinstance(preset,dict) else json.loads((ROOT/'configs'/preset).read_text())
         c['filter_all_nul_windows']=True
         c['output']=str(output/f'{index:02d}-{name}')
         config=configs/f'{index:02d}-{name}.json';config.write_text(json.dumps(c,indent=2)+'\n')

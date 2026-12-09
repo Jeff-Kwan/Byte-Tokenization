@@ -172,7 +172,7 @@ def execute(args):
             execution=TrainingExecution(model,optimizer,config)
         stack.callback(execution.close)
         graph=execution.backbone
-        observer=Observer(output/'ceiling_events.jsonl',model_name=name)
+        observer=Observer(output/'ceiling_events.jsonl',model_name=name,levels=len(model.gates))
         model.training_observer=observer
         stack.callback(observer.flush)
         report.update(model=name,parameters=sum(p.numel() for p in model.parameters()),
@@ -210,8 +210,15 @@ def execute(args):
                 value=getattr(graph,method,None)
                 if value is not None:setattr(graph,method,meter.wrap(value,method))
         if graph is not None:
-            graph.selected=meter.wrap(graph.selected,'ntp')
-            graph.reward=meter.wrap(graph.reward,'reward')
+            if len(model.gates)==2:
+                wrap_method(graph,'middle','middle_policy')
+                downstream=graph.downstream
+                def run_downstream(role,*a,**k):
+                    with region('downstream.'+role):return downstream(role,*a,**k)
+                graph.downstream=run_downstream
+            else:
+                graph.selected=meter.wrap(graph.selected,'ntp')
+                graph.reward=meter.wrap(graph.reward,'reward')
 
         def backward_ranges(loss):
             handles=[]

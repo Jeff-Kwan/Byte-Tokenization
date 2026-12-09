@@ -20,8 +20,30 @@ def probe_parser(description):
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--windows', type=int, help='shared full validation windows (collection default 32)')
     parser.add_argument('--seed', type=int, help='collection seed (default 1234); cached geometry is immutable')
+    parser.add_argument('--level', type=int, help='emission level, byte=0, middle=1 (collection default 0)')
     parser.add_argument('--threshold', type=float, help='deterministic emission threshold (collection default 0.5)')
     return parser
+
+
+def project_policy(result, level, length):
+    """Project one route's native decisions to raw bytes; absent decisions stay unavailable."""
+    actions = result['actions'][level][:, 0]
+    probabilities = result['probabilities'][level][:, 0]
+    eligible = result['eligible'][level][:, 0]
+    if 'byte_times' in result:
+        times = result['byte_times'][level][:, 0]
+    elif level == 0:
+        times = torch.arange(length, device=actions.device).expand_as(actions)
+    else:
+        raise ValueError('upper policy needs explicit raw-byte decision timestamps')
+    valid = eligible & (times >= 0) & (times < length)
+    index = times.clamp(0, length-1).long()
+    shape = (actions.size(0), length)
+    def scatter(values):
+        return values.new_zeros(shape).scatter_add_(1, index, values * valid)
+    return dict(emissions=scatter(actions.to(torch.int64)).bool(),
+                probabilities=scatter(probabilities), eligible=scatter(valid.to(torch.int64)).bool(),
+                byte_times=times)
 
 
 def probe_data(args):
@@ -45,16 +67,24 @@ def probe_data(args):
 
     def load(cache):
         meta = json.loads((cache / 'probe-manifest.json').read_text())
-        if meta.get('schema') != 'byte-emission-probe-v1' or not meta.get('models'):
+        if meta.get('schema') not in ('byte-emission-probe-v1', 'byte-emission-probe-v2') or not meta.get('models'):
             raise ValueError('unsupported probe cache schema')
+        level = meta.get('level', 0)
+        if type(level) is not int or level < 0 or (meta['schema'] == 'byte-emission-probe-v1' and level != 0):
+            raise ValueError('invalid cached emission level')
         raw = np.load(cache / 'tokens.npy', allow_pickle=False)
         if raw.ndim != 2 or raw.dtype != np.uint8 or raw.shape != (meta['window_count'], meta['window_length']):
             raise ValueError('invalid cached token geometry')
         arrays = {}
         for entry in meta['models']:
             with np.load(cache / entry['arrays'], allow_pickle=False) as archive:
+                if meta['schema'] == 'byte-emission-probe-v2' and not {'eligible', 'probabilities', 'byte_times', 'native_eligible'} <= set(archive.files):
+                    raise ValueError('v2 cache requires explicit native eligibility and timestamps')
+                times = archive['byte_times'] if 'byte_times' in archive else None
+                native = archive['native_eligible'] if 'native_eligible' in archive else None
                 costs, masks = archive['costs'], archive['emissions']
                 probabilities = archive['probabilities'] if 'probabilities' in archive else None
+                eligible = archive['eligible'] if 'eligible' in archive else np.ones(raw.shape, dtype=bool)
             if costs.shape != raw.shape or masks.shape != raw.shape or masks.dtype != np.bool_:
                 raise ValueError('probe arrays must match the shared [windows, bytes] tokens')
             if not np.isfinite(costs).all():
@@ -65,7 +95,21 @@ def probe_data(args):
                     not np.isfinite(probabilities).all() or
                     np.any((probabilities < 0) | (probabilities > 1))):
                 raise ValueError('gate probabilities must be finite aligned arrays in [0,1]')
-            arrays[entry['label']] = dict(costs=costs, emissions=masks, probabilities=probabilities)
+            if eligible.shape != raw.shape or eligible.dtype != np.bool_ or np.any(masks & ~eligible):
+                raise ValueError('invalid cached policy eligibility')
+            if times is not None or native is not None:
+                if times is None or native is None or times.ndim != 2 or times.shape != native.shape or times.shape[0] != len(raw) or native.dtype != np.bool_ or not np.issubdtype(times.dtype, np.integer):
+                    raise ValueError('invalid native policy timestamp geometry')
+                mapped = np.zeros(raw.shape, dtype=bool)
+                for row, (position, available) in enumerate(zip(times, native)):
+                    observed = position[available]
+                    if np.any((observed < 0) | (observed >= raw.shape[1])) or np.any(observed[1:] <= observed[:-1]):
+                        raise ValueError('eligible native timestamps must be unique increasing raw-byte positions')
+                    mapped[row, observed] = True
+                if not np.array_equal(mapped, eligible):
+                    raise ValueError('native timestamps disagree with projected eligibility')
+            arrays[entry['label']] = dict(costs=costs, emissions=masks, probabilities=probabilities, eligible=eligible,
+                                          byte_times=times, native_eligible=native)
         return meta, raw, arrays
 
     args.output.mkdir(parents=True, exist_ok=True)
@@ -74,6 +118,8 @@ def probe_data(args):
             raise ValueError('checkpoint/key/label overrides apply to --runs only')
         cached = load(args.cache)
         meta = cached[0]
+        if getattr(args, 'level', None) is not None and args.level != meta.get('level', 0):
+            raise ValueError('cached emission level is immutable; collect a new cache')
         if args.seed is not None and args.seed != meta['seed']:
             raise ValueError('cached collection seed is immutable; collect a new cache')
         if args.windows is not None and args.windows != meta['window_count']:
@@ -81,6 +127,9 @@ def probe_data(args):
         if args.threshold is not None and args.threshold != meta['policy']['threshold']:
             raise ValueError('cached emission threshold is immutable; collect a new cache')
         return cached
+    level = 0 if getattr(args, 'level', None) is None else args.level
+    if level < 0:
+        raise ValueError('emission level must be nonnegative')
     count = 32 if args.windows is None else args.windows
     threshold = .5 if args.threshold is None else args.threshold
     if count < 1 or not 0 <= threshold <= 1:
@@ -117,7 +166,7 @@ def probe_data(args):
     raw = np.stack([stream[start:start+first.length] for start in starts])
     cache.mkdir()
     np.save(cache / 'tokens.npy', raw, allow_pickle=False)
-    meta = dict(schema='byte-emission-probe-v1', split='validation', seed=seed,
+    meta = dict(schema='byte-emission-probe-v2', split='validation', seed=seed, level=level,
                 policy=dict(kind='deterministic-threshold', threshold=threshold),
                 data=dict(path=str(corpus.resolve()), sha256=sha(corpus)),
                 starts=starts, window_length=first.length, window_count=len(starts),
@@ -137,26 +186,33 @@ def probe_data(args):
             raise ValueError(f'unknown model key {key!r}; choices: {list(instances)}')
         model = instances.pop(key)
         del instances
-        if len(model.gates) != 1:
-            raise ValueError('these patch analyses require one byte-level emission gate; baselines have no patches')
+        if level >= len(model.gates):
+            raise ValueError(f'emission level {level} unavailable; model has {len(model.gates)} gates')
         saved = torch.load(checkpoint, map_location='cpu', weights_only=True)
         state = saved if all(isinstance(value, torch.Tensor) for value in saved.values()) else saved[key]
         model.load_state_dict(state)
         del saved, state
         model = model.to('cuda').eval()
-        costs, masks, probabilities = [], [], []
+        costs, masks, probabilities, eligibility, native_times, native_eligible = [], [], [], [], [], []
         with torch.no_grad():
             for _, tokens, valid, lengths in validation_batches(config, stream, starts, [first.length]*len(starts), 'cuda'):
                 with autocast(torch.device('cuda')):
                     result = model(tokens, 1, threshold=threshold, valid_lengths=valid)
                 n = len(lengths)
                 costs.append(result['byte_costs'][:n, 0].float().cpu().numpy())
-                masks.append(result['actions'][0][:n, 0].cpu().numpy())
-                probabilities.append(result['probabilities'][0][:n, 0].float().cpu().numpy())
+                chosen = project_policy(result, level, first.length)
+                masks.append(chosen['emissions'][:n].cpu().numpy())
+                probabilities.append(chosen['probabilities'][:n].float().cpu().numpy())
+                eligibility.append(chosen['eligible'][:n].cpu().numpy())
+                native_times.append(chosen['byte_times'][:n].cpu().numpy())
+                native_eligible.append(result['eligible'][level][:n, 0].cpu().numpy())
                 del result
         filename = f'model-{i:03d}.npz'
+        slots = max(a.shape[1] for a in native_times)
+        pad = lambda arrays, value: np.concatenate([np.pad(a, ((0,0),(0,slots-a.shape[1])), constant_values=value) for a in arrays])
         np.savez_compressed(cache / filename, costs=np.concatenate(costs), emissions=np.concatenate(masks),
-                            probabilities=np.concatenate(probabilities))
+                            probabilities=np.concatenate(probabilities), eligible=np.concatenate(eligibility),
+                            byte_times=pad(native_times, -1), native_eligible=pad(native_eligible, False))
         meta['models'].append(dict(label=label, run=str(run.resolve()), checkpoint=str(checkpoint.resolve()),
             checkpoint_sha256=sha(checkpoint), config_sha256=sha(run / 'config.json'), model_key=key, arrays=filename))
         print(f'{label}: collected {len(starts)} validation windows', flush=True)
