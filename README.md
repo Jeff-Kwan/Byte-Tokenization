@@ -47,15 +47,67 @@ directories (`.venv/`, `.runtime/`) are also ignored.
 | data/ | Ignored datasets and preparation metadata |
 | runs/ | Ignored generated logs, checkpoints, reports and probe caches |
 
-## Usage
+## Setup
 
-Run from the repository root with `.venv/bin/python` and PyTorch 2.15.0+cu132.
-Keep `TORCH_CUBLAS_WORKSPACE_CACHE` unset or zero.
+Use Linux x86-64, Python 3.12, an NVIDIA GPU/driver supporting CUDA 13.2, and a
+C++ toolchain (`g++`, `make`). Install `git`, Python's `venv` support and `tmux`
+(the latter is only needed for queue launching). The full-size configs target a
+32 GB GPU; keep their B/T/G unchanged when comparing reported results.
 
 ```bash
-.venv/bin/python -m experiments.tools.experiment train --help
+git clone https://github.com/Jeff-Kwan/Byte-Tokenization.git
+cd Byte-Tokenization
+python3.12 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip check
+```
+
+Create an isolated environment; do not inherit system site-packages. The pinned
+PyTorch 2.15.0+cu132 wheel comes from the official CUDA 13.2 index. Keep
+`TORCH_CUBLAS_WORKSPACE_CACHE` unset or zero. CUDA toolkit wheels do not replace
+the system NVIDIA driver. See [reproduction scope and checks](docs/reports/REPRODUCIBILITY.md).
+
+## Data and reproduction
+
+Run commands from the repository root. Preparation downloads the official PG19
+books, writes byte streams/book offsets and verifies the tracked fingerprints.
+Allow roughly 25 GB for raw download cache plus prepared data. It never trains.
+
+```bash
+.venv/bin/python -m experiments.prepare_pg19
+# Existing prepared corpus: verify without network or rewriting it.
+.venv/bin/python -m experiments.prepare_pg19 --verify
+
+# Generate portable study settings and frozen source; these commands only prepare.
+.venv/bin/python -m experiments.prepare_pg19_three_scale_queue \
+  --study middle-comparison --output runs/reproduce/middle
+.venv/bin/python -m experiments.prepare_pg19_three_scale_queue \
+  --study baselines --output runs/reproduce/baselines
+```
+
+The middle comparison contains the seven reported runs in order. The baselines
+study can retrain the matching low-LR [6]/[8] references. Also available:
+`--study upper-tenth` and the [staged penalty/discount study](experiments/README.md#staged-three-scale-queue).
+Configs are generated entirely from tracked presets; no saved weights or local
+run directories are required. Prepared manifests contain local resolved paths;
+regenerate them after moving machines.
+
+To train only when ready:
+
+```bash
+# Serial queue in tmux, skipping to the next arm after an individual failure.
+.venv/bin/python -m experiments.prepare_pg19_fusion_queue \
+  --manifest runs/reproduce/middle/manifest.json --launch
+# Or run one generated JSON config directly, without tmux.
+.venv/bin/python -m experiments.pg19_queue train-one \
+  --config runs/reproduce/middle/configs/01-baseline-6.json
 .venv/bin/python -m experiments.tools.experiment evaluate --output runs/MODEL
 ```
+
+Choose one training command, not both. There is no calibration or preflight.
+Short CPU controls: `.venv/bin/python -m tests.check cpu`. The separately invoked
+[GPU workflow](tests/README.md) includes compilation and is not run automatically.
 
 Use saved configs for model/training settings. Current PG19 hierarchy presets use
 an adjustable per-window emission ceiling (`--emission-ceiling`, default 50%;

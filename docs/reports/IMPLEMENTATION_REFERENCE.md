@@ -7,6 +7,10 @@ navigation and usage.
 
 ### Environment and commands
 
+[Installation, dependency pins and data commands](../../README.md#setup) and the
+[reproduction contract](REPRODUCIBILITY.md) describe fresh-machine setup and
+portable configurations for the reported studies.
+
 Run from the repository root with `.venv/bin/python`. The current runtime is
 PyTorch 2.15.0+cu132. Keep `TORCH_CUBLAS_WORKSPACE_CACHE` unset or zero; enabling
 the legacy stream cache restores unsafe workspace behavior.

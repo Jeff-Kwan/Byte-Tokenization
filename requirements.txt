@@ -1,0 +1,7 @@
+--extra-index-url https://download.pytorch.org/whl/cu132
+# Supported research environment; install with Python 3.12 in an isolated venv.
+torch==2.15.0+cu132
+triton==3.9.0
+numpy==2.5.5
+matplotlib==3.11.2
+pytest==9.2.0

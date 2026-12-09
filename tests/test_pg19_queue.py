@@ -157,3 +157,38 @@ def test_stage2_selects_lowest_validation_ppl_below_both_native_caps(tmp_path):
     with pytest.raises(ValueError,match='no fallback'):select_reference(manifest,spec)
     (tmp_path/'complete.json').write_text(json.dumps(dict(runs=[dict(name='A',status='completed')])))
     with pytest.raises(ValueError,match='must finish'):select_reference(manifest,spec)
+
+
+def test_portable_reported_studies_prepare_without_run_artifacts(tmp_path):
+    from pathlib import Path
+    from experiments.prepare_pg19_three_scale_queue import followup_study
+    from experiments.tools.config import load_config
+    for study,count in (('middle-comparison',7),('baselines',2),('upper-tenth',1)):
+        manifest=followup_study(tmp_path/study,study)
+        rows=json.loads(manifest.read_text())['runs']
+        assert len(rows)==count
+        configs=[load_config(row['config']) for row in rows]
+        for c in configs:
+            assert (c.width,c.head_dim,c.batch_size,c.length,c.seed)==(256,64,16,16384,5678)
+            assert c.lr==3e-4 and c.min_lr==3e-5 and c.epochs==1
+        assert not (manifest.parent/'status.json').exists()
+        assert (manifest.parent/'source/experiments/pg19-source.json').is_file()
+        if study=='middle-comparison':
+            assert configs[0].layer_mixers==['swa']+['global-rope']*4+['swa']
+            assert [c.scale_mixers[1] for c in configs[1:]]==['global-rope']*2+['swa']*2+['global-rope','swa']
+            assert [c.latent_ntp for c in configs[1:]]==['none','low_rank','none','low_rank','none','none']
+            for c in configs[1:]:
+                assert c.group_size==2 and c.emission_ceilings==[.5,.8]
+                assert c.lambda_gate_softplus_levels==[.05,.005] and c.routing_decays==[.999,.999]
+                assert c.lambda_emit_levels==c.lambda_gate_confidence_levels==[0.,0.]
+                if c.latent_ntp=='low_rank':
+                    assert c.latent_ntp_weights==[0.,1.] and c.latent_ntp_bottlenecks==[128,128]
+            assert configs[-1].layers_per_scale==[[1,2,2]] and configs[-1].decoder_depths==[2,1]
+        elif study=='upper-tenth':assert configs[0].emission_ceilings==[.5,.5]
+        else:assert configs[1].layer_mixers==['swa']+['global-rope']*6+['swa']
+    # Tracked presets must remain portable before normalization resolves paths.
+    root=Path(__file__).resolve().parents[1]
+    for path in (root/'configs').glob('*.json'):
+        values=json.loads(path.read_text())
+        assert not Path(values['data']).is_absolute(),path
+        assert not Path(values['output']).is_absolute(),path

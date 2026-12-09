@@ -5,6 +5,7 @@ plots and checkpoints belong in ignored `runs/`.
 
 | Document | Scope |
 | --- | --- |
+| [REPRODUCIBILITY.md](REPRODUCIBILITY.md) | Environment, PG19 conversion, portable study mapping and verification scope |
 | [PG19_THREE_SCALE_RESULTS.md](PG19_THREE_SCALE_RESULTS.md) | Three-scale penalty, latent NTP, middle-mixer and depth comparisons |
 | [THREE_SCALE_IMPLEMENTATION.md](THREE_SCALE_IMPLEMENTATION.md) | Three-scale integration and verification scope |
 | [IMPLEMENTATION_REFERENCE.md](IMPLEMENTATION_REFERENCE.md) | Current methodology, execution contracts and workflows |

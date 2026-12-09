@@ -27,3 +27,11 @@ defaults to G2 and executes every sampled route; baselines use G1.
 [Runtime usage](../model/runtime/README.md)
 
 Keep configuration drafts in `tmp/`, datasets in `data/`, and run artifacts in `runs/`.
+
+
+For exact settings used in the three-scale report, generate configs with
+`experiments.prepare_pg19_three_scale_queue --study NAME --output DIR`.
+The tracked base preset and study overrides supply all settings; historical run
+folders are not needed. `middle-comparison`, `upper-tenth`, `baselines` and the
+staged default are described in [experiments/](../experiments/README.md#reported-follow-ups).
+Older general presets are not all the same as the latest reported protocol.

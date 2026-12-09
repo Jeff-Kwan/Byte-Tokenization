@@ -25,7 +25,7 @@ def stage_one(output):
             lambda_gate_softplus_levels=[.05,.05] if softplus else [0.,0.],
             latent_ntp='low_rank' if latent else 'none',
             latent_ntp_weights=[0.,1.] if latent else None,
-            latent_ntp_bottlenecks=[128,128] if latent else None)
+            latent_ntp_bottlenecks=[w//2 for w in base['scale_widths'][1:]] if latent else None)
         config=vars(normalize_config(config))
         name=letter+'-'+('softplus' if softplus else 'probability')+('-latent' if latent else '')
         runs.append((name,config))
@@ -34,6 +34,47 @@ def stage_one(output):
     specification.update(study='three-scale-seven-run',stage=1,
         controls='Single seed5678; fresh initialization per arm; Stage2 defaults to lowest validation PPL with both native emission rates below40%.')
     write(manifest,specification)
+    return manifest
+
+
+def followup_study(output, study):
+    """Portable inputs for the reported follow-ups; never read ignored runs/."""
+    base = vars(load_config(ROOT/'configs/pg19-hierarchy-3scale-256d.json'))
+    base.update(lambda_emit_levels=[0.,0.], lambda_gate_confidence_levels=[0.,0.],
+                lambda_gate_softplus_levels=[.05,.005], gate_softplus_power=2.,
+                latent_ntp='none', latent_ntp_weights=None, latent_ntp_bottlenecks=None)
+    if study == 'upper-tenth':
+        runs = [('softplus-upper-tenth', base)]
+    else:
+        baseline = vars(load_config(ROOT/'configs/pg19-baseline-256d-8.json'))
+        def byte_model(depth):
+            return dict(baseline, layers_per_scale=[[depth]], layer_widths=[base['width']]*depth,
+                        layer_mixers=['swa']+['global-rope']*(depth-2)+['swa'],
+                        lr=base['lr'], min_lr=base['min_lr'], lambda_latent_ntp=0.)
+        if study == 'baselines':
+            runs = [('baseline-6', byte_model(6)), ('baseline-8', byte_model(8))]
+        elif study == 'middle-comparison':
+            runs = [('baseline-6', byte_model(6))]
+            for depths, decoders, mixer, latent in (
+                    ([1,1,2], [1,1], 'global-rope', False),
+                    ([1,1,2], [1,1], 'global-rope', True),
+                    ([1,1,2], [1,1], 'swa', False),
+                    ([1,1,2], [1,1], 'swa', True),
+                    ([1,2,2], [2,1], 'global-rope', False),
+                    ([1,2,2], [2,1], 'swa', False)):
+                config = dict(base, layers_per_scale=[depths], decoder_depths=decoders,
+                    post_fine_layers=decoders[0], scale_mixers=['swa',mixer,'global-rope'],
+                    emission_ceilings=[.5,.8], latent_ntp='low_rank' if latent else 'none',
+                    latent_ntp_weights=[0.,1.] if latent else None,
+                    latent_ntp_bottlenecks=[w//2 for w in base['scale_widths'][1:]] if latent else None)
+                name = '-'.join(map(str,depths))+'-middle-'+mixer+('-latent1' if latent else '')
+                runs.append((name, config))
+        else:
+            raise ValueError(f'unknown study: {study}')
+    manifest = prepare(output, [(name, vars(normalize_config(c))) for name,c in runs])
+    spec = json.loads(manifest.read_text())
+    spec.update(study=study, controls='Fresh seed5678; no weights resumed. Prepare only; explicit launch is separate.')
+    write(manifest, spec)
     return manifest
 
 
@@ -106,14 +147,20 @@ def main():
     parser.add_argument('--output',type=Path)
     parser.add_argument('--stage1-manifest',type=Path)
     parser.add_argument('--reference',choices=list('ABCD'),help='optional explicit A-D override; otherwise select lowest eligible validation PPL')
+    parser.add_argument('--study', choices=['stage1','upper-tenth','middle-comparison','baselines'], default='stage1',
+                        help='reported study to prepare; never launches training')
     args=parser.parse_args()
     if args.reference and not args.stage1_manifest:
         parser.error('--reference requires --stage1-manifest')
+    if args.stage1_manifest and args.study != 'stage1':
+        parser.error('--study cannot be combined with --stage1-manifest')
     stage=2 if args.stage1_manifest else 1
-    output=args.output or ROOT/'runs/pg19-16k'/('three-scale-stage'+str(stage)+'-'+datetime.now(ZoneInfo('Asia/Hong_Kong')).strftime('%Y%m%d-%H%M%S'))
-    manifest=(stage_two(output,args.stage1_manifest,args.reference) if stage==2 else stage_one(output))
+    label='stage'+str(stage) if args.study=='stage1' else args.study
+    output=args.output or ROOT/'runs/pg19-16k'/('three-scale-'+label+'-'+datetime.now(ZoneInfo('Asia/Hong_Kong')).strftime('%Y%m%d-%H%M%S'))
+    manifest=(stage_two(output,args.stage1_manifest,args.reference) if stage==2 else
+              stage_one(output) if args.study=='stage1' else followup_study(output,args.study))
     print('Prepared:',manifest)
-    if stage==1:print('Stage2 can select automatically after stage1 finishes; nothing launched.')
+    if stage==1 and args.study=='stage1':print('Stage2 can select automatically after stage1 finishes; nothing launched.')
 
 
 if __name__=='__main__':main()

@@ -1,0 +1,50 @@
+{
+  "format_version": 1,
+  "bucket": "deepmind-gutenberg",
+  "source": "https://github.com/google-deepmind/pg19",
+  "conversion": "lexicographic object name order; strict UTF-8; universal newline normalization; concatenate without separators; little-endian int64 exclusive book offsets including zero",
+  "splits": {
+    "train": {
+      "books": 28602,
+      "catalog_sha256": "a8518b049f4ed5252eaf126cb764db755290ae96ce2da5b7c0d4286a866dbeb4",
+      "files": {
+        "train.bin": {
+          "bytes": 11450872935,
+          "sha256": "5bb6bb664e14544dc262846c5d9942675bb31ff7c5495cfa1eea17b2c36e1f40"
+        },
+        "train_offsets.npy": {
+          "bytes": 228952,
+          "sha256": "d22f5fb039f6bf7765894c5bb83f6753c3ba593fb3438ca47f66fcf81ec2cf10"
+        }
+      }
+    },
+    "validation": {
+      "books": 50,
+      "catalog_sha256": "0617aa39d50a2d0f0a9ffb61d4518eb825ea9332b98a4bf2032d975c10642726",
+      "files": {
+        "validation.bin": {
+          "bytes": 17397435,
+          "sha256": "a8dc9e33f7a82febe51664bf1792a1996f3be43605227b7916cdf1727e0fb2b8"
+        },
+        "validation_offsets.npy": {
+          "bytes": 536,
+          "sha256": "3a9d1b12d047d3c19114c85ca1102bac22daaa1a2aa10412f35cc0f2a083ef7d"
+        }
+      }
+    },
+    "test": {
+      "books": 100,
+      "catalog_sha256": "b6a6b511f1fae295c76f8b8ee4e42de53985f0037c9546d631e31b38902fd950",
+      "files": {
+        "test.bin": {
+          "bytes": 40473002,
+          "sha256": "2e20e01f12c16a06e77caf45961501bc586aa4ca07c1973d84c4d6aa07269562"
+        },
+        "test_offsets.npy": {
+          "bytes": 936,
+          "sha256": "34d7a80bc9631f581c773768894f991b848b1ec8427eca92d8f616236c097d5a"
+        }
+      }
+    }
+  }
+}

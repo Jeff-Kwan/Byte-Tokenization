@@ -229,6 +229,9 @@ No profiler was attached for this report, and no new speed measurements were run
 
 ## Evidence index
 
+[Portable setup and reproduction commands](REPRODUCIBILITY.md#reported-configurations)
+regenerate these studies without access to the ignored artifact directories.
+
 Each linked run directory contains its resolved config, final weights, console
 log and training summary; successful validation adds `evaluation.json`. Queue
 roots hold manifests, completion/status records and frozen source hashes. The

@@ -17,7 +17,7 @@ artifacts live in [cache/checks/](../cache/README.md).
 | `test_latent_ntp` | Low-rank next-patch targets, bottleneck configuration, detachment, masking and native participation |
 | `test_execution_contracts`, `test_backend_lifetime` | Exact fixed-cache admission, borrowing, overwrite/retained-backward protection and backend ownership |
 | `test_optimizer`, `test_training_telemetry` | Decay, unused gradients and lightweight counters |
-| `test_input_windows`, `test_book_windows`, `test_pg19_queue` | Data filtering, saved-config migration, presets, source freezing and queue continuation |
+| `test_input_windows`, `test_book_windows`, `test_pg19_preparation`, `test_pg19_queue` | Data conversion/checksums, filtering, saved-config migration, presets, source freezing and queue continuation |
 | `test_profiling`, `test_runner` | Timing, memory accounting and control reporting |
 | `test_gpu_workflow` | One compiled G2 hierarchy reused for native variable shapes, fixed replay, gradients, optimizer participation, latent loss, ceiling, checkpoint and inference |
 | `attention_reference.py`, `conftest.py`, `check.py` | Native oracle, CPU guardrails and bounded test runner |

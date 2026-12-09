@@ -44,7 +44,9 @@ def prepare(output, runs=None):
     output=output.resolve();output.mkdir(parents=True,exist_ok=False)
     source=output/'source';source.mkdir();hashes={}
     for directory in ('cuda_runtime','model','experiments'):
-        for path in (ROOT/directory).rglob('*.py'):
+        for path in sorted((ROOT/directory).rglob('*')):
+            if not path.is_file() or (path.suffix != '.py' and path.name != 'pg19-source.json'):
+                continue
             if any(part.startswith('.') or part == '__pycache__' for part in path.relative_to(ROOT).parts):
                 continue
             relative=path.relative_to(ROOT);dest=source/relative
@@ -62,7 +64,7 @@ def prepare(output, runs=None):
     (output/'source-manifest.json').write_text(json.dumps(dict(
         hierarchy_execution="native-variable",
         git_head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),
-        files=hashes,controls='Fresh random initialization; B16/T16384; hierarchy G2, baseline G1; one epoch; corrected bias/norm decay; NUL filter; ceiling0.5; asynchronous lightweight logging.'),indent=2)+'\n')
+        files=hashes,controls='Fresh initialization; exact B/T/G, seed, ceilings, objectives and optimizer settings are saved per run in configs/. No calibration or preflight.'),indent=2)+'\n')
     return manifest
 
 

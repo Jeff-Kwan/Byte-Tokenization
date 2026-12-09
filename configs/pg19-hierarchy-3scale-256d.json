@@ -81,7 +81,7 @@
   "lambda_byte": 1.0,
   "routing_decay": 0.999,
   "lambda_route": 1.0,
-  "data": "/workspace/Byte Tokenization/data/pg19/bytes",
+  "data": "data/pg19/bytes",
   "eval_split": "validation",
   "length": 16384,
   "microbatch_size": null,
